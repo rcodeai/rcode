@@ -1,7 +1,7 @@
 //! Explicit skill activation/revocation service (`SKL-API-01`, `SKC-API-04`, `SKC-API-05`).
 
 use crate::errors::activation_denied_error;
-use crate::state::{admit_direct, SkillsShared};
+use crate::state::{admit_direct, scope_policy, SkillsShared};
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::{keys as protocol_keys, AgentId, SessionId};
 use rcode_skills_contract::{
@@ -69,6 +69,7 @@ impl SkillsActivationService {
             return Err(CoreError::Cancelled);
         }
         let (session_id, agent_id) = self.identity(scope)?;
+        let policy = scope_policy(scope).ok_or_else(activation_denied_error)?;
         let (generation, metadata) = self.resolve_target(scope, id)?;
         let mut payload = SkillActivateHookPayload {
             session_id: session_id.clone(),
@@ -92,7 +93,9 @@ impl SkillsActivationService {
                 return Err(CoreError::Cancelled);
             }
             let (session_after, agent_after) = self.identity(scope)?;
-            if session_after != session_id || agent_after != agent_id {
+            if session_after != session_id || agent_after != agent_id
+                || scope_policy(scope).as_ref() != Some(&policy)
+            {
                 return Err(activation_denied_error());
             }
             let (generation_after, metadata_after) = self.resolve_target(scope, id)?;
@@ -145,8 +148,15 @@ impl SkillsActivationService {
         if scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
         }
+        let (session_id, agent_id) = self.identity(scope)?;
         let removed = {
             let _guard = self.shared.activation_lock.lock().await;
+            if scope.cancellation().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            if self.identity(scope)? != (session_id.clone(), agent_id) {
+                return Err(activation_denied_error());
+            }
             self.ensure_activations_map(scope)?;
             let target = id.clone();
             scope
@@ -164,11 +174,7 @@ impl SkillsActivationService {
         let Some(activation) = removed else {
             return Ok(None);
         };
-        let session_id = scope
-            .get_inherited(&protocol_keys::SESSION_META)
-            .ok()
-            .flatten()
-            .map(|meta| meta.session_id);
+        let session_id = Some(session_id);
         let event = SkillRevokedEvent {
             session_id,
             source_id: Some(activation.source_id.clone()),

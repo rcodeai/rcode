@@ -1156,6 +1156,79 @@ async fn c23_inactive_context_manager_preserves_provider_wire_and_unknown_usage(
     assert_eq!(captured[0], captured[1], "provider path and exact request body must match");
 }
 
+/// The actual provider request carries bounded, deterministic skill metadata without bodies
+/// or fabricated provider usage, both with and without context management.
+#[tokio::test]
+async fn skills_usage_wire_is_bounded_deterministic_and_keeps_usage_unknown() {
+    const BUDGET: usize = 520;
+    let temporary = tempfile::tempdir().expect("create skills wire workspace");
+    let session = SessionId::new("skills-wire");
+    let agent = AgentId::new(format!("{}.agent-0", session.0));
+    let description = "猫".repeat(60);
+    let mut captured = Vec::new();
+
+    for with_context in [false, true] {
+        let data_dir = temporary.path().join(if with_context { "managed" } else { "standalone" });
+        let mut document = parity_config(&data_dir);
+        document.get_mut("context_management").unwrap()["triggers"] = serde_json::json!([]);
+        document.insert("skills".to_string(), serde_json::json!({
+            "max_description_chars": BUDGET,
+            "items": {
+                "alpha": {
+                    "name": "Alpha",
+                    "description": description,
+                    "when_to_use": "Use for Unicode",
+                    "body": "SKILLS_ALPHA_LAZY_BODY"
+                },
+                "beta": {
+                    "name": "Beta",
+                    "description": "oversized metadata ".repeat(80),
+                    "body": "SKILLS_BETA_LAZY_BODY"
+                }
+            }
+        }));
+        let (provider, wire) = context_wire::spawn_missing_usage();
+        let (engine, task) = start_engine_with_skills(provider, document, with_context, true).await;
+        let root = engine.root_scope();
+        let mut completed = root.event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All).unwrap();
+        let mut responses = root.event_bus()
+            .subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All).unwrap();
+        let turn = submit_turn(&root, &mut completed, &session, "skills-turn",
+            "skills deterministic prompt", Vec::new()).await;
+        assert_eq!(turn.status, TurnCompletionStatus::Completed);
+        let response = bounded("skills response", responses.recv()).await.expect("response event");
+        assert_eq!(response.payload.usage.measured, TokenMeasurements::default());
+        assert_no_pending_event(&mut responses, "skills response-completed").await;
+        let requests = wire.requests();
+        assert_eq!(requests.len(), 1);
+        let system = wire_messages(&requests[0]).iter()
+            .filter(|message| message["role"] == "system")
+            .map(wire_text).collect::<Vec<_>>().join("\n");
+        let start = system.find("Skills are available lazily").expect("skill usage on provider wire");
+        let usage = &system[start..];
+        let omission = usage.find("\nOmitted: ").expect("budget omission");
+        let end = usage[omission + 1..].find('\n')
+            .map_or(usage.len(), |offset| omission + 1 + offset);
+        let usage = &usage[..end];
+        assert!(usage.chars().count() <= BUDGET);
+        assert!(usage.len() > BUDGET, "Unicode budget must count scalars, not bytes");
+        assert!(usage.contains(&format!("- alpha (config): Alpha - {description} [when_to_use: Use for Unicode]")));
+        assert!(usage.contains("beta@config (budget_exceeded)"));
+        assert!(!usage.contains("oversized metadata"));
+        assert!(!system.contains("SKILLS_ALPHA_LAZY_BODY"));
+        assert!(!system.contains("SKILLS_BETA_LAZY_BODY"));
+        if with_context {
+            let trace = open_authorized_trace(&root, &session, &agent)
+                .await.expect("real manager observed the dispatch");
+            assert!(trace.measurements.as_ref().is_none_or(TokenMeasurements::is_empty));
+        }
+        captured.push(usage.to_owned());
+        stop_engine(&root, task).await;
+    }
+    assert_eq!(captured[0], captured[1], "skill usage must be deterministic");
+}
+
 fn copy_test_directory(source: &std::path::Path, destination: &std::path::Path) {
     std::fs::create_dir_all(destination).expect("create snapshot directory");
     for entry in std::fs::read_dir(source).expect("read snapshot directory") {

@@ -116,6 +116,15 @@ pub(crate) async fn start_engine_with_optional_context(
     config_document: ConfigDocument,
     with_context: bool,
 ) -> (Arc<Engine>, tokio::task::JoinHandle<CoreResult<()>>) {
+    start_engine_with_skills(provider, config_document, with_context, false).await
+}
+
+pub(crate) async fn start_engine_with_skills(
+    provider: Arc<dyn LlmProvider>,
+    config_document: ConfigDocument,
+    with_context: bool,
+    with_skills: bool,
+) -> (Arc<Engine>, tokio::task::JoinHandle<CoreResult<()>>) {
     let builder = EngineBuilder::new()
         .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
         .expect("register agent_runtime")
@@ -127,6 +136,12 @@ pub(crate) async fn start_engine_with_optional_context(
         builder.register_arc(
             rcode_context_management::create_extension().expect("context_management factory"),
         ).expect("register context_management")
+    } else {
+        builder
+    };
+    let builder = if with_skills {
+        builder.register_arc(rcode_skills::create_extension().expect("skills factory"))
+            .expect("register skills")
     } else {
         builder
     };

@@ -1191,9 +1191,9 @@ async fn budgets_escape_and_prompt_bounds() {
         assert!(item["description"].as_str().is_some());
     }
 
-    if let Some(usage) = skill_usage(&h.scope, &caller) {
-        assert!(usage.chars().count() <= 512);
-    }
+    let usage = skill_usage(&h.scope, &caller).expect("bounded usage prompt");
+    assert!(usage.chars().count() <= 512);
+    assert!(usage.contains("skill://"));
 
     let mut many_items = serde_json::Map::new();
     for index in 0..20 {
@@ -1286,6 +1286,118 @@ async fn budgets_escape_and_prompt_bounds() {
     assert!(usage.contains("alpha"));
     assert!(usage.contains("skill://skills/alpha/files/<rel>"));
     assert!(!usage.contains("Secret Alpha body"));
+}
+
+struct MutableTrustGate(Arc<AtomicBool>);
+
+impl SkillTrustGate for MutableTrustGate {
+    fn check(&self, _scope: &Scope, _source: &SkillSourceRef) -> rcode_core::CoreResult<SkillTrustState> {
+        Ok(if self.0.load(Ordering::SeqCst) {
+            SkillTrustState::Trusted
+        } else {
+            SkillTrustState::Revoked
+        })
+    }
+}
+
+#[tokio::test]
+async fn activation_rechecks_policy_and_identity_after_hook() {
+    let h = harness(
+        json!({"skills": {"items": {"alpha": {
+            "name": "Alpha", "description": "Visible", "body": "Body"
+        }}}}),
+        true,
+        false,
+    ).await;
+    let caller = install_caller(&h.scope);
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trusted = Arc::new(AtomicBool::new(true));
+    h.scope.register_service::<dyn SkillTrustGate>(Arc::new(MutableTrustGate(Arc::clone(&trusted))))
+        .expect("register trust gate");
+    let hook_trusted = Arc::clone(&trusted);
+    let hook_mode = Arc::clone(&mode);
+    h.scope.hooks().register(&skill_hooks::SKILLS_BEFORE_ACTIVATE, 0, move |scope, _payload| {
+        let mode = hook_mode.load(Ordering::SeqCst);
+        let trusted = Arc::clone(&hook_trusted);
+        Box::pin(async move {
+            if mode == 1 {
+                let mut policy = SkillScopePolicy::default();
+                policy.denied_ids.insert(SkillId::new("other").expect("id"));
+                scope.set_local(&skill_keys::SKILLS_SCOPE_POLICY, policy);
+            } else if mode == 2 {
+                let mut agent = scope.get_inherited(&protocol_keys::AGENT_CONTEXT)
+                    .expect("agent read").expect("agent");
+                agent.agent_id = AgentId::new("agent-2");
+                scope.set_local(&protocol_keys::AGENT_CONTEXT, agent);
+            } else if mode == 3 {
+                trusted.store(false, Ordering::SeqCst);
+            }
+            Ok(rcode_core::HookOutcome::Continue)
+        })
+    }).expect("register hook");
+    let service = h.scope.require_service::<dyn SkillActivationService>().expect("service");
+    let id = SkillId::new("alpha").expect("id");
+    let mut events = h.scope.event_bus()
+        .subscribe(&topics::SKILLS_ACTIVATED, rcode_core::ScopeFilter::All)
+        .expect("subscribe");
+    for value in [1, 2, 3] {
+        h.scope.set_local(&skill_keys::SKILLS_SCOPE_POLICY, SkillScopePolicy::default());
+        h.scope.set_local(&protocol_keys::AGENT_CONTEXT, caller.agent.clone());
+        trusted.store(true, Ordering::SeqCst);
+        mode.store(value, Ordering::SeqCst);
+        service.activate(&h.scope, &id, SkillActivationOrigin::ExplicitUser)
+            .await.expect_err("changed authorization must deny");
+        assert!(h.scope.get_local(&skill_keys::SKILLS_ACTIVATIONS).expect("local read").is_none());
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(20), events.recv()).await.is_err());
+    h.scope.set_local(&protocol_keys::AGENT_CONTEXT, caller.agent);
+    h.scope.set_local(&skill_keys::SKILLS_SCOPE_POLICY, SkillScopePolicy::default());
+    trusted.store(true, Ordering::SeqCst);
+    mode.store(0, Ordering::SeqCst);
+    service.activate(&h.scope, &id, SkillActivationOrigin::ExplicitUser)
+        .await.expect("unchanged authorization activates");
+    assert_eq!(events.recv().await.expect("activation event").payload.activation.id, id);
+}
+
+#[tokio::test]
+async fn revocation_requires_identity_and_preserves_other_agent_records() {
+    let h = harness(
+        json!({"skills": {"items": {"alpha": {
+            "name": "Alpha", "description": "Visible", "body": "Body"
+        }}}}),
+        true,
+        false,
+    ).await;
+    let caller = install_caller(&h.scope);
+    let service = h.scope.require_service::<dyn SkillActivationService>().expect("service");
+    let id = SkillId::new("alpha").expect("id");
+    let parent_activation = service.activate(&h.scope, &id, SkillActivationOrigin::ExplicitUser)
+        .await.expect("parent activation");
+    let child = h.scope.fork();
+    let mut child_agent = caller.agent.clone();
+    child_agent.agent_id = AgentId::new("agent-2");
+    child.set_local(&protocol_keys::AGENT_CONTEXT, child_agent.clone());
+    assert!(service.revoke(&child, &id, SkillOmissionReason::Revoked)
+        .await.expect("child revoke").is_none());
+    assert_eq!(h.scope.get_local(&skill_keys::SKILLS_ACTIVATIONS).expect("read")
+        .expect("parent map").get(&id), Some(&parent_activation));
+    let child_activation = service.activate(&child, &id, SkillActivationOrigin::ExplicitUser)
+        .await.expect("child activation");
+    let mut invalid_agent = child_agent.clone();
+    invalid_agent.session_id = SessionId::new("other-session");
+    child.set_local(&protocol_keys::AGENT_CONTEXT, invalid_agent);
+    service.revoke(&child, &id, SkillOmissionReason::Revoked)
+        .await.expect_err("inconsistent identity denied");
+    assert_eq!(child.get_local(&skill_keys::SKILLS_ACTIVATIONS).expect("read")
+        .expect("child map").get(&id), Some(&child_activation));
+    child.set_local(&protocol_keys::AGENT_CONTEXT, child_agent);
+    assert_eq!(service.revoke(&child, &id, SkillOmissionReason::Revoked)
+        .await.expect("child revoke"), Some(child_activation));
+    assert_eq!(h.scope.get_local(&skill_keys::SKILLS_ACTIVATIONS).expect("read")
+        .expect("parent map").get(&id), Some(&parent_activation));
+    let unidentified = Scope::new_root(Default::default());
+    service.revoke(&unidentified, &id, SkillOmissionReason::Revoked)
+        .await.expect_err("missing identity denied");
 }
 
 #[tokio::test]

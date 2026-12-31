@@ -232,6 +232,109 @@ fn role_delegate_executor(
 }
 
 #[tokio::test]
+async fn trusted_session_skill_policy_is_inherited_by_nested_and_resumed_children() {
+    within(async {
+        use rcode_skills_contract::{keys as skill_keys, SkillId, SkillScopePolicy};
+
+        let allowed = SkillId::new("allowed").unwrap();
+        let denied = SkillId::new("denied").unwrap();
+        let outside = SkillId::new("outside").unwrap();
+        let policy = SkillScopePolicy {
+            allowed_ids: Some([allowed.clone(), denied.clone()].into_iter().collect()),
+            denied_ids: [denied.clone()].into_iter().collect(),
+            allow_hidden_activation: true,
+        };
+
+        for expected in [Some(policy.clone()), None] {
+            let config = AgentRuntimeConfig {
+                default_provider: "fake".to_string(),
+                stream_responses: false,
+                ..AgentRuntimeConfig::default()
+            };
+            let provider = FakeProvider::new("fake", Arc::new(|scope, request, _| {
+                Box::pin(async move {
+                    let context = scope.get_inherited(&keys::AGENT_CONTEXT)?.unwrap();
+                    let task = last_user_content(&request);
+                    if last_is_tool_result(&request) {
+                        Ok(common::text_response("done"))
+                    } else if context.depth == 0 || task == "child" {
+                        Ok(common::tool_response(
+                            "delegate",
+                            vec![common::tool_call("delegate", "delegate", &[])],
+                        ))
+                    } else {
+                        Ok(common::text_response("done"))
+                    }
+                })
+            }));
+            let executor = FakeExecutor::new(Arc::new(|scope, _, calls| {
+                Box::pin(async move {
+                    let context = scope.get_inherited(&keys::AGENT_CONTEXT)?.unwrap();
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    if context.depth == 0 {
+                        let first = spawner.run_subagent(
+                            &scope, None, subagent_spec("Child", "child", ContextMode::Isolated),
+                        ).await?;
+                        assert_eq!(first.status, TurnCompletionStatus::Completed);
+                        let resumed = spawner.resume_subagent(
+                            &scope, None, common::direct_resume(first.child_agent_id.clone(), Some("resumed")),
+                        ).await?;
+                        assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+                        assert_eq!(resumed.child_agent_id, first.child_agent_id);
+                    } else {
+                        let nested = spawner.run_subagent(
+                            &scope, None, subagent_spec("Grandchild", "grandchild", ContextMode::Isolated),
+                        ).await?;
+                        assert_eq!(nested.status, TurnCompletionStatus::Completed);
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }));
+            let setup_policy = expected.clone();
+            let harness = Harness::start(&config, {
+                let provider = Arc::clone(&provider);
+                let executor = Arc::clone(&executor);
+                move |root, providers, _| {
+                    if let Some(policy) = setup_policy {
+                        root.set_local(&skill_keys::SKILLS_SCOPE_POLICY, policy);
+                    }
+                    providers.declare_provider(as_provider(provider));
+                    root.register_service::<dyn ToolExecutor>(as_executor(executor)).unwrap();
+                }
+            }).await;
+            let session = harness.create_session().await;
+            let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+            harness.submit(&session.session_id, "skill-inheritance", "root").await;
+            let done = Harness::next_completion(&mut completed, &TurnId::new("skill-inheritance")).await;
+            assert_eq!(done.status, TurnCompletionStatus::Completed);
+
+            let mut seen = Vec::new();
+            let mut root_tools = None;
+            for (scope, request) in provider.scopes().into_iter().zip(provider.requests()) {
+                let context = scope.get_inherited(&keys::AGENT_CONTEXT).unwrap().unwrap();
+                let inherited = scope.get_inherited(&skill_keys::SKILLS_SCOPE_POLICY).unwrap();
+                assert_eq!(inherited, expected);
+                if let Some(policy) = inherited {
+                    assert!(policy.permits(&allowed, true));
+                    assert!(!policy.permits(&denied, false));
+                    assert!(!policy.permits(&outside, false));
+                }
+                if context.depth == 0 {
+                    root_tools = Some(context.allowed_tools.clone());
+                } else {
+                    assert_eq!(Some(context.allowed_tools.clone()), root_tools);
+                    seen.push((context.depth, last_user_content(&request)));
+                }
+            }
+            assert!(seen.contains(&(1, "child".to_string())));
+            assert!(seen.contains(&(2, "grandchild".to_string())));
+            assert!(seen.contains(&(1, "resumed".to_string())));
+            harness.stop().await;
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn child_context_blob_isolation_and_reattached_resume() {
     within(async {
         let config = AgentRuntimeConfig {

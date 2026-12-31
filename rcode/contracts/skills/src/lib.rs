@@ -421,6 +421,10 @@ impl SkillRegistry {
 
     /// Atomically publishes one immutable source generation.
     ///
+    /// `(source_id, id, version)` identifies an entry, not an immutable metadata or provider
+    /// binding. Every accepted replacement advances the catalog generation, even when that
+    /// identity is unchanged; generation-pinned state must be revalidated.
+    ///
     /// `revision` must be strictly increasing per source; entries must belong to the registration's
     /// source and carry unique `SkillId` values. The entries, configured rendered-output budget,
     /// and provider are captured together and old state is dropped outside the registry lock.
@@ -1148,8 +1152,9 @@ pub struct SkillActivation {
 
 /// Immutable ordered snapshot of explicit activations keyed by [`SkillId`].
 ///
-/// Updated only through `Scope::update_local` as `Arc<SkillActivations>` by the owning activation
-/// service; readers treat an absent local map as empty.
+/// The owning activation service updates the identified target agent's local map through
+/// `Scope::update_local`. Readers use only that agent's local map, treat absence as empty, and
+/// never inherit another agent's activation records or authority.
 ///
 /// Spec: SKC-API-04, SKC-ACC-05
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1195,6 +1200,8 @@ impl SkillActivations {
 
 /// Explicit activation/revocation boundary owned and implemented by `rcode-skills`.
 ///
+/// Both operations require an identified target agent scope with matching session and agent
+/// context identities. Session permission inheritance does not share activation records.
 /// Spec: SKC-API-04
 pub trait SkillActivationService: Send + Sync + 'static {
     fn activate<'a>(
@@ -1218,11 +1225,11 @@ pub mod keys {
     use rcode_core::StateKey;
     use std::sync::Arc;
 
-    /// Effective inherited skill access ceiling.
+    /// Effective session skill permissions, inherited unchanged by trusted-session agents.
     pub const SKILLS_SCOPE_POLICY: StateKey<SkillScopePolicy> =
         StateKey::new("skills.scope_policy");
 
-    /// Local immutable explicit-activation snapshot.
+    /// Identified agent's local activation snapshot; readers must not use inherited lookup.
     pub const SKILLS_ACTIVATIONS: StateKey<Arc<SkillActivations>> =
         StateKey::new("skills.activations");
 }

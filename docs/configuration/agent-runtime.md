@@ -41,6 +41,12 @@ Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents
 
 Skill configuration remains validated, source data stays intact, and re-enabling restores a consistent catalog generation. `skills.enabled` is independent of the `agent_runtime` switches above and hot-reloads to apply on the next turn without restart.
 
+Agents in a trusted session inherit its effective skill permissions unchanged, including permission to activate hidden skills. Child agents and roles have no separate skill policy. Without an explicit session policy, only trusted, visible skills are permitted. Inheriting permissions does not activate or load skills or grant tool permissions.
+
+Activation and revocation are explicit operations on an identified agent; their records are local to that agent and are not inherited by children. Discovery, prompt summaries, and `skill://` reads do not activate skills. Activation does not grant tools.
+
+A skill's source, ID, and version identify it; the catalog generation tracks freshness. A newer generation can make an activation stale even when the skill version is unchanged. A changed version also invalidates prior activation.
+
 Each switch is independent; disabling one leaves the others unchanged. This example disables mailbox delivery, ordinary injection, subagents, and all skills while keeping everything else at its default:
 
 ```toml

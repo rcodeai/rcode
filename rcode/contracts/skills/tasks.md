@@ -1,11 +1,11 @@
 # Skills Contract Tasks (`rcode-skills-contract`)
 
-> Blocked until `rcode/contracts/skills/spec.md` transitions from `Draft` to `Approved` (`AGENTS.md` §3).
+Focused `skills_contract` evidence passed for registry replacement, idempotence and conflicts; scope policies, activation rechecks and revocation; and prompt budgets. Full `SKC-ACC-01..06` owner acceptance remains to be verified.
 
-- [ ] Implement `rcode/contracts/skills/Cargo.toml` (`rcode-core`, `rcode-protocol`, `std` only; no `[package.metadata.rcode]`) and `src/lib.rs` (`SKC-EXC-01..03`, `SKC-ACC-06`).
-- [ ] Implement identifiers, source descriptors, `SkillMetadata`, `SkillResourceKind`, `SkillOmissionDiagnostic`, `SkillCatalogSnapshot`, and `SkillContent` (`SKC-API-01`, `SKC-ACC-01`).
-- [ ] Implement canonical root `SkillRegistry`, generation-fenced `SkillRegistration`, `SkillContentProvider` (`SkillFuture<'a, T>`), conflict detection (`AmbiguousId`), and deterministic byte-budgeted catalog projection (`SKC-API-02`, `SKC-ACC-02`, `SKC-ACC-04`).
-- [ ] Implement `SkillTrustGate` trait and fail-closed default trust policy (`SKC-API-03`, `SKC-ACC-03`).
-- [ ] Implement `SkillScopePolicy::narrow`, `SkillActivation`, `SkillActivations`, `keys::SKILLS_SCOPE_POLICY`, and `keys::SKILLS_ACTIVATIONS` (`SKC-API-04`, `SKC-ACC-05`).
-- [ ] Implement `skills.*` event topics and `hooks::SKILLS_BEFORE_ACTIVATE` (`SKC-API-05`, `SKC-ACC-05`).
+- [ ] Verify the existing `rcode/contracts/skills/Cargo.toml` and `src/lib.rs` against `SKC-EXC-01..03` and `SKC-ACC-06`.
+- [ ] Verify the existing identifiers, source descriptors, metadata DTOs, and content types against `SKC-API-01` and `SKC-ACC-01`.
+- [ ] Verify the existing canonical registry, generation fencing, provider, conflict detection, and character-budgeted projection against `SKC-API-02`, `SKC-ACC-02`, and `SKC-ACC-04`.
+- [ ] Verify the existing `SkillTrustGate` and fail-closed default against `SKC-API-03` and `SKC-ACC-03`.
+- [ ] Verify the existing scope policy, activation types and service boundary, and scoped keys against `SKC-API-04` and `SKC-ACC-05`.
+- [ ] Verify the existing `skills.*` topics and activation hook against `SKC-API-05` and `SKC-ACC-05`.
 - [ ] Run isolated unit tests verifying `SKC-ACC-01..06` under `CTR-INV-07` and `CTR-INV-10`.

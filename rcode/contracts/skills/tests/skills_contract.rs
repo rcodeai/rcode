@@ -230,6 +230,38 @@ impl SkillContentProvider for UnregisteringProvider {
         })
     }
 }
+struct ReplacingProvider {
+    registry: Arc<SkillRegistry>,
+    registration: SkillRegistration,
+}
+
+impl SkillContentProvider for ReplacingProvider {
+    fn load<'a>(
+        &'a self,
+        _scope: &'a Scope,
+        entry: &'a SkillMetadata,
+        _resource: &'a SkillResourceKind,
+    ) -> SkillFuture<'a, CoreResult<Option<SkillContent>>> {
+        let registry = Arc::clone(&self.registry);
+        let registration = self.registration.clone();
+        let entry = entry.clone();
+        Box::pin(async move {
+            registry.replace_source(
+                &registration,
+                2,
+                vec![entry.clone()],
+                4096,
+                Arc::new(TestProvider::new("replacement-body")),
+            )?;
+            Ok(Some(SkillContent {
+                text: "stale-body".to_string(),
+                version: entry.version,
+                media_type: "text/markdown",
+            }))
+        })
+    }
+}
+
 
 struct RevokingProvider {
     gate: Arc<MockGate>,
@@ -826,13 +858,14 @@ fn registry_idempotent_and_changed_version_publication_is_atomic() {
     assert_eq!(first_body.text, "old-body");
     assert_eq!(first_body.version, ver("v1"));
 
-    // Same (source_id, id, version) is idempotent for metadata/version; new budget/provider still
-    // publish together in one generation transition.
+    // The tuple identifies one skill, but metadata and provider may change in a new generation.
+    let mut replacement = metadata("alpha", "config", true, "v1");
+    replacement.description = "Updated description".to_string();
     registry
         .replace_source(
             &registration,
             2,
-            vec![metadata("alpha", "config", true, "v1")],
+            vec![replacement.clone()],
             700,
             Arc::new(TestProvider::new("new-body")),
         )
@@ -841,6 +874,7 @@ fn registry_idempotent_and_changed_version_publication_is_atomic() {
     assert_eq!(second.generation, first.generation + 1);
     assert_eq!(second.configured_char_budget, 700);
     assert_eq!(second.entries[0].version, ver("v1"));
+    assert_eq!(second.entries[0], replacement);
     let second_body =
         block_on(registry.load_resource(&scope, &kid("alpha"), &SkillResourceKind::Body))
             .unwrap()
@@ -1621,6 +1655,35 @@ fn trust_revocation_is_immediate_and_gate_errors_fail_closed() {
 }
 
 #[test]
+fn same_version_replacement_discards_inflight_load() {
+    let scope = scope();
+    let registry = Arc::new(SkillRegistry::new());
+    let registration = registry.register_source(sid("config")).unwrap();
+    registry
+        .replace_source(
+            &registration,
+            1,
+            vec![metadata("alpha", "config", true, "v1")],
+            4096,
+            Arc::new(ReplacingProvider {
+                registry: Arc::clone(&registry),
+                registration: registration.clone(),
+            }),
+        )
+        .unwrap();
+    let (old_generation, old_metadata) = registry.get_metadata(&scope, &kid("alpha")).unwrap().unwrap();
+    assert!(block_on(registry.load_resource(&scope, &kid("alpha"), &SkillResourceKind::Body)).is_err());
+    let (new_generation, new_metadata) = registry.get_metadata(&scope, &kid("alpha")).unwrap().unwrap();
+    assert_ne!(old_generation, new_generation);
+    assert_eq!(old_metadata.version, new_metadata.version);
+    let content = block_on(registry.load_resource(&scope, &kid("alpha"), &SkillResourceKind::Body))
+        .unwrap()
+        .unwrap();
+    assert_eq!(content.text, "replacement-body");
+    assert_eq!(content.version, old_metadata.version);
+}
+
+#[test]
 fn load_resource_discards_inflight_generation_trust_and_scope_changes() {
     // Generation change during load.
     let generation_scope = scope();
@@ -1865,37 +1928,17 @@ fn scope_policy_inherited_filtering_and_hidden_visibility() {
         .is_some());
     assert_eq!(registry.catalog(&root, None).unwrap().entries.len(), 1);
 
-    // Inherited narrowing intersects the parent ceiling on child scopes only.
-    let mut allowed_only_alpha = SkillScopePolicy::default();
-    allowed_only_alpha.allowed_ids = Some(BTreeSet::from([kid("alpha")]));
-    let narrow_root = allowed_only_alpha.clone();
-    root.set_local(&keys::SKILLS_SCOPE_POLICY, narrow_root);
-    let mut child_request = SkillScopePolicy::default();
-    child_request.allowed_ids = Some(BTreeSet::from([kid("alpha"), kid("beta")]));
-    child_request.allow_hidden_activation = true;
+    // Trusted-session descendants inherit the same policy, including hidden access.
     let child = root.fork();
-    child.set_local(
-        &keys::SKILLS_SCOPE_POLICY,
-        allowed_only_alpha.narrow(&child_request),
-    );
-    assert_eq!(registry.catalog(&root, None).unwrap().entries.len(), 1);
-    assert_eq!(registry.catalog(&child, None).unwrap().entries.len(), 1);
-    assert!(registry.get_metadata(&child, &kid("beta")).is_err());
-
-    // A child denying the remaining skill sees an empty catalog; parent is unchanged.
-    let mut deny_alpha = SkillScopePolicy::default();
-    deny_alpha.denied_ids = BTreeSet::from([kid("alpha")]);
-    let denying_child = child.fork();
-    denying_child.set_local(
-        &keys::SKILLS_SCOPE_POLICY,
-        child
-            .get_inherited(&keys::SKILLS_SCOPE_POLICY)
-            .unwrap()
-            .unwrap()
-            .narrow(&deny_alpha),
-    );
-    assert!(registry.catalog(&denying_child, None).unwrap().entries.is_empty());
-    assert_eq!(registry.catalog(&root, None).unwrap().entries.len(), 1);
+    let grandchild = child.fork();
+    for descendant in [&child, &grandchild] {
+        assert_eq!(
+            descendant.get_inherited(&keys::SKILLS_SCOPE_POLICY).unwrap(),
+            Some(allow_hidden.clone())
+        );
+        assert!(registry.get_metadata(descendant, &kid("beta")).unwrap().is_some());
+        assert_eq!(registry.catalog(descendant, None).unwrap().entries.len(), 1);
+    }
 }
 
 #[test]
@@ -1947,12 +1990,9 @@ fn activations_collection_is_immutable_ordered_and_scoped() {
     assert!(removed.get(&kid("alpha")).is_none());
     assert_eq!(removed.get(&kid("beta")), Some(&second));
 
-    // Scoped storage: readers never initialize; writers initialize before update_local.
+    // Agent records are read locally, even when an ancestor has a snapshot.
     let root = scope();
-    assert!(root
-        .get_inherited(&keys::SKILLS_ACTIVATIONS)
-        .unwrap()
-        .is_none());
+    assert!(root.get_local(&keys::SKILLS_ACTIVATIONS).unwrap().is_none());
     let child = root.fork();
     assert!(child.get_local(&keys::SKILLS_ACTIVATIONS).unwrap().is_none());
     assert!(child
@@ -1973,20 +2013,10 @@ fn activations_collection_is_immutable_ordered_and_scoped() {
         .unwrap();
     assert_eq!(updated, Some(Some(first.clone())));
     let grandchild = child.fork();
-    let inherited = grandchild
-        .get_inherited(&keys::SKILLS_ACTIVATIONS)
-        .unwrap()
-        .unwrap();
-    assert_eq!(inherited.get(&kid("alpha")), Some(&first));
-    assert!(root
-        .get_inherited(&keys::SKILLS_ACTIVATIONS)
-        .unwrap()
-        .is_none());
+    assert!(grandchild.get_local(&keys::SKILLS_ACTIVATIONS).unwrap().is_none());
+    assert!(root.get_local(&keys::SKILLS_ACTIVATIONS).unwrap().is_none());
     let sibling = root.fork();
-    assert!(sibling
-        .get_inherited(&keys::SKILLS_ACTIVATIONS)
-        .unwrap()
-        .is_none());
+    assert!(sibling.get_local(&keys::SKILLS_ACTIVATIONS).unwrap().is_none());
     assert_eq!(keys::SKILLS_SCOPE_POLICY.name(), "skills.scope_policy");
     assert_eq!(keys::SKILLS_ACTIVATIONS.name(), "skills.activations");
 

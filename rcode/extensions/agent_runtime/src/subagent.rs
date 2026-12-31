@@ -1247,16 +1247,6 @@ impl RuntimeCore {
                 rcode_protocol::ToolCacheEpoch::new(0, 0, Vec::new())?,
             );
         }
-        if let Some(parent_policy) = parent_scope
-            .get_inherited(&rcode_skills_contract::keys::SKILLS_SCOPE_POLICY)?
-        {
-            let narrowed = parent_policy
-                .narrow(&rcode_skills_contract::SkillScopePolicy::default());
-            child_scope.set_local(
-                &rcode_skills_contract::keys::SKILLS_SCOPE_POLICY,
-                narrowed,
-            );
-        }
         if let Some(primary) = candidates.first() {
             child_scope.set_local(&keys::TOOL_PRIMARY_MODEL, primary.clone());
         }
