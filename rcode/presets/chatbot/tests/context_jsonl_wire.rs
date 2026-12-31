@@ -6,7 +6,7 @@ mod context_wire;
 mod context_harness;
 
 use context_harness::*;
-use rcode_core::{CoreError, CoreResult, Scope, ScopeFilter};
+use rcode_core::{CoreError, CoreResult, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
     topics, AgentBlob, AgentId, ContextDecisionAction, ContextDecisionReason, ContextExecution,
     ContextManager, ContextProjection, ContextRequestCounts, ContextRuntime, DialogMessage,
@@ -17,6 +17,7 @@ use rcode_protocol::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const CONTEXT_NAMESPACE: &str = "context_management";
@@ -210,6 +211,81 @@ fn projection_request(canonical: &[DialogMessage], target: &ModelSpec) -> LlmReq
         thinking_level: target.thinking_level.clone(),
         extra: serde_json::Map::new(),
     }
+}
+
+/// `CTX-API-03`, `CTX-ACC-03`, `PROTO-API-05`: malformed hook drafts fail before dispatch
+/// without becoming canonical history.
+#[tokio::test]
+async fn c29_invalid_projection_never_reaches_provider() {
+    let temporary = tempfile::tempdir().expect("create isolated data directory");
+    let (provider, wire) = context_wire::spawn();
+    let (engine, engine_task) = start_engine(temporary.path(), provider).await;
+    let root = engine.root_scope();
+    let mut completed = root
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("subscribe to turn completions");
+    let controller = root
+        .require_service::<dyn SessionController>()
+        .expect("session controller");
+
+    let call = rcode_protocol::ToolCallRequest {
+        id: "c29-call".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::Map::new(),
+    };
+    let mut non_assistant = DialogMessage::user("c29-invalid", 0);
+    non_assistant.tool_calls.push(call.clone());
+    let incomplete = DialogMessage::assistant("c29-invalid", vec![call.clone()], 0);
+    let mut orphan = DialogMessage::tool_outcome_unknown("c29-orphan".to_string(), 0);
+    orphan.content = "c29-invalid".to_string();
+    let mut mismatch = DialogMessage::tool_outcome_unknown("c29-other".to_string(), 0);
+    mismatch.content = "c29-invalid".to_string();
+    let drafts = [
+        vec![non_assistant],
+        vec![incomplete],
+        vec![orphan],
+        vec![DialogMessage::assistant("c29-invalid", vec![call], 0), mismatch],
+    ];
+    let hook_runs = Arc::new(AtomicUsize::new(0));
+    let hook_counter = Arc::clone(&hook_runs);
+    root.hooks()
+        .register(&rcode_protocol::hooks::LLM_BEFORE_REQUEST, 0, move |_scope, payload| {
+            let index = hook_counter.fetch_add(1, Ordering::SeqCst);
+            // Consecutive ordinary roles remain legal; only the following tool group is invalid.
+            payload.request.messages.push(DialogMessage::assistant("c29-ordinary", vec![], 0));
+            payload.request.messages.push(DialogMessage::user("c29-ordinary", 0));
+            payload.request.messages.extend(drafts[index].clone());
+            Box::pin(async { Ok(HookOutcome::Continue) })
+        })
+        .expect("register before_request hook");
+
+    for (index, reason) in [
+        "non-assistant history message",
+        "missing ordered results",
+        "unmatched tool result",
+        "does not match its assistant call",
+    ].iter().enumerate() {
+        let session_id = SessionId::new(format!("c29-invalid-{index}"));
+        let turn = submit_turn(
+            &root,
+            &mut completed,
+            &session_id,
+            &format!("c29-turn-{index}"),
+            "c29-user-input",
+            Vec::new(),
+        ).await;
+        assert_eq!(hook_runs.load(Ordering::SeqCst), index + 1);
+        assert_eq!(turn.status, TurnCompletionStatus::Failed);
+        let error = turn.error.as_deref().expect("projection rejection reason");
+        assert!(error.contains("invalid context history") && error.contains(*reason), "{error}");
+        assert!(wire.requests().is_empty(), "invalid projection reached provider wire");
+        let history = controller.load_session_messages(&session_id).await.expect("load canonical history");
+        assert!(history.iter().any(|message| message.content == "c29-user-input"));
+        assert!(history.iter().all(|message| !message.content.starts_with("c29-invalid") && message.content != "c29-ordinary"));
+        rcode_protocol::validate_tool_history(&history).expect("canonical history remains valid");
+    }
+    stop_engine(&root, engine_task).await;
 }
 
 /// `CTX-ACC-02`, `CTX-ACC-03`, `CTX-ACC-04`, `CTX-ACC-05`, `PROTO-API-14`, `AGT-API-04`,
