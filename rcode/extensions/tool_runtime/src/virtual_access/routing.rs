@@ -8,11 +8,11 @@ use crate::tools::fs::FileApprovalPreviewSource;
 use crate::{events, policy};
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    parse_virtual_target, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable,
-    FileAction, FileOperation, VirtualFileCommit, VirtualFileCommitResult,
-    VirtualFileForwardTarget, VirtualFileInstanceId, VirtualFileProvider,
-    VirtualFileProviderHandle, VirtualFileRequest, VirtualFileRoute, VirtualFileSnapshot,
-    WorkspacePolicy,
+    parse_virtual_target, ApprovalBroker, ApprovalDecision, ApprovalOperation,
+    ApprovalPreviewContent, ApprovalUnavailable, FileAction, FileApprovalPreview, FileOperation,
+    VirtualFileCommit, VirtualFileCommitResult, VirtualFileForwardTarget, VirtualFileInstanceId,
+    VirtualFileProvider, VirtualFileProviderHandle, VirtualFileRequest, VirtualFileRoute,
+    VirtualFileSnapshot, VirtualFileVersion, WorkspacePolicy,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,10 @@ use std::sync::Arc;
 ///
 /// Spec: PROTO-API-04, PROTO-INV-05
 pub(crate) const MAX_FORWARDS: usize = 8;
+
+/// Fixed value-free failure when the post-approval read no longer matches the reviewed version.
+const STALE_PREVIEW_READ_ERROR: &str =
+    "virtual file changed after the approval preview; retry the read";
 
 /// One pinned virtual hop in a route chain.
 ///
@@ -34,6 +38,8 @@ pub(crate) struct RouteHop {
     pub(crate) suffix: String,
     /// Trusted request for this hop (same agent, turn and original intent; this hop's suffix).
     pub(crate) request: VirtualFileRequest,
+    /// Runtime-private preview version from this hop's approved `Ask`; never on the wire or a grant.
+    pub(crate) preview_version: Option<VirtualFileVersion>,
 }
 
 impl RouteHop {
@@ -268,15 +274,49 @@ impl RouteChain {
             ));
         };
         self.revalidate()?;
-        let snapshot = read_provider(
-            scope,
-            access.handle.provider(),
-            &access.request,
-            self.read_decision,
-        )
-        .await
-        .map_err(|error| self.redact_error(error))?;
+        // Only the final local hop's own approved preview version drives `read_approved`
+        // (matched by instance, prefix and suffix); upstream tokens are never used.
+        let expected = self
+            .hops
+            .last()
+            .filter(|hop| {
+                hop.prefix == access.prefix
+                    && hop.suffix == access.suffix
+                    && hop.instance_id() == access.instance_id()
+            })
+            .and_then(|hop| hop.preview_version.as_ref());
+        let snapshot = match expected {
+            Some(expected) => access
+                .handle
+                .provider()
+                .read_approved(scope, &access.request, expected)
+                .await
+                .map_err(|error| {
+                    if matches!(error, CoreError::Cancelled) {
+                        self.redact_error(error)
+                    } else {
+                        // Provider-side stale refusal fails closed value-free as well.
+                        self.redact_error(policy::tool_error(STALE_PREVIEW_READ_ERROR))
+                    }
+                })?,
+            None => read_provider(
+                scope,
+                access.handle.provider(),
+                &access.request,
+                self.read_decision,
+            )
+            .await
+            .map_err(|error| self.redact_error(error))?,
+        };
         self.revalidate()?;
+        if let (Some(snapshot), Some(expected)) = (snapshot.as_ref(), expected) {
+            // Runtime post-read verification still applies even for overriding providers.
+            if snapshot.version != *expected {
+                return Err(self.redact_error(policy::tool_error(
+                    STALE_PREVIEW_READ_ERROR,
+                )));
+            }
+        }
         Ok(snapshot)
     }
 
@@ -409,7 +449,7 @@ async fn authorize_route_with_decision(
     let mut hops = Vec::new();
     let mut forwards = 0usize;
     loop {
-        authorize_virtual_hop(
+        let hop_preview_version = authorize_virtual_hop(
             scope,
             policy,
             action,
@@ -441,6 +481,7 @@ async fn authorize_route_with_decision(
                     prefix: current.prefix.clone(),
                     suffix: current.suffix.clone(),
                     request: current.request.clone(),
+                    preview_version: hop_preview_version,
                 });
                 let access = VirtualAccess {
                     handle: current.handle,
@@ -503,6 +544,7 @@ async fn authorize_route_with_decision(
                             prefix: current.prefix.clone(),
                             suffix: current.suffix.clone(),
                             request: current.request.clone(),
+                            preview_version: None,
                         });
                         forwards += 1;
                         let access = DiskAccess { authorization: authorized };
@@ -554,6 +596,7 @@ async fn authorize_route_with_decision(
                             prefix: current.prefix.clone(),
                             suffix: current.suffix.clone(),
                             request: current.request.clone(),
+                            preview_version: None,
                         });
                         forwards += 1;
                         let next_request = VirtualFileRequest {
@@ -689,6 +732,7 @@ pub(crate) async fn authorize_virtual_move(
         if source_decision == FileAction::Ask {
             approve_virtual(
                 scope,
+                &handle,
                 &source_request,
                 action,
                 &source_uri,
@@ -706,6 +750,7 @@ pub(crate) async fn authorize_virtual_move(
         if source_decision == FileAction::Ask || !ask_destinations.is_empty() {
             approve_virtual(
                 scope,
+                &handle,
                 &source_request,
                 action,
                 &source_uri,
@@ -724,6 +769,7 @@ pub(crate) async fn authorize_virtual_move(
         if let Some(uri) = ask_destinations.first() {
             approve_virtual(
                 scope,
+                &handle,
                 &source_request,
                 action,
                 &source_uri,
@@ -737,6 +783,7 @@ pub(crate) async fn authorize_virtual_move(
         } else {
             approve_virtual(
                 scope,
+                &handle,
                 &source_request,
                 action,
                 &source_uri,
@@ -751,6 +798,7 @@ pub(crate) async fn authorize_virtual_move(
         for uri in ask_destinations.iter().skip(1) {
             approve_virtual(
                 scope,
+                &handle,
                 &source_request,
                 action,
                 &source_uri,
@@ -766,6 +814,7 @@ pub(crate) async fn authorize_virtual_move(
         for uri in &ask_destinations {
             approve_virtual(
                 scope,
+                &handle,
                 &source_request,
                 action,
                 &source_uri,
@@ -791,6 +840,7 @@ pub(crate) async fn authorize_virtual_move(
         prefix: prefix.clone(),
         suffix: source_suffix,
         request: source_request.clone(),
+        preview_version: None,
     };
     let source_access = VirtualAccess {
         handle: handle.clone(),
@@ -818,6 +868,7 @@ pub(crate) async fn authorize_virtual_move(
             prefix: prefix.clone(),
             suffix: suffix.clone(),
             request: request.clone(),
+            preview_version: None,
         };
         let access = VirtualAccess {
             handle: handle.clone(),
@@ -902,7 +953,7 @@ async fn authorize_virtual_hop(
     call_id: &str,
     description: Option<&str>,
     preview: FileApprovalPreviewSource<'_>,
-) -> CoreResult<()> {
+) -> CoreResult<Option<VirtualFileVersion>> {
     let explicit = policy.virtual_files.action(uri, action);
     if explicit == Some(FileAction::Deny) {
         return Err(policy::tool_error(
@@ -915,11 +966,24 @@ async fn authorize_virtual_hop(
             "virtual file operation denied by virtual file policy",
         ));
     }
-    if decision == FileAction::Ask {
-        approve_virtual(scope, request, action, uri, None, call_id, description, preview).await?;
-    }
+    let preview_version = if decision == FileAction::Ask {
+        approve_virtual(
+            scope,
+            handle,
+            request,
+            action,
+            uri,
+            None,
+            call_id,
+            description,
+            preview,
+        )
+        .await?
+    } else {
+        None
+    };
     revalidate_identity(scope, request)?;
-    Ok(())
+    Ok(preview_version)
 }
 
 async fn resolve_decision(
@@ -949,6 +1013,7 @@ async fn resolve_decision(
 #[allow(clippy::too_many_arguments)]
 async fn approve_virtual(
     scope: &Scope,
+    handle: &VirtualFileProviderHandle,
     origin: &VirtualFileRequest,
     action: FileOperation,
     uri: &str,
@@ -956,7 +1021,7 @@ async fn approve_virtual(
     call_id: &str,
     description: Option<&str>,
     preview: FileApprovalPreviewSource<'_>,
-) -> CoreResult<()> {
+) -> CoreResult<Option<VirtualFileVersion>> {
     if scope.cancellation().is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -971,7 +1036,32 @@ async fn approve_virtual(
     let description = description
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("Access virtual file");
-    let preview = preview.materialize()?;
+    let mut materialized = preview.materialize()?;
+    let mut preview_version = None;
+    // Reviewer-only disclosure for this pinned Ask hop only, before route/read and before
+    // this hop's broker request; only selected content reaches the wire preview.
+    if action == FileOperation::Read
+        && origin.intent == FileOperation::Read
+        && destination.is_none()
+    {
+        if let FileApprovalPreviewSource::Read(selection, default_read_chars) = preview {
+            let reviewed = tokio::select! {
+                result = handle.provider().read_approval_preview(scope, origin) => result,
+                _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            };
+            revalidate_identity(scope, origin)?;
+            if let Some(reviewed) = reviewed {
+                let selected = selection.select(&reviewed.content.text, default_read_chars);
+                if let FileApprovalPreview::Read { content, .. } = &mut materialized {
+                    *content = Some(ApprovalPreviewContent {
+                        format: reviewed.content.format,
+                        text: selected.text,
+                    });
+                }
+                preview_version = reviewed.version;
+            }
+        }
+    }
     let pending = broker.request_with_preview(
         origin.agent.session_id.clone(),
         origin.agent.agent_id.clone(),
@@ -979,28 +1069,27 @@ async fn approve_virtual(
         call_id.to_string(),
         description,
         operation,
-        preview,
+        materialized,
     );
     let decision = tokio::select! {
         decision = pending => decision,
         _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
     };
     match decision {
-        ApprovalDecision::Allow => {}
+        ApprovalDecision::Allow => Ok(preview_version),
         ApprovalDecision::Deny(advice) => {
-            return Err(policy::tool_error(match advice {
+            Err(policy::tool_error(match advice {
                 Some(advice) => format!("User denied. What to do instead:\n{advice}"),
                 None => "User explicitly denied this virtual file operation.".to_string(),
             }))
         }
         ApprovalDecision::Unavailable(cause) => {
-            return Err(policy::tool_error(format!(
+            Err(policy::tool_error(format!(
                 "virtual file operation approval unavailable: {}",
                 unavailable_reason(cause)
             )))
         }
     }
-    Ok(())
 }
 
 async fn route_provider(

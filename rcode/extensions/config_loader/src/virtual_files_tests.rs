@@ -554,6 +554,24 @@ impl ScopedVirtualFileProvider {
     async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
         self.provider.default_action(request).await
     }
+
+    async fn read_approval_preview(
+        &self,
+        request: &VirtualFileRequest,
+    ) -> Option<rcode_protocol::VirtualReadApprovalPreview> {
+        self.provider.read_approval_preview(&self.scope, request).await
+    }
+
+    async fn read_approved(
+        &self,
+        intent: FileOperation,
+        path: &str,
+        expected: &VirtualFileVersion,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        self.provider
+            .read_approved(&self.scope, &vf_request(intent, path), expected)
+            .await
+    }
 }
 
 fn vf_provider(scope: &Scope) -> Arc<ScopedVirtualFileProvider> {
@@ -4037,6 +4055,274 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
         route_token
     );
     vf_assert_no_events(&mut activity, &mut messages);
+}
+
+async fn vf_preview(
+    provider: &Arc<ScopedVirtualFileProvider>,
+    intent: FileOperation,
+    path: &str,
+) -> Option<rcode_protocol::VirtualReadApprovalPreview> {
+    provider
+        .read_approval_preview(&vf_request(intent, path))
+        .await
+}
+
+#[tokio::test]
+async fn virtual_files_read_approval_preview_safe_projection_without_read_credit() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+
+    let preview = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+        .await
+        .expect("ordinary values key has a reviewer preview");
+    assert_eq!(preview.content.format, rcode_protocol::TextFormat::Plain);
+    assert_eq!(preview.content.text, "\"file value\"");
+    let preview_version = preview.version.clone().expect("preview carries a version");
+    assert_eq!(
+        vf_default_action(&provider, FileOperation::Read, "values/demo.value").await,
+        FileAction::Ask
+    );
+
+    // A preview token must never set `readable_authorized` or grant Edit CAS / read credit.
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Edit,
+            "values/demo.value",
+            vf_version(&preview_version.0),
+            "\"preview-bypass\"",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["preview-bypass", "file value"],
+    );
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+
+    let repeated = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+        .await
+        .expect("unchanged epoch repeats preview");
+    assert_eq!(repeated.version.as_ref(), Some(&preview_version));
+    assert_eq!(repeated.content.text, preview.content.text);
+
+    // Without any epoch advance, ordinary Read binds the exact previewed version.
+    let ordinary = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    assert_eq!(vf_token(&ordinary), preview_version);
+    assert_eq!(ordinary.text, preview.content.text);
+
+    let defaulted = vf_preview(&provider, FileOperation::Read, "values/demo.defaulted")
+        .await
+        .expect("released owner default is previewable");
+    assert_eq!(defaulted.content.text, "\"built default\"");
+    assert_eq!(defaulted.content.format, rcode_protocol::TextFormat::Plain);
+
+    for intent in [FileOperation::Write, FileOperation::Edit] {
+        assert!(
+            vf_preview(&provider, intent, "values/demo.value")
+                .await
+                .is_none(),
+            "non-Read intent {intent:?} never previews"
+        );
+    }
+    for path in [
+        "batch",
+        "groups/",
+        "definitions/demo.value",
+        "guides/demo.value",
+        "schemas/demo.value",
+        "values/config_loader.path",
+        "values/config_loader.env_prefix",
+        "values/config_loader",
+        "values/demo..value",
+        "values/ demo.value",
+        "values/demo.value ",
+        "values/demo.group.secret",
+        "values/demo.group.credential",
+        "values/demo.secret_restart",
+        "values/demo.group",
+        "values/demo.optional",
+        "values/demo.unknown",
+        "values/demo.hidden",
+        "values/Demo.value",
+    ] {
+        let preview = vf_preview(&provider, FileOperation::Read, path).await;
+        assert!(preview.is_none(), "route {path} must not preview values");
+    }
+}
+
+#[tokio::test]
+async fn virtual_files_read_approval_preview_stale_after_safe_or_unsafe_change() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+
+    let preview = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+        .await
+        .expect("initial preview");
+    let preview_version = preview.version.clone().expect("preview version");
+    assert_eq!(preview.content.text, "\"file value\"");
+    assert!(
+        vf_preview(&provider, FileOperation::Read, "values/demo.group.secret")
+            .await
+            .is_none(),
+        "write-only value never previews"
+    );
+
+    let write_token = vf_token(
+        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+    );
+    vf_put(
+        &provider,
+        FileOperation::Write,
+        "values/demo.value",
+        vf_version(&write_token.0),
+        "\"changed after preview\"",
+    )
+    .await
+    .expect("accepted ordinary write advances epoch");
+
+    let after = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    assert_eq!(after.text, "\"changed after preview\"");
+    assert_ne!(
+        vf_token(&after),
+        preview_version,
+        "accepted change must invalidate the previewed version before disclosure"
+    );
+
+    // A subsequent write-only change also advances the shared epoch, invalidating any prior
+    // preview token while the write-only target itself remains non-previewable.
+    let before_secret = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+        .await
+        .expect("current ordinary value previews");
+    let before_secret_version = before_secret.version.clone().expect("preview version");
+    let secret_blind = vf_token(
+        &vf_read_ok(&provider, FileOperation::Write, "values/demo.group.secret").await,
+    );
+    vf_put(
+        &provider,
+        FileOperation::Write,
+        "values/demo.group.secret",
+        vf_version(&secret_blind.0),
+        "\"post-preview-secret\"",
+    )
+    .await
+    .expect("write-only secret write is accepted");
+    assert!(
+        vf_preview(&provider, FileOperation::Read, "values/demo.group.secret")
+            .await
+            .is_none()
+    );
+    let after_secret = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    assert_ne!(vf_token(&after_secret), before_secret_version);
+    assert_eq!(after_secret.text, before_secret.content.text);
+    vf_error_pair(
+        vf_read(&provider, FileOperation::Read, "values/demo.group.secret").await,
+        VF_DIAG_WRITE_ONLY,
+        &["post-preview-secret"],
+    );
+}
+
+#[tokio::test]
+async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_rejects() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+
+    let initial = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+        .await
+        .expect("initial preview");
+    let v1 = initial.version.clone().expect("preview V1");
+
+    // Unchanged-token `read_approved` delegates to the safe read path for the same token.
+    let unchanged = provider
+        .read_approved(FileOperation::Read, "values/demo.other", &v1)
+        .await;
+    vf_error_pair(unchanged, VF_DIAG_CONFLICT, &["file value"]);
+    let current_other = vf_preview(&provider, FileOperation::Read, "values/demo.other")
+        .await
+        .expect("other value preview");
+    let other_v = current_other.version.expect("other version");
+    let other_ok = provider
+        .read_approved(FileOperation::Read, "values/demo.other", &other_v)
+        .await
+        .expect("matching read_approved succeeds")
+        .expect("known value present");
+    assert_eq!(other_ok.version, other_v);
+    assert_eq!(other_ok.text, current_other.content.text);
+
+    // Advance the accepted epoch via an UNRELATED key. Committing on `demo.value` itself would
+    // render the post-acceptance projection and mark V2 `readable_authorized` in the fixture.
+    editor_set(harness, "demo.other", "\"unrelated-new-value\"")
+        .await
+        .expect("unrelated edit advances accepted epoch");
+
+    // Obtain V2 via preview only: ordinary Read would authorize the token for Edit CAS.
+    let current = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+        .await
+        .expect("current preview");
+    let v2 = current.version.clone().expect("current V2");
+    assert_ne!(v2, v1);
+    assert_eq!(current.content.text, "\"file value\"");
+
+    // V2 must be unauthorized BEFORE the stale `read_approved` (Edit CAS uses `verify_commit`).
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Edit,
+            "values/demo.value",
+            vf_version(&v2.0),
+            "\"edit-before-stale-v2\"",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["file value", "unrelated-new-value", "edit-before-stale-v2"],
+    );
+
+    let stale = provider
+        .read_approved(FileOperation::Read, "values/demo.value", &v1)
+        .await;
+    vf_error_pair(
+        stale,
+        VF_DIAG_CONFLICT,
+        &["file value", "unrelated-new-value"],
+    );
+
+    // `read_approved` must not have marked V2 `readable_authorized` AFTER the stale attempt:
+    // Edit CAS (`verify_commit`) still rejects V2 even though V2's value is Ordinary-readable.
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Edit,
+            "values/demo.value",
+            vf_version(&v2.0),
+            "\"edit-after-stale-v2\"",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["file value", "unrelated-new-value", "edit-after-stale-v2"],
+    );
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!("file value")
+    );
+
+    // Matching `read_approved` for unchanged V2 succeeds and binds the same version.
+    let approved_v2 = provider
+        .read_approved(FileOperation::Read, "values/demo.value", &v2)
+        .await
+        .expect("unchanged V2 read_approved succeeds")
+        .expect("V2 value present");
+    assert_eq!(approved_v2.version, v2);
+    assert_eq!(approved_v2.text, "\"file value\"");
+    assert!(approved_v2.feedback.is_none());
+
+    // Non-values / non-Read paths use default ordinary-read delegation semantics.
+    let write_preimage = provider
+        .read_approved(FileOperation::Write, "values/demo.value", &v1)
+        .await
+        .expect("Write preimage delegation")
+        .expect("blind preimage present");
+    assert_eq!(write_preimage.text, "");
 }
 
 // === END ===

@@ -13,8 +13,9 @@ use super::{
     ApprovalResponse,
 };
 use rcode_protocol::{
-    ApprovalBroker, ApprovalOperation, FileApprovalPreview, FileOperation, SessionId,
-    VirtualFileChange, VirtualFileFeedback, VirtualFileRegistry, VirtualFileRoute,
+    ApprovalBroker, ApprovalOperation, ApprovalPreviewContent, FileApprovalPreview, FileOperation,
+    SessionId, TextFormat, VirtualFileChange, VirtualFileFeedback, VirtualFileRegistry,
+    VirtualFileRoute, VirtualFileVersion, VirtualReadApprovalPreview,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -1735,4 +1736,534 @@ async fn forwarded_read_tight_output_preserves_default_hint_and_zero_cap_truthfu
     assert!(!zero_out.contains("[omitted content:"), "no default hint at zero: {zero_out}");
     assert_eq!(zero_value["results"][0]["truncated"], json!(true), "hard cap still bounds at zero");
     assert!(zero.truncated);
+}
+
+fn preview_entry(text: &str, format: TextFormat, version: Option<&str>) -> VirtualReadApprovalPreview {
+    VirtualReadApprovalPreview {
+        content: ApprovalPreviewContent {
+            format,
+            text: text.to_string(),
+        },
+        version: version.map(|value| VirtualFileVersion(value.to_string())),
+    }
+}
+
+fn preview_read_content(preview: &FileApprovalPreview) -> Option<(TextFormat, &str)> {
+    match preview {
+        FileApprovalPreview::Read {
+            content: Some(content),
+            ..
+        } => Some((content.format, content.text.as_str())),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn read_ask_approval_preview_applies_selection_and_keeps_version_off_wire() {
+    let (_temp, root, provider) = fixture_with(
+        json!([{"path": "mem://note", "operation": "read", "action": "ask"}]),
+        json!({ "default_read_chars": 4 }),
+    )
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state
+            .files
+            .insert("note".into(), ("alpha\nbeta\ngamma\n".into(), 7));
+        state.approval_previews.insert(
+            "note".into(),
+            preview_entry("alpha\nbeta\ngamma\n", TextFormat::Plain, Some("7")),
+        );
+    }
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-explicit",
+            "read",
+            json!({"path": "mem://note", "start_line": 2, "end_line": 2}),
+        )],
+        |request| {
+            let state = provider.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "ordinary read ran before approval");
+            assert!(state.route_requests.is_empty(), "route ran before approval");
+            assert_eq!(state.preview_requests.len(), 1);
+            assert_eq!(state.preview_requests[0].path, "note");
+            assert_eq!(state.preview_requests[0].intent, FileOperation::Read);
+            assert_eq!(state.preview_route_counts, vec![0]);
+            drop(state);
+            let wire = serde_json::to_string(request).unwrap();
+            assert!(!wire.contains("version"), "version leaked onto wire: {wire}");
+            assert_eq!(
+                request.preview
+                    .as_ref()
+                    .and_then(preview_read_content),
+                Some((TextFormat::Plain, "beta\n")),
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(approvals.len(), 1);
+    envelope(&results[0], "success", &["mem://note"]);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.preview_requests.len(), 1);
+        assert_eq!(state.approved_reads.len(), 1);
+        assert_eq!(state.approved_reads[0].1, VirtualFileVersion("7".into()));
+        assert_eq!(state.approved_reads[0].0.path, "note");
+    }
+
+    // Without explicit bounds the invocation-captured default cap bounds preview text too.
+    let (default_results, _) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("preview-default", "read", json!({"path": "mem://note"}))],
+        |request| {
+            assert_eq!(
+                request.preview
+                    .as_ref()
+                    .and_then(preview_read_content),
+                Some((TextFormat::Plain, "alph")),
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!default_results[0].is_error, "{}", default_results[0].output);
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.preview_requests.len(), 2);
+    assert_eq!(state.approved_reads.len(), 2);
+    assert!(state.approved_reads.iter().all(|(_, expected)| *expected == VirtualFileVersion("7".into())));
+    assert_eq!(state.preview_scopes, vec![scope.id(), scope.id()]);
+    assert!(state.preview_requests.iter().all(|request| request.intent == FileOperation::Read));
+}
+
+#[tokio::test]
+async fn forwarded_and_disk_ask_previews_carry_only_their_own_hop_content() {
+    let (_temp, root, target) = fixture(json!([
+        {"path": "alias://secret", "operation": "read", "action": "ask"},
+        {"path": "mem://secret", "operation": "read", "action": "ask"}
+    ]))
+    .await;
+    {
+        let mut state = target.0.lock().unwrap();
+        state.files.insert("secret".into(), ("target-body\n".into(), 1));
+        state.approval_previews.insert(
+            "secret".into(),
+            preview_entry("target-preview\n", TextFormat::Markdown, None),
+        );
+    }
+    let source = provider_with(Some(virtual_forward("mem://secret")), &[]);
+    source.0.lock().unwrap().approval_previews.insert(
+        "secret".into(),
+        preview_entry("alias-preview\n", TextFormat::Plain, None),
+    );
+    register_provider(&root, "alias", &source);
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let target_for_check = target.clone();
+    let source_for_check = source.clone();
+
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("preview-hop-split", "read", json!({"path": "alias://secret"}))],
+        move |request| {
+            assert!(target_for_check.0.lock().unwrap().requests.is_empty());
+            assert!(source_for_check.0.lock().unwrap().requests.is_empty());
+            let ApprovalOperation::VirtualFile { path, .. } = &request.operation else {
+                panic!("expected virtual approval: {request:?}");
+            };
+            if path == "alias://secret" {
+                assert_eq!(
+                    request.preview.as_ref().and_then(preview_read_content),
+                    Some((TextFormat::Plain, "alias-preview\n")),
+                );
+            } else {
+                assert_eq!(path, "mem://secret");
+                assert_eq!(
+                    request.preview.as_ref().and_then(preview_read_content),
+                    Some((TextFormat::Markdown, "target-preview\n")),
+                );
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(approvals.len(), 2);
+    assert_eq!(source.0.lock().unwrap().preview_route_counts, vec![0]);
+    assert_eq!(target.0.lock().unwrap().preview_route_counts, vec![0]);
+    assert_eq!(source.0.lock().unwrap().preview_requests.len(), 1);
+    assert_eq!(target.0.lock().unwrap().preview_requests.len(), 1);
+    assert_eq!(
+        target.0.lock().unwrap().preview_requests[0].path,
+        "secret".to_string(),
+        "target callback saw hop request, not alias URI",
+    );
+
+    // A forwarded disk hop's own File approval never inherits upstream preview content.
+    let disk_temp = TempDir::new().unwrap();
+    let workspace = disk_temp.path().canonicalize().unwrap();
+    let disk_file = workspace.join("disk-preview-only.txt");
+    std::fs::write(&disk_file, "disk-only-secret-body\n").unwrap();
+    let (disk_root, _extension) = initialized(section_with(
+        &workspace,
+        json!({
+            "edit_mode": "apply_patch",
+            "file_policy": [{"path": "disk-preview-only.txt", "operation": "read", "action": "ask"}],
+            "virtual_files": [{"path": "alias://disk-item", "operation": "read", "action": "ask"}]
+        }),
+    ))
+    .await;
+    let disk_source = provider_with(
+        Some(disk_forward(disk_file.clone(), Some(vec![workspace.clone()]))),
+        &[],
+    );
+    disk_source.0.lock().unwrap().approval_previews.insert(
+        "disk-item".into(),
+        preview_entry("upstream-only-body\n", TextFormat::Plain, None),
+    );
+    register_provider(&disk_root, "alias", &disk_source);
+    let disk_owner = disk_root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let disk_scope = caller(&disk_root);
+    let (disk_results, disk_approvals) = execute_with_approval(
+        &disk_scope,
+        &disk_owner,
+        vec![call("preview-disk-split", "read", json!({"path": "alias://disk-item"}))],
+        |request| {
+            match &request.operation {
+                ApprovalOperation::VirtualFile { .. } => {
+                    assert_eq!(
+                        request.preview.as_ref().and_then(preview_read_content),
+                        Some((TextFormat::Plain, "upstream-only-body\n")),
+                    );
+                }
+                ApprovalOperation::File { .. } => {
+                    assert_eq!(request.preview.as_ref().and_then(preview_read_content), None);
+                    assert!(matches!(
+                        request.preview,
+                        Some(FileApprovalPreview::Read { content: None, .. })
+                    ));
+                }
+                other => panic!("unexpected approval operation: {other:?}"),
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!disk_results[0].is_error, "{}", disk_results[0].output);
+    assert_eq!(disk_approvals.len(), 2);
+    assert_eq!(disk_source.0.lock().unwrap().preview_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn read_approval_preview_not_called_for_allow_deny_or_edit_intent() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://auto", "operation": "read", "action": "allow"},
+        {"path": "mem://blocked", "operation": "read", "action": "deny"},
+        {"path": "mem://note", "operation": "edit", "action": "ask"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("auto".into(), ("auto body\n".into(), 1));
+        state.files.insert("note".into(), ("edit body\n".into(), 1));
+        for key in ["auto", "blocked", "note"] {
+            state.approval_previews.insert(
+                key.into(),
+                preview_entry("must-not-be-consulted", TextFormat::Plain, None),
+            );
+        }
+    }
+    let scope = caller(&root);
+    let auto = run(&scope, "read", json!({"path": "mem://auto"})).await;
+    assert!(!auto.is_error, "{}", auto.output);
+    let blocked = run(&scope, "read", json!({"path": "mem://blocked"})).await;
+    assert!(blocked.is_error);
+
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let (edit_results, edit_approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "edit-ask-no-preview",
+            "edit",
+            json!({"input": "*** Begin Patch\n*** Update File: mem://note\n@@\n-edit body\n+changed body\n*** End Patch\n"}),
+        )],
+        |request| {
+            // Virtual edit's first Ask is the proposed Edit instruction preview (Edit intent),
+            // before any preimage read; it must never invoke read_approval_preview.
+            assert!(matches!(
+                request.preview,
+                Some(FileApprovalPreview::Edit { .. })
+            ));
+            assert!(matches!(
+                &request.operation,
+                rcode_protocol::ApprovalOperation::VirtualFile { action, .. } if *action == FileOperation::Edit
+            ));
+            ApprovalResponse::Deny(Some("skip edit".into()))
+        },
+    )
+    .await;
+    assert!(edit_results[0].is_error);
+    assert!(!edit_results[0].output.contains("must-not-be-consulted"), "{}", edit_results[0].output);
+    assert_eq!(edit_approvals.len(), 1);
+    assert!(provider.0.lock().unwrap().requests.iter().all(|request| request.path != "note"), "denied edit read the target preimage");
+    assert!(
+        provider.0.lock().unwrap().preview_requests.is_empty(),
+        "read_approval_preview must never run for Allow, Deny or Edit intents",
+    );
+}
+
+#[tokio::test]
+async fn stale_ask_preview_version_fails_closed_dropping_new_text_and_feedback() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://note", "operation": "read", "action": "ask"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("note".into(), ("reviewed-body\n".into(), 1));
+        state.approval_previews.insert(
+            "note".into(),
+            preview_entry("reviewed-body\n", TextFormat::Plain, Some("1")),
+        );
+    }
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let provider_for_change = provider.clone();
+
+    let (results, _) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("stale-read", "read", json!({"path": "mem://note"}))],
+        move |_| {
+            // Accepted change lands after the reviewer preview but before approval completes.
+            let mut state = provider_for_change.0.lock().unwrap();
+            state.files.insert(
+                "note".into(),
+                ("post-approval-secret-body\n".into(), 2),
+            );
+            state.snapshot_feedback.insert(
+                "note".into(),
+                VirtualFileFeedback {
+                    message: Some("post-approval-secret-feedback".into()),
+                    ..VirtualFileFeedback::default()
+                },
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(results[0].is_error, "stale read must fail closed: {}", results[0].output);
+    assert!(!results[0].output.contains("post-approval-secret-body"), "{}", results[0].output);
+    assert!(!results[0].output.contains("post-approval-secret-feedback"), "{}", results[0].output);
+    let value: Value = serde_json::from_str(&results[0].output).unwrap();
+    let error = value["results"][0]["error"].as_str().expect("error text");
+    assert!(error.contains("virtual file changed after the approval preview"), "{error}");
+    assert!(!error.contains("post-approval-secret"), "{error}");
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.preview_requests.len(), 1);
+    assert_eq!(state.approved_reads.len(), 1);
+    assert_eq!(state.approved_reads[0].1, VirtualFileVersion("1".into()));
+    assert_eq!(state.requests.len(), 1, "approved read ran once post-approval");
+}
+
+#[tokio::test]
+async fn forwarded_preview_versions_compare_only_final_local_hop() {
+    let (_temp, root, target) = fixture(json!([
+        {"path": "alias://note", "operation": "read", "action": "ask"},
+        {"path": "mem://note", "operation": "read", "action": "ask"}
+    ]))
+    .await;
+    {
+        let mut state = target.0.lock().unwrap();
+        state.files.insert("note".into(), ("final-body\n".into(), 5));
+        // Final preview supplies content with no version token: upstream token must not be compared.
+        state.approval_previews.insert(
+            "note".into(),
+            preview_entry("final-preview\n", TextFormat::Plain, None),
+        );
+    }
+    let source = provider_with(Some(virtual_forward("mem://note")), &[]);
+    source.0.lock().unwrap().approval_previews.insert(
+        "note".into(),
+        preview_entry("upstream-preview\n", TextFormat::Plain, Some("999-upstream")),
+    );
+    register_provider(&root, "alias", &source);
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("forward-version-none", "read", json!({"path": "alias://note"}))],
+        |request| {
+            if matches!(&request.operation, ApprovalOperation::VirtualFile { path, .. } if path == "alias://note") {
+                assert_eq!(
+                    request.preview.as_ref().and_then(preview_read_content),
+                    Some((TextFormat::Plain, "upstream-preview\n")),
+                );
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "upstream version must not be compared to final read: {}", results[0].output);
+    assert_eq!(approvals.len(), 2);
+    envelope(&results[0], "success", &["alias://note"]);
+    assert!(target.0.lock().unwrap().approved_reads.is_empty(), "None version uses ordinary read");
+    assert!(source.0.lock().unwrap().approved_reads.is_empty(), "upstream hop never calls read_approved");
+
+    // Now give the final local hop a version and advance it during its approval: fail closed
+    // without leaking the forwarded destination or the post-preview body.
+    target.0.lock().unwrap().approval_previews.insert(
+        "note".into(),
+        preview_entry("final-preview\n", TextFormat::Plain, Some("5")),
+    );
+    let target_for_change = target.clone();
+    let (stale_results, stale_approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("forward-stale-final", "read", json!({"path": "alias://note"}))],
+        move |request| {
+            if matches!(&request.operation, ApprovalOperation::VirtualFile { path, .. } if path == "mem://note") {
+                target_for_change
+                    .0
+                    .lock()
+                    .unwrap()
+                    .files
+                    .insert("note".into(), ("forwarded-stale-secret\n".into(), 6));
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert_eq!(stale_approvals.len(), 2);
+    assert!(stale_results[0].is_error, "stale final hop must fail closed");
+    assert!(!stale_results[0].output.contains("mem://note"), "{}", stale_results[0].output);
+    assert!(!stale_results[0].output.contains("forwarded-stale-secret"), "{}", stale_results[0].output);
+    let value: Value = serde_json::from_str(&stale_results[0].output).unwrap();
+    assert_eq!(value["results"][0]["path"], json!("alias://note"));
+    let error = value["results"][0]["error"].as_str().expect("error text");
+    assert!(error.contains("virtual file changed after the approval preview"), "{error}");
+    assert_eq!(target.0.lock().unwrap().approved_reads.len(), 1);
+    assert!(source.0.lock().unwrap().approved_reads.is_empty(), "intermediate hop never uses read_approved");
+}
+
+#[tokio::test]
+async fn read_approved_denial_bypass_and_post_read_still_protects_content() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://note", "operation": "read", "action": "ask"},
+        {"path": "mem://auto", "operation": "read", "action": "allow"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("note".into(), ("confidential-current-body\n".into(), 1));
+        state.files.insert("auto".into(), ("auto-confidential-body\n".into(), 3));
+        state.approval_previews.insert(
+            "note".into(),
+            preview_entry("reviewed-note\n", TextFormat::Plain, Some("1")),
+        );
+        state.approval_previews.insert(
+            "auto".into(),
+            preview_entry("auto-preview\n", TextFormat::Plain, Some("3")),
+        );
+    }
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+
+    // Denied Ask never reaches read_approved OR ordinary read.
+    let (denied, _) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("denied-ask", "read", json!({"path": "mem://note"}))],
+        |_| ApprovalResponse::Deny(Some("not allowed".into())),
+    )
+    .await;
+    assert!(denied[0].is_error);
+    {
+        let state = provider.0.lock().unwrap();
+        assert!(state.approved_reads.is_empty());
+        assert!(state.requests.is_empty(), "denied read performed content I/O");
+        assert_eq!(state.preview_requests.len(), 1);
+    }
+
+    // Allow-policy hop never calls read_approved even with a preview version configured.
+    let auto = run(&scope, "read", json!({"path": "mem://auto"})).await;
+    assert!(!auto.is_error, "{}", auto.output);
+    assert!(provider.0.lock().unwrap().approved_reads.is_empty());
+
+    // Overriding read_approved returns a mismatched snapshot version: runtime still rejects.
+    provider.0.lock().unwrap().approved_read_wrong_version = true;
+    let (mismatch, _) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("override-mismatch", "read", json!({"path": "mem://note"}))],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(mismatch[0].is_error);
+    assert!(!mismatch[0].output.contains("confidential-current-body"), "{}", mismatch[0].output);
+    assert!(!mismatch[0].output.contains("override-mismatched-version"), "{}", mismatch[0].output);
+    let value: Value = serde_json::from_str(&mismatch[0].output).unwrap();
+    let error = value["results"][0]["error"].as_str().expect("error text");
+    assert!(error.contains("virtual file changed after the approval preview"), "{error}");
+    assert_eq!(provider.0.lock().unwrap().approved_reads.len(), 1);
+
+    // Provider-side read_approved stale refusal also fails closed value-free.
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.approved_read_wrong_version = false;
+        state.approved_read_error = Some("provider-stale-secret-detail".into());
+    }
+    let (provider_err, _) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("provider-stale", "read", json!({"path": "mem://note"}))],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(provider_err[0].is_error);
+    assert!(!provider_err[0].output.contains("provider-stale-secret-detail"), "{}", provider_err[0].output);
+    assert!(!provider_err[0].output.contains("confidential-current-body"), "{}", provider_err[0].output);
+    let value: Value = serde_json::from_str(&provider_err[0].output).unwrap();
+    let error = value["results"][0]["error"].as_str().expect("error text");
+    assert!(error.contains("virtual file changed after the approval preview"), "{error}");
+    assert_eq!(provider.0.lock().unwrap().approved_reads.len(), 2);
 }

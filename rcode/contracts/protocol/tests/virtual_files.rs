@@ -357,6 +357,91 @@ fn request_intent_and_feedback_contract() {
 }
 
 #[test]
+fn provider_read_approval_preview_defaults_to_none_without_io() {
+    struct CountingProvider {
+        reads: AtomicUsize,
+        commits: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl VirtualFileProvider for CountingProvider {
+        async fn read(&self, _: &Scope, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        async fn commit(&self, _: &Scope, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
+        }
+    }
+
+    let scope = Scope::new_root(serde_json::Map::new());
+    let request = trusted_request(FileOperation::Read, "values/key");
+    let concrete = Arc::new(CountingProvider {
+        reads: AtomicUsize::new(0),
+        commits: AtomicUsize::new(0),
+    });
+    let provider: Arc<dyn VirtualFileProvider> = concrete.clone();
+    assert!(block_on(provider.read_approval_preview(&scope, &request)).is_none());
+    assert_eq!(concrete.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(concrete.commits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn provider_read_approved_defaults_to_plain_read_delegation() {
+    struct ReadProvider {
+        reads: AtomicUsize,
+        routes: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl VirtualFileProvider for ReadProvider {
+        async fn read(&self, _: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if request.path == "missing" {
+                return Ok(None);
+            }
+            Ok(Some(VirtualFileSnapshot {
+                text: format!("intent:{:?}", request.intent),
+                version: VirtualFileVersion("current-v".into()),
+                feedback: None,
+            }))
+        }
+        async fn commit(&self, _: &Scope, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+            Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
+        }
+        async fn route(&self, _: &Scope, _: &VirtualFileRequest) -> CoreResult<VirtualFileRoute> {
+            self.routes.fetch_add(1, Ordering::SeqCst);
+            Ok(VirtualFileRoute::Local)
+        }
+    }
+
+    let scope = Scope::new_root(serde_json::Map::new());
+    let request = trusted_request(FileOperation::Read, "values/key");
+    let concrete = Arc::new(ReadProvider { reads: AtomicUsize::new(0), routes: AtomicUsize::new(0) });
+    let provider: Arc<dyn VirtualFileProvider> = concrete.clone();
+
+    // Default performs no provider-side version check and delegates verbatim to `read`.
+    let approved = block_on(provider.read_approved(
+        &scope,
+        &request,
+        &VirtualFileVersion("stale-preview-v".into()),
+    )).unwrap();
+    assert_eq!(
+        approved,
+        Some(VirtualFileSnapshot {
+            text: "intent:Read".into(),
+            version: VirtualFileVersion("current-v".into()),
+            feedback: None,
+        })
+    );
+    assert_eq!(
+        block_on(provider.read_approved(&scope, &trusted_request(FileOperation::Read, "missing"), &VirtualFileVersion("v".into()))).unwrap(),
+        None
+    );
+    assert_eq!(concrete.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(concrete.routes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn virtual_approval_wire_omits_missing_destination() {
     let operation = ApprovalOperation::VirtualFile {
         action: FileOperation::Edit,

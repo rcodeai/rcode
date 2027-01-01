@@ -21,6 +21,7 @@ use rcode_protocol::{
     VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
     VirtualFileFeedback, VirtualFilePolicy, VirtualFileProvider, VirtualFileRegistry,
     VirtualFileRequest, VirtualFileRoute, VirtualFileSnapshot, VirtualFileVersion,
+    VirtualReadApprovalPreview,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,13 @@ struct ProviderState {
     route_failure: bool,
     route_requests: Vec<VirtualFileRequest>,
     route_scopes: Vec<ScopeId>,
+    approval_previews: HashMap<String, VirtualReadApprovalPreview>,
+    preview_requests: Vec<VirtualFileRequest>,
+    preview_scopes: Vec<ScopeId>,
+    preview_route_counts: Vec<usize>,
+    approved_reads: Vec<(VirtualFileRequest, VirtualFileVersion)>,
+    approved_read_wrong_version: bool,
+    approved_read_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -200,6 +208,47 @@ impl VirtualFileProvider for TextProvider {
             .cloned()
             .or_else(|| state.route.clone())
             .unwrap_or(VirtualFileRoute::Local))
+    }
+
+    async fn read_approval_preview(
+        &self,
+        scope: &Scope,
+        request: &VirtualFileRequest,
+    ) -> Option<VirtualReadApprovalPreview> {
+        let mut state = self.0.lock().unwrap();
+        state.preview_requests.push(request.clone());
+        state.preview_scopes.push(scope.id());
+        let route_count = state.route_requests.len();
+        state.preview_route_counts.push(route_count);
+        state.approval_previews.get(&request.path).cloned()
+    }
+
+    async fn read_approved(
+        &self,
+        scope: &Scope,
+        request: &VirtualFileRequest,
+        expected: &VirtualFileVersion,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        let mut state = self.0.lock().unwrap();
+        state.approved_reads.push((request.clone(), expected.clone()));
+        state.scopes.push(scope.id());
+        state.requests.push(request.clone());
+        if let Some(message) = state.approved_read_error.clone() {
+            return Err(CoreError::External {
+                extension: "virtual_test".into(),
+                message,
+            });
+        }
+        let wrong_version = state.approved_read_wrong_version;
+        Ok(state.files.get(&request.path).map(|(text, version)| VirtualFileSnapshot {
+            text: text.clone(),
+            version: if wrong_version {
+                VirtualFileVersion("override-mismatched-version".into())
+            } else {
+                VirtualFileVersion(version.to_string())
+            },
+            feedback: state.snapshot_feedback.get(&request.path).cloned(),
+        }))
     }
 }
 

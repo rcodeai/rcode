@@ -185,6 +185,10 @@ Dotted keys and prefixes use exact canonical TOML dotted-key syntax. A segment i
 
 `config://values/<key>` reads one declared safely readable setting as a single canonical TOML literal with a stable opaque version. Declared keys remain readable from released owner defaults even when unset. Unknown, withheld, unproven, or command-derived values fail closed and are unavailable to `Read` and `Edit`.
 
+On a `values/<key>` `Read` `Ask` approval only, the provider's reviewer-only `read_approval_preview` returns canonical TOML literal text with `format: Plain` (`"plain"`) for the exact released ordinary CQC safe projection under the loader transaction gate. Other routes, non-`Read` intents, sensitive, credential, write-only, unknown, unproven, or command-derived values return `None`. It never calls `read`/`read_values`, resolves commands, or exposes feedback or partial values.
+
+The preview sets no `readable_authorized` proof and grants no read credit or write authority. Its epoch token stays runtime-internal and never enters preview JSON. If the accepted configuration epoch advances after approval, the post-approval `read` token mismatch denies the stale read without exposing changed content; an unchanged epoch proceeds through the normal authorized read.
+
 `write` accepts any valid canonical key path, including ordinary, write-only, unknown, or unregistered keys. Its blind metadata-only preimage returns empty text and an opaque token without revealing existence or value. Ordinary `edit` requires a safely readable declared key and its current literal.
 
 `values` `write` and `edit` accept one nonexecutable TOML value expression, apply replacement `set` semantics to the shared temporary overlay, and reject `Delete`, `Move`, executable `!command` values, and overrides of `config_loader.path`, `config_loader.env_prefix`, or their ancestors. Escaped `\\!` remains literal. Replacement is not a deep merge: writing an aggregate, table, or array replaces its whole value and subtree, so target exact leaves when changing one setting.

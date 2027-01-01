@@ -1,6 +1,8 @@
 //! Virtual file provider contracts and instance-bound registry (PROTO-API-04).
 
-use crate::{AgentContextState, FileAction, FileOperation, TurnState};
+use crate::{
+    AgentContextState, FileAction, FileOperation, TurnState, VirtualReadApprovalPreview,
+};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -252,6 +254,24 @@ pub trait VirtualFileProvider: Send + Sync {
     ///   `feedback` is internal and never exposed.
     async fn read(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>>;
 
+    /// Approved final-hop read for a `Read` whose approval preview captured `expected` version.
+    ///
+    /// Default delegates to [`VirtualFileProvider::read`] with the identical result and contract
+    /// and performs no extra provider-side version check. Called by tool runtime only on the
+    /// approved final local virtual hop; overriding providers check version equality inside their
+    /// own transaction before marking credit or returning content, and runtime still compares the
+    /// returned snapshot `version` after this method returns. Never triggers an early `route` call.
+    ///
+    /// Spec: PROTO-API-04
+    async fn read_approved(
+        &self,
+        scope: &Scope,
+        request: &VirtualFileRequest,
+        _expected: &VirtualFileVersion,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        self.read(scope, request).await
+    }
+
     /// Atomically compares every expectation in `commit` and applies the final result, failing
     /// without mutation on mismatch. Never interprets edit instructions.
     ///
@@ -292,6 +312,24 @@ pub trait VirtualFileProvider: Send + Sync {
     ///
     /// Synchronous, zero I/O, no `Tool` callbacks; defaults to `None`. Spec: PROTO-API-04
     fn detail_read_budget_chars(&self, _request: &VirtualFileRequest) -> Option<usize> {
+        None
+    }
+
+    /// Optional reviewer-only content preview for a `Read` hop that resolved to `Ask`.
+    ///
+    /// Defaults to `None`. Called by tool runtime on the pinned hop provider with the trusted
+    /// scope and request just before that hop's approval request; never for `Allow`, `Deny`,
+    /// preimage or non-`Read` intents. Must not call `route` or ordinary `read`, forward to
+    /// another target, mutate state, or grant access/read credit. Returned `version` stays
+    /// process-local to runtime for stale detection; `content` alone becomes wire preview text
+    /// after runtime applies the invocation's captured read selection.
+    ///
+    /// Spec: PROTO-API-04
+    async fn read_approval_preview(
+        &self,
+        _scope: &Scope,
+        _request: &VirtualFileRequest,
+    ) -> Option<VirtualReadApprovalPreview> {
         None
     }
 }

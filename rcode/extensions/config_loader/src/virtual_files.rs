@@ -14,10 +14,10 @@ use crate::{lock, LoaderCore, ReloadPermit};
 use rcode_config_contract::{BindingGraph, BindingRegistry, EditorError, GuideSource};
 use rcode_core::{ConfigPath, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    FileAction, FileOperation, StatusBarRegistry, ToolRegistry, VirtualFileChange,
-    VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected, VirtualFileFeedback,
-    VirtualFileProvider, VirtualFileRegistration, VirtualFileRegistry, VirtualFileRequest,
-    VirtualFileSnapshot, VirtualFileVersion,
+    ApprovalPreviewContent, FileAction, FileOperation, StatusBarRegistry, TextFormat, ToolRegistry,
+    VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
+    VirtualFileFeedback, VirtualFileProvider, VirtualFileRegistration, VirtualFileRegistry,
+    VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion, VirtualReadApprovalPreview,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -737,6 +737,41 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
         }
     }
 
+    async fn read_approved(
+        &self,
+        scope: &Scope,
+        request: &VirtualFileRequest,
+        expected: &VirtualFileVersion,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        if request.intent != FileOperation::Read {
+            return self.read(scope, request).await;
+        }
+        let path = match parse_route(&request.path) {
+            Ok(VirtualRoute::Values(path)) => path,
+            _ => return self.read(scope, request).await,
+        };
+        let (core, session_scope) = self.session()?;
+        let (permit, transaction) = editor::enter_locked_transaction(&core, &session_scope)
+            .await
+            .map_err(map_editor_error)?;
+        if !crate::transaction::valid_overlay_path(path.segments()) {
+            return Err(provider_error(PATH_FORBIDDEN));
+        }
+        let canonical = catalog::render_canonical_segments(path.segments());
+        let matches_expected = lock(&core.state).virtual_files.verify(
+            expected,
+            VirtualFileRouteKind::Values,
+            &canonical,
+            VirtualFileTokenKind::Readable,
+        );
+        if !matches_expected {
+            return Err(provider_error(COMMIT_CONFLICT));
+        }
+        let snapshot = read_values(&core, &session_scope, &path, transaction).await?;
+        drop(permit);
+        Ok(snapshot)
+    }
+
     async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
         if request.intent != FileOperation::Read {
             return FileAction::Ask;
@@ -748,6 +783,54 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
                 | VirtualRoute::Guides(_),
             ) => FileAction::Allow,
             _ => FileAction::Ask,
+        }
+    }
+
+    async fn read_approval_preview(
+        &self,
+        _scope: &Scope,
+        request: &VirtualFileRequest,
+    ) -> Option<VirtualReadApprovalPreview> {
+        if request.intent != FileOperation::Read {
+            return None;
+        }
+        let Ok((core, scope)) = self.session() else {
+            return None;
+        };
+        let Ok((permit, transaction)) = editor::enter_locked_transaction(&core, &scope).await else {
+            return None;
+        };
+        let Ok(VirtualRoute::Values(path)) = parse_route(&request.path) else {
+            return None;
+        };
+        if !crate::transaction::valid_overlay_path(path.segments()) {
+            return None;
+        }
+        let registry = Self::registry(&scope);
+        let Ok(graph) = catalog::verify_bindings(registry.as_deref()) else {
+            return None;
+        };
+        let Ok(Some(captured)) = core.capture_value(&scope, &graph, &path) else {
+            return None;
+        };
+        let canonical = catalog::render_canonical_segments(path.segments());
+        let (version, _) = capture_readable_token(&core, &canonical);
+        drop(transaction);
+        let rendered = captured
+            .render(&scope, graph, registry.as_deref())
+            .await;
+        drop(permit);
+        match (rendered.sensitivity, rendered.value) {
+            (catalog::SensitivityClass::Ordinary, Some(value)) => {
+                Some(VirtualReadApprovalPreview {
+                    content: ApprovalPreviewContent {
+                        format: TextFormat::Plain,
+                        text: value.as_str().to_string(),
+                    },
+                    version: Some(version),
+                })
+            }
+            _ => None,
         }
     }
 }
