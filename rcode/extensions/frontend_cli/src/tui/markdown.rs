@@ -3028,6 +3028,11 @@ fn syntax_for_alias(alias: &LanguageAlias) -> Option<SelectedSyntax> {
 fn syntax_for_info(info: &str) -> Option<SelectedSyntax> {
     let label = info.split_whitespace().next()?;
     if let Some(alias) = language_alias(label) {
+        // Shell dialect fences resolve through the same mapping and bash fallback
+        // as approval shell highlighting (`CLI-API-03`, `CLI-API-10`).
+        if is_shell_dialect_target(alias.target) {
+            return shell_syntax(label);
+        }
         return syntax_for_alias(alias);
     }
     let set = SyntaxSetKind::Default;
@@ -3235,6 +3240,61 @@ fn highlight_preview_with_syntax(
     Some(rows)
 }
 
+/// Plain terminal-safe segment block for `TextFormat::Plain` tool results (no Markdown parsing).
+pub(super) fn plain_block(text: &str, base: Style) -> RenderedBlock {
+    let encoded = crate::approval::display_preview_text(text);
+    let rows = encoded
+        .split('\n')
+        .map(|line| {
+            let mut row = Row::new(true);
+            row.push(line, base);
+            row.sanitize();
+            Item::Line(row)
+        })
+        .collect();
+    RenderedBlock { rows }
+}
+
+/// Sanitized Markdown lines for `TextFormat::Markdown` approval preview content.
+pub(super) fn render_markdown_preview(content: &str, highlight: bool) -> Vec<Line<'static>> {
+    let lines = content.lines().collect::<Vec<_>>();
+    let block = render_block(&lines, Style::default(), &Carry::default(), highlight);
+    let mut output = Vec::new();
+    for item in block.rows {
+        match item {
+            Item::Line(mut row) => {
+                row.sanitize();
+                output.push(line_from_row(&row));
+            }
+            Item::Table(table) => {
+                let prefix_width = table
+                    .prefix
+                    .iter()
+                    .map(|(text, _)| display_width(text))
+                    .sum::<usize>();
+                let width = table
+                    .widths
+                    .iter()
+                    .sum::<usize>()
+                    .saturating_add(table.widths.len().saturating_sub(1) * 3)
+                    .saturating_add(prefix_width)
+                    .saturating_add(8)
+                    .max(1);
+                for row_index in 0..table.row_count() {
+                    for mut row in table.layout_row(row_index, width) {
+                        row.sanitize();
+                        output.push(line_from_row(&row));
+                    }
+                }
+            }
+        }
+    }
+    if output.is_empty() {
+        output.push(Line::raw(String::new()));
+    }
+    output
+}
+
 fn line_from_row(row: &Row) -> Line<'static> {
     if row.spans.is_empty() {
         return Line::raw(String::new());
@@ -3253,6 +3313,24 @@ fn line_from_row(row: &Row) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_preview_keeps_original_escapes_and_sanitizes_controls_after_render() {
+        let lines = render_markdown_preview(
+            "`C:\\tools\\bin` and \\*literal\\* and plain C:\\dir\u{1b}[2J\u{7}",
+            false,
+        );
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .collect();
+        let joined = texts.join("\n");
+        assert!(joined.contains(r"C:\tools\bin"), "{joined}");
+        assert!(joined.contains("*literal*"), "{joined}");
+        assert!(joined.contains(r"C:\dir"), "{joined}");
+        assert!(!joined.contains(r"C:\\tools") && !joined.contains(r"C:\\dir"), "{joined}");
+        assert!(!joined.contains('\u{1b}') && !joined.contains('\u{7}'), "{joined}");
+    }
 
     fn line_rows(block: &RenderedBlock) -> Vec<Row> {
         block
@@ -3317,6 +3395,32 @@ mod tests {
         let span = row.spans.first().expect("unknown token");
         assert_eq!(span.base.fg, Some(CODE_COLOR));
         assert!(span.highlighted.is_none());
+    }
+
+    #[test]
+    fn shell_fence_language_tags_resolve_like_approval_shell_dialects() {
+        // Tags emitted by shell result display provenance plus common aliases.
+        for (tag, dialect) in [
+            ("bash", "bash"),
+            ("bash", "sh"),
+            ("bash", "shell"),
+            ("bash", "unknown"),
+            ("zsh", "zsh"),
+            ("fish", "fish"),
+            ("bat", "bat"),
+            ("bat", "cmd"),
+            ("powershell", "powershell"),
+            ("powershell", "pwsh"),
+        ] {
+            let fence = syntax_for_info(tag).expect("fence grammar selected");
+            let approval = shell_syntax(dialect).expect("approval grammar selected");
+            assert_eq!(
+                fence.syntax.scope, approval.syntax.scope,
+                "tag {tag} vs dialect {dialect}"
+            );
+            assert!(fence.set == approval.set, "tag {tag} vs dialect {dialect}");
+        }
+        assert!(syntax_for_info("").is_none(), "bare output fence has no grammar");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use rcode_protocol::{
     keys, AgentContextState, AgentId, BgTaskId, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot,
     BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome,
     BgTaskWaitReceipt, BgTaskWaitRequest, ParamType, Tool, ToolCallRequest, ToolCallResult,
-    ToolDefinition, ToolPresentationHandle, ToolResultDisplay, WorkspacePolicy,
+    ToolDefinition, ToolPresentationHandle, ToolResultDisplay, ToolResultSegment, WorkspacePolicy,
     register_bgtask_wait_receipt, take_bgtask_wait_receipt,
 };
 use serde_json::{Map, Value};
@@ -235,8 +235,11 @@ impl Tool for BgtaskListTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
-            markdown,
-            max_lines: None,
+            segments: vec![ToolResultSegment {
+                text: markdown,
+                format: rcode_protocol::TextFormat::Markdown,
+                max_lines: None,
+            }],
             header_suffix: None,
             failure_reason: None,
         })
@@ -306,8 +309,11 @@ impl Tool for BgtaskGetTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
-            markdown,
-            max_lines: None,
+            segments: vec![ToolResultSegment {
+                text: markdown,
+                format: rcode_protocol::TextFormat::Markdown,
+                max_lines: None,
+            }],
             header_suffix: None,
             failure_reason: None,
         })
@@ -526,5 +532,43 @@ impl Tool for BgtaskWaitTool {
             register_bgtask_wait_receipt(scope, &execution_id, receipt)?;
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::{BgtaskGetTool, BgtaskListTool};
+    use rcode_protocol::{Tool, ToolCallRequest, ToolCallResult};
+
+    fn render(tool: &dyn Tool, output: &str) -> Option<rcode_protocol::ToolResultDisplay> {
+        let call = ToolCallRequest {
+            id: "bg-1".to_string(),
+            name: tool.definition().name,
+            arguments: serde_json::Map::new(),
+        };
+        let result = ToolCallResult {
+            call_id: "bg-1".to_string(),
+            name: tool.definition().name,
+            output: output.to_string(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        };
+        tool.render_result(&call, &result, None, false)
+    }
+
+    #[test]
+    fn background_renderers_return_single_literal_segments() {
+        for display in [
+            render(&BgtaskListTool, "task-1: running"),
+            render(&BgtaskGetTool, "task-1: done"),
+        ] {
+            let display = display.expect("display");
+            assert_eq!(display.segments.len(), 1);
+            assert_eq!(display.segments[0].max_lines, None);
+            assert!(display.segments[0].text.starts_with("```\n"));
+            assert!(display.segments[0].text.contains("task-1"));
+        }
+        assert!(render(&BgtaskListTool, "").is_none());
     }
 }

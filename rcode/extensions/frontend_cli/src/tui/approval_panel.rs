@@ -256,7 +256,22 @@ impl PreviewPanel {
                 token.as_deref(),
                 highlight,
             ),
-            FileApprovalPreview::Read { .. } | FileApprovalPreview::EditPreimage => {
+            FileApprovalPreview::Read {
+                content: Some(content),
+                ..
+            } => match content.format {
+                rcode_protocol::TextFormat::Plain => {
+                    super::markdown::highlight_preview(&content.text, None, false)
+                }
+                rcode_protocol::TextFormat::Markdown => {
+                    super::markdown::render_markdown_preview(&content.text, highlight)
+                }
+            },
+            FileApprovalPreview::Read {
+                content: None,
+                ..
+            }
+            | FileApprovalPreview::EditPreimage => {
                 super::markdown::highlight_preview(body.as_ref(), None, false)
             }
         };
@@ -1958,6 +1973,7 @@ mod virtual_tests {
                     start_char: None,
                     end_char: None,
                     default_read_chars: 8000,
+                    content: None,
                 }),
             ),
             true,
@@ -1978,6 +1994,7 @@ mod virtual_tests {
                         start_char: None,
                         end_char: None,
                         default_read_chars: count,
+                        content: None,
                     }),
                 ),
                 true,
@@ -2006,6 +2023,7 @@ mod virtual_tests {
                     start_char: None,
                     end_char: None,
                     default_read_chars: 12500,
+                    content: None,
                 }),
             ),
             true,

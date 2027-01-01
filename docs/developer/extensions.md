@@ -371,21 +371,25 @@ A tool that needs live updates overrides `Tool::execute_presented` and uses the 
 
 `Tool::render_result(&self, call: &ToolCallRequest, result: &ToolCallResult, extra: Option<&serde_json::Map<String, serde_json::Value>>, hook_rewritten: bool) -> Option<ToolResultDisplay>` is an optional deterministic display-only callback defaulting to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, optional accepted provider extra, and the framework's rewrite flag. The flag applies to live, replayed, and background results; legacy history defaults it to false. Reference bridges are excluded; panics or failures never alter execution or re-execute tools.
 
-`ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, `header_suffix: Option<String>`, and `failure_reason: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 4), preserved only with Markdown and never a server-side cut.
+`ToolResultDisplay` contains `segments: Vec<ToolResultSegment>`, `header_suffix: Option<String>`, and `failure_reason: Option<String>`. Each `ToolResultSegment`, exported from `rcode_protocol` alongside `ToolResultDisplay`, groups `format: TextFormat` (`"plain"` or `"markdown"`), `text: String`, and `max_lines: Option<NonZeroU16>`; segment objects never emit a `markdown` key. `segments` is omitted when empty and defaults to empty on decode; there are no singular `markdown` or `max_lines` fields on `ToolResultDisplay`.
 
-`header_suffix` is terminal-safe single-line plain text of at most 256 Unicode scalar values, shown at the end of the header, and may stand alone with empty Markdown. `failure_reason` is an optional direct tool-owned reason honored only for confirmed failures, sanitized and bounded by the shared projection; it is never rendered as Markdown or as the header suffix.
+Each segment's `max_lines` is an advisory visual-row hint for brief clients (default 4 when omitted), preserved only with nonempty segment `text` and never a server-side cut.
 
-For trusted virtual or mixed results, `read`, `write`, and `edit` supply `failure_reason` from their owned provider extra and typed per-target output; legacy rows without trusted metadata use the shared generic projection and never parse result text.
+`header_suffix` is terminal-safe single-line plain text of at most 256 Unicode scalar values, shown at the end of the header, and may stand alone with empty `segments`. `failure_reason` is an optional direct tool-owned reason honored only for confirmed failures, sanitized and bounded by the shared projection; it is never rendered as Markdown or as the header suffix.
 
-Nonempty Markdown is capped at 65536 Unicode scalar values including an explicit `[truncated]` omission marker. This character cap is separate from the advisory visual-row line hint. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render framed Markdown below the tool according to shared clipping and visibility rules.
+Each segment's complete `text` is independently capped at 65,535 Unicode scalar values including `[truncated]` and any Markdown fence delimiters and language tag, with no aggregate cap. Clients render `Markdown` through sanitized Markdown and `Plain` as inert text without markup interpretation. Callback text is never stored: replay recomputes segments through the validated provider callback. Clients render framed segments below the tool with separators between adjacent rendered segments.
 
 When a before or after tool hook actually changes arguments or the outcome, the executor sets `hook_rewritten` (not on hook presence alone) by comparing with the hook input, excluding ordinary normalization, bounding, and framework options. The flag reaches live, replayed, and background callbacks, with legacy records defaulting to false. Clients show a separate rewrite notice once even when result frames are hidden; never store extra raw data for this.
 
-`ToolPresentationHandle::submit_extra(Map<String, Value>)` accepts one provider display object per invocation, at most 16 KiB as compact JSON. Duplicate, late, or oversized submissions are rejected without replacing accepted data, and submission closes at execution return or cancellation. Only a confirmed result retains it; unobserved, malformed, rejected, or unknown outcomes discard it.
+For trusted virtual or mixed results, `read`, `write`, and `edit` supply `failure_reason` from their owned provider extra and typed per-target output; legacy rows without trusted metadata use the shared generic projection and never parse result text.
+
+`ToolPresentationHandle::submit_extra(Map<String, Value>)` accepts one provider observation object per invocation, at most 512 KiB as compact serialized JSON for every provider, built-in or custom. Duplicate, late, or oversized submissions are rejected without replacing accepted data, and submission closes at execution return or cancellation. Only a confirmed result retains it; unobserved, malformed, rejected, or unknown outcomes discard it. This storage limit is separate from per-segment Markdown scalar caps.
 
 Accepted extra persists only as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical tool result. It is storage metadata, not conversation content: exclude it from model input, hooks, raw events, presentation DTOs, token accounting, continuation fingerprints, and cache identity. Callback Markdown is never stored there.
 
 Tools MUST NOT use extra, background report data, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
+
+Bounded execution provenance qualifies: `shell` may store its effective post-hook, pre-expansion `command` and `shell_type` in `provider_extra`, never result output and never an `env` map. If that stored command must be shortened to fit 512 KiB, it ends with an explicit omission marker and remains display-only; executed commands, canonical history, and full approval `command` text never change.
 
 Optionally return a stable nonempty `Tool::display_id(&self)` to verify replay ownership. Display eligibility and that ID are recorded in compact private metadata, never emitted in presentation DTOs. Replay validates the ordered assistant batch, position, session, call, and tool attribution, then pairs the current provider and passes saved extra only when the stable ID matches.
 
@@ -397,19 +401,21 @@ A settled wait's presentation carries ordered `consumed_report_execution_ids` fr
 
 Background task descriptions resolve from the original top-level description, otherwise the invocation summary, otherwise the tool name. Stored tasks, acknowledgements, and reports retain the resolved description, and the report presentation uses it as its title.
 
-Built-in display choices include `shell` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
+Built-in display choices include `shell` (`stream` and a bounded `tool` preview) and subagent launch/resume tools (`reference` links). With valid `command` and `shell_type` provenance, `shell` returns a dialect-tagged literal command fence segment (`max_lines: 4`) and a bare literal output fence segment (`max_lines: 8`); otherwise it returns only the output segment (`max_lines: 8`), never synthesizing a command.
+
+`read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
 
 `write` on disk shows the original requested content as additions only on confirmed success, without reading the old file. On virtual targets it presents only the confirmed value-free status and permitted feedback, never the requested content as a diff; `content_withheld` suppresses content presentation entirely. Only a rewritten disk request receives an original-request label, which is not evidence of actual file contents.
 
 `edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
 
-`edit` stores only confirmed file operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim source lines, EOF state), and individual diagnostics or omission markers, within the 16 KiB compact-JSON extra limit (`PROTO-API-13`). Markers, range rows, file titles, fences, and Markdown are generated only by `render_result`.
+`edit` stores only confirmed file operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim source lines, EOF state), and individual diagnostics or omission markers, submitted under the generic 512 KiB compact-JSON extra budget (`PROTO-API-13`). Markers, range rows, file titles, fences, and Markdown are generated only by `render_result`.
 
 `write` and `edit` share a literal-safe `diff` fence with no leading caption or blank row on ordinary success. Their display data is bounded provider-extra metadata excluded from model input, hooks, and canonical output and uses the engine's editable view rather than the compact model preview.
 
 `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut.
 
-Only `write`, `edit`, and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client, and running previews keep independent limits.
+`write` and `edit` supply an explicit 8-row result hint. `shell` supplies 4-row command and 8-row output hints when its command segment is present, and an 8-row hint in its output-only fallback; other built-ins leave the row budget to the client, and running previews keep independent limits.
 
 See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
 

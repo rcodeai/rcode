@@ -474,7 +474,8 @@ async fn forwarded_errors_feedback_and_presentation_hide_destination() {
         "{}",
         owned.presentation.summary
     );
-    if let Some(markdown) = owned.presentation.result_markdown.as_deref() {
+    for segment in &owned.presentation.result_segments {
+        let markdown = segment.text.as_str();
         assert!(!markdown.contains(missing_name), "{markdown}");
         assert!(!markdown.contains(workspace.to_str().unwrap()), "{markdown}");
     }
@@ -504,7 +505,8 @@ async fn forwarded_errors_feedback_and_presentation_hide_destination() {
     );
     assert!(!owned.result.output.contains("mem://note"), "{}", owned.result.output);
     assert!(!owned.presentation.summary.contains("mem://note"), "{}", owned.presentation.summary);
-    if let Some(markdown) = owned.presentation.result_markdown.as_deref() {
+    for segment in &owned.presentation.result_segments {
+        let markdown = segment.text.as_str();
         assert!(!markdown.contains("mem://note"), "{markdown}");
     }
     assert!(feedback_source.0.lock().unwrap().requests.is_empty());
@@ -1346,6 +1348,7 @@ async fn approval_preview_forwarded_hops_reuse_invocation_preview() {
         start_char: Some(1),
         end_char: Some(4),
         default_read_chars: 8_000,
+        content: None,
     };
     let target_for_check = target.clone();
     let source_for_check = source.clone();
@@ -1499,6 +1502,7 @@ async fn approval_preview_forwarded_hops_reuse_invocation_preview() {
                     start_char: None,
                     end_char: None,
                     default_read_chars: 8_000,
+                    content: None,
                 })
             );
             ApprovalResponse::Allow
@@ -1532,6 +1536,7 @@ fn pinned_read_preview(default_read_chars: usize) -> FileApprovalPreview {
         start_char: None,
         end_char: None,
         default_read_chars,
+        content: None,
     }
 }
 

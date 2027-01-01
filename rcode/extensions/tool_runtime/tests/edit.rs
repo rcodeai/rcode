@@ -16,6 +16,7 @@ use rcode_protocol::{
     FileOperation, FilePolicy, FileRule, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolPresentation,
     ToolExecuteHookPayload, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
     ToolRegistry, ToolResultDisplay, ToolResultHookPayload, TurnId, TurnState,
+    TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -570,10 +571,11 @@ async fn apply_patch_mode_creates_moves_and_deletes_in_order() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     let markdown = completed[0]
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("edit display markdown");
-    assert_eq!(completed[0].result_max_lines, NonZeroU16::new(8));
+    assert_eq!(completed[0].result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     assert_eq!(
         markdown,
         "```diff\n\
@@ -638,8 +640,9 @@ async fn sloppy_mode_projects_partial_failures_and_accepts_input_alias() {
 
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("sloppy edit display");
     assert!(
         markdown.starts_with("```diff\n anchor\n-next\n+changed\n```"),
@@ -687,8 +690,11 @@ async fn sloppy_mode_projects_partial_failures_and_accepts_input_alias() {
 
     std::fs::remove_file(workspace.join("a.txt")).expect("remove sloppy edited file");
     let replay = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay.markdown, markdown);
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some(markdown)
+    );
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 #[tokio::test]
@@ -1540,11 +1546,12 @@ async fn edit_commit_failure_reports_confirmed_and_unattempted_updates() {
     );
 
     assert_eq!(owned.presentation.status, ToolPresentationStatus::Failed);
-    assert_eq!(owned.presentation.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(owned.presentation.result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("partial failure display");
     assert!(
         markdown.starts_with("```diff\nfirst.txt\n-one\n+ONE\n```"),
@@ -1571,8 +1578,11 @@ async fn edit_commit_failure_reports_confirmed_and_unattempted_updates() {
 
     std::fs::remove_file(workspace.join("first.txt")).expect("remove confirmed updated file");
     let replay = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay.markdown, markdown);
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some(markdown)
+    );
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 #[cfg(unix)]
@@ -1639,11 +1649,12 @@ async fn edit_move_failure_reports_written_destination_and_remaining_source() {
     );
 
     assert_eq!(owned.presentation.status, ToolPresentationStatus::Failed);
-    assert_eq!(owned.presentation.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(owned.presentation.result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("move partial failure display");
     assert!(
         markdown.starts_with("```diff\nmoved.txt\n+new\n```"),
@@ -1691,8 +1702,11 @@ async fn edit_move_failure_reports_written_destination_and_remaining_source() {
         "old\n"
     );
     let replay = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay.markdown, markdown);
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some(markdown)
+    );
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 #[tokio::test]
@@ -1834,10 +1848,11 @@ async fn edit_live_result_renders_confirmed_diff_through_executor() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
-    assert_eq!(completed[0].result_max_lines, NonZeroU16::new(8));
+    assert_eq!(completed[0].result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     let markdown = completed[0]
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("live edit display");
     assert_eq!(
         markdown,
@@ -1872,17 +1887,18 @@ async fn edit_replay_after_file_removal_matches_live_display() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let live = owned
         .presentation
-        .result_markdown
-        .clone()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.clone())
         .expect("live edit display");
     assert_eq!(owned.presentation.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(owned.presentation.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(owned.presentation.result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     assert_eq!(
         live,
         "```diff\n alpha\n-beta\n+BETA\n gamma\n```"
     );
     let extra = owned.extra.as_ref().expect("accepted semantic extra");
-    assert!(compact_extra_len(extra) <= 16 * 1024, "extra: {extra:?}");
+    assert!(compact_extra_len(extra) <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES, "extra: {extra:?}");
     assert_no_rendered_edit_payload(extra);
     assert_eq!(extra.get("truncated"), None);
     assert_eq!(extra.get("warnings"), None);
@@ -1907,8 +1923,14 @@ async fn edit_replay_after_file_removal_matches_live_display() {
 
     std::fs::remove_file(workspace.join("a.txt")).expect("remove edited file before replay");
     let replay_display = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay_display.markdown, live);
-    assert_eq!(replay_display.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay_display
+            .segments
+            .first()
+            .map(|segment| segment.text.as_str()),
+        Some(live.as_str())
+    );
+    assert_eq!(replay_display.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 #[tokio::test]
@@ -1920,7 +1942,8 @@ async fn large_edit_diff_submits_bounded_extra_with_explicit_truncation() {
     let caller = caller(&root);
     let line = "x".repeat(80);
     let mut input = String::from("*** Begin Patch\n*** Add File: big.txt\n");
-    for index in 0..400 {
+    const LINE_COUNT: usize = 8_000;
+    for index in 0..LINE_COUNT {
         input.push_str(&format!("+{index:04} {line}\n"));
     }
     input.push_str("*** End Patch\n");
@@ -1929,7 +1952,7 @@ async fn large_edit_diff_submits_bounded_extra_with_explicit_truncation() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let extra = owned.extra.as_ref().expect("accepted large semantic extra");
     assert!(
-        compact_extra_len(extra) <= 16 * 1024,
+        compact_extra_len(extra) <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
         "extra compact bytes: {}",
         compact_extra_len(extra)
     );
@@ -1957,24 +1980,26 @@ async fn large_edit_diff_submits_bounded_extra_with_explicit_truncation() {
         lines[0]
     );
     assert!(
-        lines.len() < 400,
+        lines.len() < LINE_COUNT,
         "large edit hunks must be explicitly bounded: {}",
         lines.len()
     );
+    let last_label = format!("{:04} ", LINE_COUNT - 1);
     assert!(
         lines
             .iter()
-            .all(|(_, text)| !text.as_deref().is_some_and(|text| text.contains("0399 "))),
+            .all(|(_, text)| !text.as_deref().is_some_and(|text| text.contains(&last_label))),
         "diff must be explicitly bounded"
     );
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("large edit display");
     assert!(markdown.starts_with("```diff\n+0000 "), "{markdown}");
     assert!(markdown.contains("[truncated]"), "{markdown}");
-    assert!(!markdown.contains("+0399 "), "{markdown}");
+    assert!(!markdown.contains(&format!("+{last_label}")), "{markdown}");
 }
 
 #[tokio::test]
@@ -1998,8 +2023,9 @@ async fn edit_display_fence_escapes_markdown_in_changed_content() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("fence-safe display");
     assert!(
         markdown.starts_with("`````diff\n alpha\n-old\n+````\n"),
@@ -2170,8 +2196,9 @@ async fn edit_display_preserves_blank_numeric_and_pipe_content() {
 
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("content-preserving diff display");
     assert_eq!(
         markdown,
@@ -2217,8 +2244,11 @@ async fn edit_display_preserves_blank_numeric_and_pipe_content() {
 
     std::fs::remove_file(workspace.join("pipes.txt")).expect("remove created file");
     let replay = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay.markdown, markdown);
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some(markdown)
+    );
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 #[tokio::test]
@@ -2247,8 +2277,9 @@ async fn edit_disjoint_hunks_keep_position_rows_without_file_headers() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("disjoint hunk display");
     assert_eq!(
         markdown,
@@ -2302,7 +2333,10 @@ async fn edit_disjoint_hunks_keep_position_rows_without_file_headers() {
     );
     std::fs::remove_file(workspace.join("long.txt")).expect("remove disjoint edited file");
     let replay = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay.markdown, markdown);
+    assert_eq!(
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some(markdown)
+    );
 }
 
 #[tokio::test]
@@ -2330,8 +2364,9 @@ async fn edit_three_line_context_limits_surrounding_rows() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("limited context display");
     assert_eq!(
         markdown,
@@ -2390,8 +2425,9 @@ async fn edit_nearby_changes_merge_into_single_hunk_without_range_row() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("merged hunk display");
     assert_eq!(
         markdown,
@@ -2454,8 +2490,9 @@ async fn edit_marker_like_source_lines_are_stored_verbatim_without_presentation_
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("marker-like content display");
     assert_eq!(
         markdown,
@@ -2494,14 +2531,16 @@ async fn edit_large_escaped_unicode_extra_respects_compact_json_bound() {
     let (root, _extension) =
         initialized(section_with(&workspace, json!({ "edit_mode": "apply_patch" }))).await;
     let caller = caller(&root);
-    let payload = "q\"b\\s\t😀中文";
+    let payload = "\"".repeat(64);
     let raw_line = format!("0000 {payload}");
+    let line_count = TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES / (raw_line.len() * 2);
     assert!(
-        raw_line.len() * 400 < 16 * 1024,
+        raw_line.len() * line_count < TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
         "raw text fits before JSON escaping; escaping must drive the bound"
     );
+    let last_label = format!("{:04} ", line_count - 1);
     let mut input = String::from("*** Begin Patch\n*** Add File: unicode.txt\n");
-    for index in 0..400 {
+    for index in 0..line_count {
         input.push_str(&format!("+{index:04} {payload}\n"));
     }
     input.push_str("*** End Patch\n");
@@ -2511,7 +2550,7 @@ async fn edit_large_escaped_unicode_extra_respects_compact_json_bound() {
     let extra = owned.extra.as_ref().expect("accepted bounded extra");
     let encoded_len = compact_extra_len(extra);
     assert!(
-        encoded_len <= 16 * 1024,
+        encoded_len <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
         "compact escaped extra bytes: {encoded_len}"
     );
     assert_eq!(extra.get("truncated"), Some(&json!(true)));
@@ -2520,7 +2559,7 @@ async fn edit_large_escaped_unicode_extra_respects_compact_json_bound() {
     assert_eq!(file.get("operation"), Some(&json!("create")));
     let lines = hunk_line_entries(file);
     assert!(!lines.is_empty(), "the first display row must stay visible");
-    assert!(lines.len() < 400, "escaped lines must be bounded");
+    assert!(lines.len() < line_count, "escaped lines must be bounded");
     assert_eq!(
         lines[0].1.as_deref(),
         Some(raw_line.as_str()),
@@ -2537,22 +2576,23 @@ async fn edit_large_escaped_unicode_extra_respects_compact_json_bound() {
     assert!(
         lines
             .iter()
-            .all(|(_, text)| !text.as_deref().is_some_and(|text| text.contains("0399 "))),
+            .all(|(_, text)| !text.as_deref().is_some_and(|text| text.contains(&last_label))),
         "late lines must be explicitly omitted"
     );
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("bounded escaped Unicode display");
     assert!(
         markdown.starts_with(&format!("```diff\n+{raw_line}")),
         "{markdown}"
     );
     assert!(markdown.contains("[truncated]"), "{markdown}");
-    assert!(!markdown.contains("0399 "), "{markdown}");
+    assert!(!markdown.contains(&last_label), "{markdown}");
 
-    let huge_source = "😀".repeat(6_000);
+    let huge_source = "😀".repeat(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES / 2);
     let mut huge_input = String::from("*** Begin Patch\n*** Add File: huge.txt\n+");
     huge_input.push_str(&huge_source);
     huge_input.push_str("\n*** End Patch\n");
@@ -2561,7 +2601,7 @@ async fn edit_large_escaped_unicode_extra_respects_compact_json_bound() {
     assert!(!huge_owned.result.is_error, "{}", huge_owned.result.output);
     let huge_extra = huge_owned.extra.as_ref().expect("accepted bounded extra");
     assert!(
-        compact_extra_len(huge_extra) <= 16 * 1024,
+        compact_extra_len(huge_extra) <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
         "compact huge extra bytes: {}",
         compact_extra_len(huge_extra)
     );
@@ -2590,8 +2630,9 @@ async fn edit_large_escaped_unicode_extra_respects_compact_json_bound() {
     );
     let huge_markdown = huge_owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("bounded oversized Unicode display");
     assert!(
         huge_markdown.starts_with(&format!("```diff\n+{stored}")),
@@ -2625,8 +2666,9 @@ async fn edit_eof_rows_preserve_no_newline_state() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("both-sides EOF display");
     assert_eq!(
         markdown,
@@ -2661,8 +2703,9 @@ async fn edit_eof_rows_preserve_no_newline_state() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("removed-only EOF display");
     assert_eq!(
         markdown,
@@ -2693,8 +2736,9 @@ async fn edit_eof_rows_preserve_no_newline_state() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let markdown = owned
         .presentation
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("context EOF display");
     assert_eq!(
         markdown,
@@ -2740,11 +2784,12 @@ async fn edit_replay_matches_live_for_add_move_delete_after_removal() {
     assert!(!owned.result.is_error, "{}", owned.result.output);
     let live = owned
         .presentation
-        .result_markdown
-        .clone()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.clone())
         .expect("add/move/delete display");
     assert_eq!(owned.presentation.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(owned.presentation.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(owned.presentation.result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     assert_eq!(
         live,
         "```diff\nnested/new.txt\n+hello\n\na.txt → moved.txt\n-old\n+new\n\ndel.txt\n-remove me\n```"
@@ -2778,8 +2823,11 @@ async fn edit_replay_matches_live_for_add_move_delete_after_removal() {
     assert!(!workspace.join("a.txt").exists());
     assert!(!workspace.join("del.txt").exists());
     let replay = replay_owned_display(&root, &request, &owned);
-    assert_eq!(replay.markdown, live);
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some(live.as_str())
+    );
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 fn rewrite_edit_target_path<'a>(
@@ -2842,8 +2890,9 @@ async fn edit_hook_rewritten_result_retains_actual_target_path() {
     assert!(completed[0].hook_rewritten);
     assert_eq!(completed[0].target.as_deref(), Some("a.txt"));
     let markdown = completed[0]
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("rewritten edit display");
     assert_eq!(
         markdown,
@@ -3063,6 +3112,7 @@ async fn approval_preview_edit_modes_and_internal_preimage_read() {
             start_char: None,
             end_char: None,
             default_read_chars: 8_000,
+            content: None,
         })
     );
     let tag = hashline_tag(&read_results[0].output);

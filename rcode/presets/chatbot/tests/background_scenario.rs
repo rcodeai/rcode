@@ -168,12 +168,17 @@ impl Tool for ManagedTool {
             .and_then(|extra| extra.get("badge"))
             .and_then(Value::as_str)
             .unwrap_or("no-extra");
-        let mut display = ToolResultDisplay::markdown(format!(
-            "RENDERED:{}:{badge}\nline-two\nline-three",
-            result.output
-        ));
-        display.max_lines = NonZeroU16::new(2);
-        display.header_suffix = Some("rendered suffix".to_string());
+        let display = ToolResultDisplay {
+            segments: vec![rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: format!(
+                    "RENDERED:{}:{badge}\nline-two\nline-three",
+                    result.output
+                ),
+                max_lines: NonZeroU16::new(2),
+            }],
+            header_suffix: Some("rendered suffix".to_string()),
+            failure_reason: None,
+        };
         Some(display)
     }
 
@@ -864,6 +869,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert!(!ack_metadata.contains_key("display_id"));
     assert!(!ack_metadata.contains_key("result_markdown"));
     assert!(!ack_metadata.contains_key("result_max_lines"));
+    assert!(!ack_metadata.contains_key("result_segments"));
     assert!(!ack_metadata.contains_key("result_header_suffix"));
 
     let stored_report_message = &messages[4];
@@ -927,8 +933,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .expect("acknowledgement row listed");
     assert_eq!(listed_ack.status, ToolPresentationStatus::Backgrounded);
     assert_eq!(listed_ack.target.as_deref(), Some("managed target"));
-    assert_eq!(listed_ack.result_markdown, None);
-    assert_eq!(listed_ack.result_max_lines, None);
+    assert!(listed_ack.result_segments.is_empty());
     assert_eq!(listed_ack.result_header_suffix, None);
     assert!(!listed_ack.hook_rewritten);
     assert_eq!(listed_ack.content, None);
@@ -941,8 +946,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert_eq!(listed_report.call_id, "bg-call");
     assert_eq!(listed_report.name, TOOL_NAME);
     assert_eq!(listed_report.target.as_deref(), Some("managed target"));
-    assert_eq!(listed_report.result_markdown, None);
-    assert_eq!(listed_report.result_max_lines, None);
+    assert!(listed_report.result_segments.is_empty());
     assert_eq!(listed_report.result_header_suffix, None);
     assert!(!listed_report.hook_rewritten);
 
@@ -960,8 +964,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         ack_detail.presentation.target.as_deref(),
         Some("managed target")
     );
-    assert_eq!(ack_detail.presentation.result_markdown, None);
-    assert_eq!(ack_detail.presentation.result_max_lines, None);
+    assert!(ack_detail.presentation.result_segments.is_empty());
     assert_eq!(ack_detail.presentation.result_header_suffix, None);
     assert!(!ack_detail.presentation.hook_rewritten);
 
@@ -980,12 +983,11 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         Some("managed target")
     );
     assert_eq!(
-        report_detail.presentation.result_markdown.as_deref(),
-        Some(rendered.as_str())
-    );
-    assert_eq!(
-        report_detail.presentation.result_max_lines,
-        NonZeroU16::new(2)
+        report_detail.presentation.result_segments.as_slice(),
+        &[rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: rendered.clone(),
+            max_lines: NonZeroU16::new(2),
+        }]
     );
     assert_eq!(
         report_detail.presentation.result_header_suffix.as_deref(),
@@ -1053,8 +1055,13 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .tool_results
         .get(&replay_report_index)
         .expect("report row carries callback result display");
-    assert_eq!(replayed_result.markdown, rendered);
-    assert_eq!(replayed_result.max_lines, NonZeroU16::new(2));
+    assert_eq!(
+        replayed_result.segments.as_slice(),
+        &[rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: rendered.clone(),
+            max_lines: NonZeroU16::new(2),
+        }]
+    );
     assert_eq!(
         replayed_result.header_suffix.as_deref(),
         Some("rendered suffix")
@@ -1239,8 +1246,7 @@ async fn forced_foreground_ignores_auto_threshold_and_never_wakes() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].status, ToolPresentationStatus::Succeeded);
     assert_eq!(page.items[0].call_id, "fg-call");
-    assert_eq!(page.items[0].result_markdown, None);
-    assert_eq!(page.items[0].result_max_lines, None);
+    assert!(page.items[0].result_segments.is_empty());
     assert_eq!(page.items[0].result_header_suffix, None);
 
     scenario.stop().await;
@@ -1603,12 +1609,11 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         Some(OUTPUT)
     );
     assert_eq!(
-        live_report_presentation.result_markdown.as_deref(),
-        Some(rendered.as_str())
-    );
-    assert_eq!(
-        live_report_presentation.result_max_lines,
-        NonZeroU16::new(2)
+        live_report_presentation.result_segments.as_slice(),
+        &[rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: rendered.clone(),
+            max_lines: NonZeroU16::new(2),
+        }]
     );
     assert_eq!(
         live_report_presentation.result_header_suffix.as_deref(),
@@ -1825,8 +1830,7 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     assert_eq!(listed_ack.call_id, "bg-wait-call");
     assert_eq!(listed_ack.status, ToolPresentationStatus::Backgrounded);
     assert!(listed_ack.consumed_report_execution_ids.is_empty());
-    assert_eq!(listed_ack.result_markdown, None);
-    assert_eq!(listed_ack.result_max_lines, None);
+    assert!(listed_ack.result_segments.is_empty());
     assert_eq!(listed_ack.result_header_suffix, None);
     assert!(!listed_ack.hook_rewritten);
     let listed_wait = &page.items[1];
@@ -1837,16 +1841,14 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         listed_wait.consumed_report_execution_ids,
         vec![report_execution_id.clone()]
     );
-    assert_eq!(listed_wait.result_markdown, None);
-    assert_eq!(listed_wait.result_max_lines, None);
+    assert!(listed_wait.result_segments.is_empty());
     assert_eq!(listed_wait.result_header_suffix, None);
     let listed_report = &page.items[2];
     assert_eq!(listed_report.call_id, "bg-wait-call");
     assert_eq!(listed_report.name, TOOL_NAME);
     assert_eq!(listed_report.title, "wait background job");
     assert_eq!(listed_report.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(listed_report.result_markdown, None);
-    assert_eq!(listed_report.result_max_lines, None);
+    assert!(listed_report.result_segments.is_empty());
     assert_eq!(listed_report.result_header_suffix, None);
     assert!(!listed_report.hook_rewritten);
 
@@ -1866,7 +1868,7 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         .consumed_report_execution_ids
         .is_empty());
     assert_eq!(ack_detail.presentation.turn_interval, None);
-    assert_eq!(ack_detail.presentation.result_markdown, None);
+    assert!(ack_detail.presentation.result_segments.is_empty());
     let wait_detail = scenario
         .controller
         .view_tool_presentation(&session_id, &live_wait_execution_id, 0, 16_384)
@@ -1908,12 +1910,11 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         Some(OUTPUT)
     );
     assert_eq!(
-        report_detail.presentation.result_markdown.as_deref(),
-        Some(rendered.as_str())
-    );
-    assert_eq!(
-        report_detail.presentation.result_max_lines,
-        NonZeroU16::new(2)
+        report_detail.presentation.result_segments.as_slice(),
+        &[rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: rendered.clone(),
+            max_lines: NonZeroU16::new(2),
+        }]
     );
     assert_eq!(
         report_detail.presentation.result_header_suffix.as_deref(),

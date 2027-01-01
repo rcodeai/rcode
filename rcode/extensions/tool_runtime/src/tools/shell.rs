@@ -4,10 +4,9 @@
 
 use crate::events::{self, Identity};
 use crate::policy;
-use crate::shell_worker::{self, ManagedChild};
+use crate::shell_worker::{self, ManagedChild, SHELL_TYPE};
 use crate::tools::{
-    fenced_literal_markdown, optional_string_argument, parameter, raw_schema_from_parameters,
-    string_argument,
+    optional_string_argument, parameter, raw_schema_from_parameters, string_argument,
 };
 use async_trait::async_trait;
 use futures_util::future::{self, Either};
@@ -16,8 +15,9 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     validate_tool_description, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPreview,
-    ToolPreviewKind, ToolResultDisplay, WorkspacePolicy, PRIVATE_RESULT_MAX_BYTES,
+    ToolPreviewKind, ToolResultDisplay, ToolResultSegment, WorkspacePolicy, PRIVATE_RESULT_MAX_BYTES,
     TOOL_DESCRIPTION_ARGUMENT, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS,
+    TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES, TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -32,6 +32,12 @@ const COMMAND_DISPLAY_ID: &str = "rcode.shell";
 const COMMAND_PREVIEW_MAX_LINES: u16 = 8;
 const COMMAND_ARGUMENT: &str = "command";
 const CWD_ARGUMENT: &str = "cwd";
+const ENV_ARGUMENT: &str = "env";
+const SHELL_TYPE_EXTRA_KEY: &str = "shell_type";
+const COMMAND_SEGMENT_MAX_LINES: u16 = 4;
+const OUTPUT_SEGMENT_MAX_LINES: u16 = 8;
+const EXTRA_OMISSION_MARKER: &str = "[truncated]";
+const SEGMENT_OMISSION_MARKER: &str = "[truncated]";
 
 /// Internal out-of-band key carrying the request id into the streaming capture loop; inserted
 /// after argument validation and never exposed to the model or hooks.
@@ -60,11 +66,21 @@ impl Tool for ShellTool {
                 false,
                 None,
             ),
+            parameter(
+                ENV_ARGUMENT,
+                "Environment variables exported only for this shell invocation",
+                ParamType::Object,
+                false,
+                None,
+            ),
         ];
+        let mut raw_json_schema = raw_schema_from_parameters(&parameters);
+        raw_json_schema["properties"][ENV_ARGUMENT]["additionalProperties"] =
+            serde_json::json!({ "type": "string" });
         ToolDefinition {
             name: SHELL_TOOL_NAME.to_string(),
             description: "Run Bash-compatible commands in a managed shell; operations may require approval".to_string(),
-            raw_json_schema: Some(raw_schema_from_parameters(&parameters)),
+            raw_json_schema: Some(raw_json_schema),
             parameters,
         }
     }
@@ -86,20 +102,37 @@ impl Tool for ShellTool {
         Some(COMMAND_DISPLAY_ID)
     }
 
-    /// Presents canonical command output as literal Markdown code using a fence longer than any
-    /// backtick run in the output, so command output cannot inject or close the fence.
+    /// Presents the recorded execution-time command and dialect plus canonical command output
+    /// as literal Markdown code segments that cannot inject or close their fences. Without valid
+    /// recorded provenance, only the output segment is returned.
     ///
     /// Spec: TOOL-API-03, TOOL-API-04, PROTO-API-13
     fn render_result(
         &self,
         _call: &ToolCallRequest,
         result: &ToolCallResult,
-        _extra: Option<&Map<String, Value>>,
+        extra: Option<&Map<String, Value>>,
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
-        fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
-            markdown,
-            max_lines: NonZeroU16::new(8),
+        let output = bounded_fenced_segment(
+            "",
+            &result.output,
+            NonZeroU16::new(OUTPUT_SEGMENT_MAX_LINES),
+        );
+        let segments = shell_provenance(extra)
+            .map(|(command, shell_type)| {
+                vec![
+                    bounded_fenced_segment(
+                        shell_language_tag(shell_type),
+                        command,
+                        NonZeroU16::new(COMMAND_SEGMENT_MAX_LINES),
+                    ),
+                    output.clone(),
+                ]
+            })
+            .unwrap_or_else(|| vec![output]);
+        Some(ToolResultDisplay {
+            segments,
             header_suffix: None,
             failure_reason: None,
         })
@@ -144,6 +177,7 @@ impl ShellTool {
             .remove(CALL_ID_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_owned));
         let command = string_argument(&arguments, COMMAND_ARGUMENT)?;
+        let env = shell_env_arguments(&arguments)?;
         let description =
             validate_tool_description(arguments.get(TOOL_DESCRIPTION_ARGUMENT), true)?
                 .expect("required shell description validated");
@@ -183,8 +217,16 @@ impl ShellTool {
                 command,
                 &working_directory,
                 description,
+                env,
             )
             .await?;
+            child
+                .wait_for_handoff()
+                .await
+                .map_err(|error| policy::tool_error(format!("shell command handoff: {error}")))?;
+            if let Some(presentation) = presentation.as_ref() {
+                let _ = presentation.submit_extra(shell_display_extra(command));
+            }
             let captured = capture_output(
                 &mut child,
                 workspace_policy.max_output_chars,
@@ -220,6 +262,179 @@ impl ShellTool {
             }),
         }
     }
+}
+
+fn shell_env_arguments(arguments: &Map<String, Value>) -> CoreResult<Vec<(String, String)>> {
+    let Some(value) = arguments.get(ENV_ARGUMENT) else {
+        return Ok(Vec::new());
+    };
+    let object = value.as_object().ok_or_else(|| {
+        policy::tool_error("parameter 'env' must be an object of string values")
+    })?;
+    let mut entries = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        let text = value.as_str().ok_or_else(|| {
+            policy::tool_error("parameter 'env' values must be strings")
+        })?;
+        if !valid_env_name(key) || text.contains('\0') {
+            return Err(policy::tool_error(
+                "parameter 'env' requires valid shell identifier keys and values without NUL",
+            ));
+        }
+        entries.push((key.clone(), text.to_owned()));
+    }
+    Ok(entries)
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b'A'..=b'Z') | Some(b'a'..=b'z') | Some(b'_') => {}
+        _ => return false,
+    }
+    bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Builds the semantic display-only provenance object, truncating only the stored command on a
+/// character boundary (including its explicit marker and JSON escaping overhead) to fit the
+/// provider-extra compact JSON byte budget.
+fn shell_display_extra(command: &str) -> Map<String, Value> {
+    let mut extra = Map::with_capacity(2);
+    extra.insert(
+        SHELL_TYPE_EXTRA_KEY.to_string(),
+        Value::String(SHELL_TYPE.to_string()),
+    );
+    extra.insert(COMMAND_ARGUMENT.to_string(), Value::String(command.to_owned()));
+    if extra_fits(&extra) {
+        return extra;
+    }
+    let mut boundaries: Vec<usize> = command.char_indices().map(|(index, _)| index).collect();
+    boundaries.push(command.len());
+    let mut low = 0;
+    let mut high = boundaries.len() - 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        extra.insert(
+            COMMAND_ARGUMENT.to_string(),
+            Value::String(format!(
+                "{}{EXTRA_OMISSION_MARKER}",
+                &command[..boundaries[mid]]
+            )),
+        );
+        if extra_fits(&extra) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    extra.insert(
+        COMMAND_ARGUMENT.to_string(),
+        Value::String(format!(
+            "{}{EXTRA_OMISSION_MARKER}",
+            &command[..boundaries[low]]
+        )),
+    );
+    extra
+}
+
+fn extra_fits(extra: &Map<String, Value>) -> bool {
+    serde_json::to_vec(extra)
+        .map(|bytes| bytes.len() <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES)
+        .unwrap_or(false)
+}
+
+fn shell_provenance(extra: Option<&Map<String, Value>>) -> Option<(&str, &str)> {
+    let extra = extra?;
+    let command = extra.get(COMMAND_ARGUMENT)?.as_str()?;
+    let shell_type = extra.get(SHELL_TYPE_EXTRA_KEY)?.as_str()?;
+    let fence_safe = !shell_type.is_empty()
+        && !shell_type
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control() || character == '`');
+    fence_safe.then_some((command, shell_type))
+}
+
+/// Maps a shell dialect to the fence language tag of the grammar selected by approval shell
+/// highlighting (which recognizes shell aliases case-insensitively and falls back to Bash).
+fn shell_language_tag(shell_type: &str) -> &'static str {
+    let dialect = shell_type.trim().to_ascii_lowercase();
+    match dialect.as_str() {
+        "sh" | "bash" | "shell" | "shellscript" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "bat" | "batch" | "cmd" | "dosbatch" => "bat",
+        "powershell" | "pwsh" | "ps1" => "powershell",
+        _ => "bash",
+    }
+}
+
+/// Builds a literal fence segment bounded to `TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`
+/// Unicode scalars on the complete segment. Clipping is chosen by binary search over character
+/// boundaries with the fence re-measured on each retained prefix (non-decreasing cost), so even
+/// an oversized backtick run cannot produce an unclosed fence or an over-cap segment.
+fn bounded_fenced_segment(
+    language: &str,
+    text: &str,
+    max_lines: Option<NonZeroU16>,
+) -> ToolResultSegment {
+    let full_fence = "`".repeat(longest_backtick_run(text).saturating_add(1).max(3));
+    let mut full = String::new();
+    full.push_str(&full_fence);
+    full.push_str(language);
+    full.push('\n');
+    full.push_str(text);
+    if !text.ends_with('\n') {
+        full.push('\n');
+    }
+    full.push_str(&full_fence);
+    if full.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS {
+        return ToolResultSegment {
+            text: full,
+            format: rcode_protocol::TextFormat::Markdown,
+            max_lines,
+        };
+    }
+
+    let mut offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    offsets.push(text.len());
+    let assemble = |count: usize| -> String {
+        let body = &text[..offsets[count]];
+        let fence = "`".repeat(longest_backtick_run(body).saturating_add(1).max(3));
+        format!("{fence}{language}\n{body}\n{SEGMENT_OMISSION_MARKER}\n{fence}")
+    };
+    let fits = |count: usize| -> bool {
+        assemble(count).chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS
+    };
+    debug_assert!(fits(0));
+    let mut low = 0;
+    let mut high = offsets.len() - 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    ToolResultSegment {
+        text: assemble(low),
+        format: rcode_protocol::TextFormat::Markdown,
+        max_lines,
+    }
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
 }
 
 async fn capture_output<'a>(
@@ -740,5 +955,182 @@ mod tests {
         assert_eq!(cut.push(&[0xE2, 0x82]), "");
         cut.discard();
         assert_eq!(cut.finish(), None);
+    }
+
+    mod display {
+        use crate::tools::ShellTool;
+        use rcode_protocol::{
+            Tool, ToolCallRequest, ToolCallResult, TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
+            TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS,
+        };
+        use serde_json::{json, Map, Value};
+        use std::num::NonZeroU16;
+
+        fn call() -> ToolCallRequest {
+            ToolCallRequest {
+                id: "shell-1".to_string(),
+                name: "shell".to_string(),
+                arguments: json!({"command": "from-call", "description": "test"})
+                    .as_object()
+                    .expect("arguments object")
+                    .clone(),
+            }
+        }
+
+        fn result(output: &str) -> ToolCallResult {
+            ToolCallResult {
+                call_id: "shell-1".to_string(),
+                name: "shell".to_string(),
+                output: output.to_string(),
+                is_error: false,
+                truncated: false,
+                images: Vec::new(),
+            }
+        }
+
+        fn extra(command: &str, shell_type: &str) -> Map<String, Value> {
+            json!({"command": command, "shell_type": shell_type})
+                .as_object()
+                .expect("object")
+                .clone()
+        }
+
+        fn longest_run(text: &str) -> usize {
+            text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+        }
+
+        fn assert_valid_bounded_fence(markdown: &str, tag: &str, hint: NonZeroU16, max_lines: u16) {
+            assert!(markdown.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
+            assert_eq!(hint, NonZeroU16::new(max_lines).unwrap());
+            let first = markdown.lines().next().expect("opening fence");
+            let fence_len = first.bytes().take_while(|b| *b == b'`').count();
+            assert!(fence_len >= 3, "{first:?}");
+            assert_eq!(&first[fence_len..], tag, "fence info tag");
+            let last = markdown.lines().last().expect("closing fence");
+            assert_eq!(last, "`".repeat(fence_len), "closing fence must be intact");
+            let body_start = first.len() + 1;
+            let body_end = markdown.len() - last.len() - 1;
+            assert!(body_end >= body_start);
+            let body = &markdown[body_start..body_end];
+            assert!(longest_run(body) < fence_len, "fence must exceed body backtick runs");
+        }
+
+        #[test]
+        fn shell_segments_carry_recorded_command_and_bare_output() {
+            let tool = ShellTool;
+            let display = tool
+                .render_result(
+                    &call(),
+                    &result("before\n```\nafter"),
+                    Some(&extra("printf 'before\\n```\\nafter'", "bash")),
+                    true,
+                )
+                .expect("display");
+            assert!(display.header_suffix.is_none() && display.failure_reason.is_none());
+            assert_eq!(display.segments.len(), 2);
+            let command_md = &display.segments[0].text;
+            assert!(command_md.starts_with("````bash\n"), "{command_md}");
+            assert!(command_md.contains("printf 'before\\n```\\nafter'"));
+            assert_eq!(display.segments[0].max_lines, NonZeroU16::new(4));
+            assert!(command_md.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
+            let output_md = &display.segments[1].text;
+            assert!(output_md.starts_with("````\n"), "{output_md}");
+            assert!(output_md.contains("before\n```\nafter"));
+            assert_eq!(display.segments[1].max_lines, NonZeroU16::new(8));
+        }
+
+        #[test]
+        fn shell_segments_dialect_tags_and_fallback() {
+            let tool = ShellTool;
+            for (dialect, tag) in [("BASH", "bash"), ("zsh", "zsh"), ("ksh", "bash")] {
+                let display = tool
+                    .render_result(&call(), &result("ok"), Some(&extra("echo ok", dialect)), false)
+                    .expect("display");
+                assert_eq!(display.segments.len(), 2);
+                assert!(display.segments[0].text.lines().next().unwrap().ends_with(tag));
+            }
+            let invalid = [
+                None,
+                Some(json!({}).as_object().unwrap().clone()),
+                Some(json!({"command": "echo secret", "shell_type": ""}).as_object().unwrap().clone()),
+                Some(json!({"command": "echo secret", "shell_type": "bash x"}).as_object().unwrap().clone()),
+                Some(json!({"command": "echo secret", "shell_type": "ba`ck"}).as_object().unwrap().clone()),
+                Some(json!({"command": 7, "shell_type": "bash"}).as_object().unwrap().clone()),
+            ];
+            for item in &invalid {
+                let display = tool
+                    .render_result(&call(), &result("plain"), item.as_ref(), false)
+                    .expect("fallback display");
+                assert_eq!(display.segments.len(), 1);
+                let md = &display.segments[0].text;
+                assert!(md.starts_with("```\n") && md.ends_with("\n```"), "{md}");
+                assert!(md.contains("plain") && !md.contains("echo secret"));
+                assert_eq!(display.segments[0].max_lines, NonZeroU16::new(8));
+            }
+        }
+
+        #[test]
+        fn shell_segments_stay_bounded_and_valid_with_huge_backticks() {
+            let tool = ShellTool;
+            for command in [
+                format!("echo {} done", "`".repeat(90_000)),
+                "`".repeat(70_000),
+                "é`".repeat(40_000),
+            ] {
+                let display = tool
+                    .render_result(&call(), &result(&"`".repeat(80_000)), Some(&extra(&command, "bash")), false)
+                    .expect("display");
+                assert_eq!(display.segments.len(), 2);
+                assert_valid_bounded_fence(&display.segments[0].text, "bash", NonZeroU16::new(4).unwrap(), 4);
+                assert_valid_bounded_fence(&display.segments[1].text, "", NonZeroU16::new(8).unwrap(), 8);
+                assert!(display.segments[0].text.contains("[truncated]"));
+            }
+        }
+
+        #[test]
+        fn shell_extra_budget_accounts_for_json_escaping_and_env_is_absent() {
+            use super::super::shell_display_extra;
+            let short = shell_display_extra("printf hi");
+            assert_eq!(short.len(), 2);
+            assert_eq!(short.get("command").and_then(Value::as_str), Some("printf hi"));
+            assert_eq!(short.get("shell_type").and_then(Value::as_str), Some("bash"));
+
+            let command = "🦀\"\\\n\u{0001}`".repeat(90_000);
+            let extra = shell_display_extra(&command);
+            let compact = serde_json::to_vec(&extra).expect("compact json");
+            assert!(compact.len() <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES);
+            let stored = extra.get("command").and_then(Value::as_str).expect("command");
+            assert!(stored.ends_with("[truncated]"));
+            assert!(command.starts_with(stored.trim_end_matches("[truncated]")));
+            assert!(!extra.contains_key("env"));
+
+            let display = ShellTool
+                .render_result(&call(), &result("ok"), Some(&extra), false)
+                .expect("display");
+            assert_eq!(display.segments.len(), 2);
+            assert!(display.segments[0].text.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
+        }
+
+        #[test]
+        fn shell_env_validation_rejects_atomically() {
+            use super::super::shell_env_arguments;
+            let mut big = Map::new();
+            for index in 0..128 {
+                big.insert(format!("VAR_{index}"), Value::String(format!("v{index}")));
+            }
+            assert_eq!(shell_env_arguments(&json!({"env": big}).as_object().unwrap().to_owned()).unwrap().len(), 128);
+            assert!(shell_env_arguments(&Map::new()).unwrap().is_empty());
+            for invalid in [
+                json!({"env": {"OK_KEY": "yes", "1BAD": "no"}}),
+                json!({"env": {"BAD-KEY": "no"}}),
+                json!({"env": {"": "no"}}),
+                json!({"env": {"BAD\0KEY": "no"}}),
+                json!({"env": {"OK_KEY": "has\0nul"}}),
+                json!({"env": {"OK_KEY": 42}}),
+                json!({"env": "not-an-object"}),
+            ] {
+                assert!(shell_env_arguments(invalid.as_object().unwrap()).is_err(), "{invalid}");
+            }
+        }
     }
 }

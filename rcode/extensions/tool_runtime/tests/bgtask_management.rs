@@ -1496,9 +1496,12 @@ async fn management_get_and_list_render_literal_fenced_results_without_framing_w
         .find(|snapshot| snapshot.call_id == "list")
         .expect("list presentation");
     assert_eq!(list.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(list.result_max_lines, None);
-    let expected_list = format!("````\n{}\n````", results[0].output);
-    assert_eq!(list.result_markdown.as_deref(), Some(expected_list.as_str()));
+    let expected_list_segment = rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown, text: format!("````\n{}\n````", results[0].output),
+        max_lines: None,
+    };
+    let expected_list = expected_list_segment.text.clone();
+    assert_eq!(list.result_segments.as_slice(), std::slice::from_ref(&expected_list_segment));
     assert!(results[0].output.contains("run ``` tests"));
 
     let get = completed
@@ -1506,9 +1509,13 @@ async fn management_get_and_list_render_literal_fenced_results_without_framing_w
         .find(|snapshot| snapshot.call_id == "get")
         .expect("get presentation");
     assert_eq!(get.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(get.result_max_lines, None);
     let expected_get = format!("````\n{}\n````", results[1].output);
-    assert_eq!(get.result_markdown.as_deref(), Some(expected_get.as_str()));
+    assert_eq!(
+        get.result_segments.first().map(|segment| segment.text.as_str()),
+        Some(expected_get.as_str())
+    );
+    assert_eq!(get.result_segments.len(), 1);
+    assert_eq!(get.result_segments[0].max_lines, None);
     assert!(results[1].output.contains(result_output));
 
     for call_id in ["stop", "wait"] {
@@ -1517,18 +1524,19 @@ async fn management_get_and_list_render_literal_fenced_results_without_framing_w
             .find(|snapshot| snapshot.call_id == call_id)
             .unwrap_or_else(|| panic!("missing presentation for {call_id}"));
         assert_eq!(snapshot.status, ToolPresentationStatus::Succeeded, "{call_id}");
-        assert_eq!(snapshot.result_markdown, None, "{call_id}");
-        assert_eq!(snapshot.result_max_lines, None, "{call_id}");
+        assert!(snapshot.result_segments.is_empty(), "{call_id}");
     }
 
     // The live get/list results replay through persisted presentation metadata and history.
     let registry = common::registry(&root);
     let list_replay = replay_result_display(&registry, &list_request, &results[0]);
-    assert_eq!(list_replay.markdown, expected_list);
-    assert_eq!(list_replay.max_lines, None);
+    assert_eq!(list_replay.segments.len(), 1);
+    assert_eq!(list_replay.segments[0].text, expected_list);
+    assert_eq!(list_replay.segments[0].max_lines, None);
     assert_eq!(list_replay.header_suffix, None);
     let get_replay = replay_result_display(&registry, &get_request, &results[1]);
-    assert_eq!(get_replay.markdown, expected_get);
-    assert_eq!(get_replay.max_lines, None);
+    assert_eq!(get_replay.segments.len(), 1);
+    assert_eq!(get_replay.segments[0].text, expected_get);
+    assert_eq!(get_replay.segments[0].max_lines, None);
     assert_eq!(get_replay.header_suffix, None);
 }

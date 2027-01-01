@@ -25,7 +25,7 @@ use rcode_protocol::{
     ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, ContextManager,
     FileApprovalPreview, FileOperation,
     ImageInput, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
-    ToolPresentationHints, ToolResultDisplay, VirtualFileChange, VirtualFileCommit,
+    ToolPresentationHints, ToolResultDisplay, ToolResultSegment, VirtualFileChange, VirtualFileCommit,
     VirtualFileExpected, VirtualFileFeedback, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
     parse_virtual_target, validate_tool_description,
 };
@@ -1189,8 +1189,7 @@ impl Tool for ReadFileTool {
         if result.is_error {
             return virtual_output::virtual_failure_reason(&result.output, extra).map(
                 |failure_reason| ToolResultDisplay {
-                    markdown: String::new(),
-                    max_lines: None,
+                    segments: Vec::new(),
                     header_suffix: None,
                     failure_reason: Some(failure_reason),
                 },
@@ -1236,8 +1235,7 @@ impl Tool for ReadFileTool {
             read_file_header_suffix(result, extra, hashline)
         };
         Some(ToolResultDisplay {
-            markdown: String::new(),
-            max_lines: None,
+            segments: Vec::new(),
             header_suffix: Some(suffix),
             failure_reason: None,
         })
@@ -1966,8 +1964,7 @@ impl Tool for WriteFileTool {
         if result.is_error {
             return virtual_output::virtual_failure_reason(&result.output, extra).map(
                 |failure_reason| ToolResultDisplay {
-                    markdown: String::new(),
-                    max_lines: None,
+                    segments: Vec::new(),
                     header_suffix: None,
                     failure_reason: Some(failure_reason),
                 },
@@ -1985,15 +1982,21 @@ impl Tool for WriteFileTool {
             .arguments
             .get(CONTENT_ARGUMENT)
             .and_then(Value::as_str)?;
-        let diff = additions_only_diff_markdown(requested)?;
-        let markdown = if hook_rewritten {
-            format!("{REQUESTED_ADDITIONS_LABEL}\n\n{diff}")
+        let label_prefix = if hook_rewritten {
+            format!("{REQUESTED_ADDITIONS_LABEL}\n\n")
         } else {
-            diff
+            String::new()
         };
+        let budget = rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS
+            .saturating_sub(label_prefix.chars().count());
+        let diff = additions_only_diff_markdown(requested, budget)?;
+        let markdown = format!("{label_prefix}{diff}");
         Some(ToolResultDisplay {
-            markdown,
-            max_lines: NonZeroU16::new(8),
+            segments: vec![ToolResultSegment {
+                text: markdown,
+                format: rcode_protocol::TextFormat::Markdown,
+                max_lines: NonZeroU16::new(8),
+            }],
             header_suffix: None,
             failure_reason: None,
         })

@@ -4,8 +4,9 @@
 
 use rcode_core::CoreError;
 use rcode_protocol::{
-    AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner, ApprovalRequest,
-    ApprovalUnavailable, FileApprovalPreview, FileOperation, SessionId, ShellOperationKind, TurnId,
+    AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner, ApprovalPreviewContent,
+    ApprovalRequest, ApprovalUnavailable, FileApprovalPreview, FileOperation, SessionId,
+    ShellOperationKind, TextFormat, TurnId, VirtualFileVersion, VirtualReadApprovalPreview,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -1932,6 +1933,7 @@ fn file_approval_preview_round_trips_kind_tagged_variants() {
                 start_char: None,
                 end_char: Some(100),
                 default_read_chars: 8000,
+                content: None,
             },
             serde_json::json!({
                 "kind": "read",
@@ -1948,6 +1950,7 @@ fn file_approval_preview_round_trips_kind_tagged_variants() {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 0,
+                content: None,
             },
             serde_json::json!({ "kind": "read", "default_read_chars": 0 }),
         ),
@@ -2000,6 +2003,7 @@ fn read_preview_default_read_chars_wire_and_broker_json() {
             start_char,
             end_char,
             default_read_chars: count,
+            content: None,
         };
         let encoded = serde_json::to_value(&preview).expect("serialize read preview");
         assert_eq!(encoded["kind"], "read");
@@ -2051,6 +2055,7 @@ fn read_preview_default_read_chars_wire_and_broker_json() {
             start_char: None,
             end_char: None,
             default_read_chars: 8000,
+            content: None,
         }
     );
 }
@@ -2065,8 +2070,12 @@ fn file_approval_preview_debug_redacts_preview_data() {
                 start_char: Some(11),
                 end_char: Some(13),
                 default_read_chars: 1234567,
+                content: Some(ApprovalPreviewContent {
+                    format: TextFormat::Plain,
+                    text: "secret-read-preview-content".to_string(),
+                }),
             },
-            &["7", "9", "11", "13", "1234567"],
+            &["7", "9", "11", "13", "1234567", "secret-read-preview-content"],
         ),
         (
             FileApprovalPreview::EditPreimage,
@@ -2095,6 +2104,88 @@ fn file_approval_preview_debug_redacts_preview_data() {
             );
         }
     }
+}
+
+#[test]
+fn read_preview_content_round_trips_and_keeps_runtime_version_off_wire() {
+    assert_eq!(
+        serde_json::to_value(TextFormat::Plain).unwrap(),
+        serde_json::json!("plain")
+    );
+    assert_eq!(
+        serde_json::to_value(TextFormat::Markdown).unwrap(),
+        serde_json::json!("markdown")
+    );
+    for (wire, format) in [("plain", TextFormat::Plain), ("markdown", TextFormat::Markdown)] {
+        let decoded: TextFormat =
+            serde_json::from_value(serde_json::json!(wire)).expect("decode text format");
+        assert_eq!(decoded, format);
+        let copied: TextFormat = decoded;
+        assert_eq!(copied, format);
+    }
+
+    let legacy: FileApprovalPreview = serde_json::from_value(serde_json::json!({
+        "kind": "read",
+        "default_read_chars": 8000
+    }))
+    .expect("legacy read preview without content");
+    assert_eq!(
+        legacy,
+        FileApprovalPreview::Read {
+            start_line: None,
+            end_line: None,
+            start_char: None,
+            end_char: None,
+            default_read_chars: 8000,
+            content: None,
+        }
+    );
+    assert!(serde_json::to_value(&legacy).unwrap().get("content").is_none());
+
+    let runtime = VirtualReadApprovalPreview {
+        content: ApprovalPreviewContent {
+            format: TextFormat::Plain,
+            text: "reviewer-only plain text".to_string(),
+        },
+        version: Some(VirtualFileVersion("secret-version-token".to_string())),
+    };
+    let preview = FileApprovalPreview::Read {
+        start_line: None,
+        end_line: None,
+        start_char: None,
+        end_char: None,
+        default_read_chars: 8000,
+        content: Some(runtime.content.clone()),
+    };
+    let encoded = serde_json::to_value(&preview).expect("serialize read content preview");
+    assert_eq!(encoded["content"], serde_json::json!({
+        "format": "plain",
+        "text": "reviewer-only plain text"
+    }));
+    assert_eq!(
+        serde_json::from_value::<FileApprovalPreview>(encoded.clone()).unwrap(),
+        preview
+    );
+    let encoded_text = serde_json::to_string(&encoded).unwrap();
+    assert!(!encoded_text.contains("version"));
+    assert!(!encoded_text.contains("secret-version-token"));
+
+    let markdown_content = ApprovalPreviewContent {
+        format: TextFormat::Markdown,
+        text: "**reviewer**".to_string(),
+    };
+    assert_eq!(
+        serde_json::to_value(&markdown_content).unwrap(),
+        serde_json::json!({"format": "markdown", "text": "**reviewer**"})
+    );
+
+    for content in [&runtime.content, &markdown_content] {
+        let debug = format!("{content:?}");
+        assert!(!debug.contains(&content.text), "direct content Debug redacted: {debug}");
+    }
+    let runtime_debug = format!("{runtime:?}");
+    assert!(!runtime_debug.contains("reviewer-only plain text"));
+    assert!(!runtime_debug.contains("secret-version-token"));
 }
 
 #[test]

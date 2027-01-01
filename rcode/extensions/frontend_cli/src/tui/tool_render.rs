@@ -1,9 +1,10 @@
 //! Shared visual projection for tool rows (`PROTO-API-13`, `CLI-API-10`).
 //!
 //! A tool projects to a normal (unframed) header row, optionally followed by a
-//! bounded provider preview. When a provider result Markdown block is present, the
-//! result renders inside a four-sided frame spanning the full transcript surface,
-//! whose top edge embeds the header after replacing the status glyph with the
+//! bounded provider preview. When provider result Markdown segments are present, they
+//! render inside one four-sided frame spanning the full transcript surface, separated
+//! from one another by horizontal dividers. The shared frame's top edge embeds the
+//! header after replacing the status glyph with the
 //! aligned `┌─ ` prefix (`┌─ title · status ──┐`). Every corner and rule uses the
 //! neutral frame color without inheriting tool styles, while header text keeps its
 //! own styles. Frame bodies reserve one space inside each vertical border where
@@ -55,12 +56,17 @@ fn body_row_cap(result_mode: ToolResultMode, result_max_lines: Option<u16>) -> O
     }
 }
 
+/// One rendered result segment borrowing its parsed Markdown block (`CLI-API-10`).
+pub(super) struct ToolResultSegmentBody<'a> {
+    pub max_lines: Option<u16>,
+    pub rendered: &'a RenderedBlock,
+}
+
 /// Whether the rendered visible result body contains `reason` after applying the
-/// active result mode and brief-mode clipping (`PROTO-API-13`, `CLI-API-10`).
+/// active result mode and per-segment brief-mode clipping (`PROTO-API-13`, `CLI-API-10`).
 pub(super) fn result_body_shows_reason(
-    result: &RenderedBlock,
+    segments: &[ToolResultSegmentBody<'_>],
     result_mode: ToolResultMode,
-    result_max_lines: Option<u16>,
     layout: TranscriptLayout,
     highlight: bool,
     reason: &str,
@@ -83,10 +89,20 @@ pub(super) fn result_body_shows_reason(
     if interior == 0 {
         return false;
     }
-    let rows = shorten_result_rows(
-        result_visual_rows(result, interior, highlight),
-        body_row_cap(result_mode, result_max_lines),
-    );
+    segments.iter().any(|segment| {
+        let rows = shorten_result_rows(
+            result_visual_rows(segment.rendered, interior, highlight),
+            body_row_cap(result_mode, segment.max_lines),
+        );
+        rows_show_reason(rows, interior, &normalized_reason)
+    })
+}
+
+fn rows_show_reason(
+    rows: Vec<(Vec<Span<'static>>, usize)>,
+    interior: usize,
+    normalized_reason: &str,
+) -> bool {
     let mut row_texts = Vec::with_capacity(rows.len());
     for (spans, _) in rows {
         let raw_text = spans
@@ -157,9 +173,8 @@ fn result_body_rows(
 
 /// Client-side result projection for one tool invocation (`PROTO-API-13`, `CLI-API-10`).
 pub(super) struct ToolRenderProjection<'a> {
-    pub(super) result: Option<&'a RenderedBlock>,
+    pub(super) results: &'a [ToolResultSegmentBody<'a>],
     pub(super) result_mode: ToolResultMode,
-    pub(super) result_max_lines: Option<u16>,
     pub(super) settled: bool,
     pub(super) rewritten: bool,
 }
@@ -179,17 +194,15 @@ pub(super) fn render_tool_layout(
         frame_width,
     } = layout;
     let ToolRenderProjection {
-        result,
+        results,
         result_mode,
-        result_max_lines,
         settled,
         rewritten,
     } = projection;
     let header_spans = sanitize_spans(owned_header_spans(header));
-    let has_result = result.is_some() || settled;
-    let mut rows = if let Some(result) = result.filter(|_| result_mode != ToolResultMode::Hidden) {
-        let cap = body_row_cap(result_mode, result_max_lines);
-        render_framed(&header_spans, result, frame_width, highlight, cap)
+    let has_result = !results.is_empty() || settled;
+    let mut rows = if !results.is_empty() && result_mode != ToolResultMode::Hidden {
+        render_framed(&header_spans, results, frame_width, highlight, result_mode)
     } else {
         let mut rows = Vec::new();
         for (visual_row, line) in header_lines(&header_spans, content_width)
@@ -241,13 +254,16 @@ fn render_tool(
     width: usize,
     highlight: bool,
 ) -> Vec<ToolVisualRow> {
+    let body = result.map(|rendered| ToolResultSegmentBody {
+        max_lines: None,
+        rendered,
+    });
     render_tool_with(
         header,
         preview,
         ToolRenderProjection {
-            result,
+            results: body.as_slice(),
             result_mode: ToolResultMode::Full,
-            result_max_lines: None,
             settled: result.is_some(),
             rewritten: false,
         },
@@ -714,12 +730,23 @@ fn result_visual_rows(
     rows
 }
 
+fn frame_divider_line(width: usize) -> Line<'static> {
+    let border = border_style();
+    let mut spans = Vec::new();
+    push_span(&mut spans, "├", border);
+    if width > 2 {
+        push_span(&mut spans, &"─".repeat(width - 2), border);
+    }
+    push_span(&mut spans, "┤", border);
+    Line::from(spans)
+}
+
 fn render_framed(
     header: &[Span<'static>],
-    result: &RenderedBlock,
+    segments: &[ToolResultSegmentBody<'_>],
     width: usize,
     highlight: bool,
-    row_cap: Option<usize>,
+    result_mode: ToolResultMode,
 ) -> Vec<ToolVisualRow> {
     if width == 0 {
         return Vec::new();
@@ -747,27 +774,39 @@ fn render_framed(
         full_width: true,
     }];
     // One space inside each vertical border where content still fits;
-    // narrower frames shed the padding to keep the body usable.
+    // narrower frames shed the padding to keep the body usable. Dividers sit
+    // strictly between adjacent segments and never consume segment budgets.
     let inner_padding = usize::from(width >= 5);
     let interior = width
         .saturating_sub(2)
         .saturating_sub(inner_padding.saturating_mul(2));
-    let body = if interior > 0 {
-        result_body_rows(result, interior, highlight, row_cap)
-            .into_iter()
-            .map(|(spans, group)| (frame_body_line(spans, interior, inner_padding), group))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let body_rows = assign_body_anchors(body, 1, true);
-    let bottom_source_line = body_rows
-        .last()
-        .map_or(1, |row| row.source_line.saturating_add(1));
-    rows.extend(body_rows);
+    let mut next_source_line = 1usize;
+    if interior > 0 {
+        for (index, segment) in segments.iter().enumerate() {
+            if index > 0 {
+                rows.push(ToolVisualRow {
+                    line: frame_divider_line(width),
+                    source_line: next_source_line,
+                    visual_row: 0,
+                    full_width: true,
+                });
+                next_source_line += 1;
+            }
+            let row_cap = body_row_cap(result_mode, segment.max_lines);
+            let body = result_body_rows(segment.rendered, interior, highlight, row_cap)
+                .into_iter()
+                .map(|(spans, group)| (frame_body_line(spans, interior, inner_padding), group))
+                .collect::<Vec<_>>();
+            let body_rows = assign_body_anchors(body, next_source_line, true);
+            if let Some(last) = body_rows.last() {
+                next_source_line = last.source_line.saturating_add(1);
+            }
+            rows.extend(body_rows);
+        }
+    }
     rows.push(ToolVisualRow {
         line: frame_bottom_line(width),
-        source_line: bottom_source_line,
+        source_line: next_source_line,
         visual_row: 0,
         full_width: true,
     });
@@ -1215,13 +1254,16 @@ mod tests {
         let surface_width = 40;
         let layout = TranscriptLayout::from_surface_width(surface_width);
         let project = |result: Option<&RenderedBlock>| {
+            let body = result.map(|rendered| ToolResultSegmentBody {
+                max_lines: None,
+                rendered,
+            });
             render_tool_layout(
                 &header,
                 None,
                 ToolRenderProjection {
-                    result,
+                    results: body.as_slice(),
                     result_mode: ToolResultMode::Full,
-                    result_max_lines: None,
                     settled: result.is_some(),
                     rewritten: false,
                 },
@@ -1657,13 +1699,16 @@ mod tests {
         );
         let result = markdown_result(&source);
         let project = |mode: ToolResultMode, max_lines: Option<u16>, width: usize| {
+            let body = [ToolResultSegmentBody {
+                max_lines,
+                rendered: &result,
+            }];
             render_tool_with(
                 &header,
                 None,
                 ToolRenderProjection {
-                    result: Some(&result),
+                    results: &body,
                     result_mode: mode,
-                    result_max_lines: max_lines,
                     settled: true,
                     rewritten: false,
                 },
@@ -1736,13 +1781,16 @@ mod tests {
         let header = sample_header();
         let stale_preview = preview("Working", "preview body", 2);
         let result = markdown_result("final body");
+        let bodies = [ToolResultSegmentBody {
+            max_lines: None,
+            rendered: &result,
+        }];
         let hidden = render_tool_with(
             &header,
             Some(&stale_preview),
             ToolRenderProjection {
-                result: Some(&result),
+                results: &bodies,
                 result_mode: ToolResultMode::Hidden,
-                result_max_lines: Some(2),
                 settled: true,
                 rewritten: true,
             },
@@ -1768,9 +1816,8 @@ mod tests {
             &header,
             Some(&stale_preview),
             ToolRenderProjection {
-                result: None,
+                results: &[],
                 result_mode: ToolResultMode::Hidden,
-                result_max_lines: None,
                 settled: false,
                 rewritten: false,
             },
@@ -1785,9 +1832,8 @@ mod tests {
             &header,
             Some(&stale_preview),
             ToolRenderProjection {
-                result: None,
+                results: &[],
                 result_mode: ToolResultMode::Hidden,
-                result_max_lines: None,
                 settled: true,
                 rewritten: false,
             },
@@ -1806,9 +1852,8 @@ mod tests {
             &header,
             None,
             ToolRenderProjection {
-                result: Some(&result),
+                results: &bodies,
                 result_mode: ToolResultMode::Full,
-                result_max_lines: None,
                 settled: true,
                 rewritten: true,
             },
@@ -1824,9 +1869,8 @@ mod tests {
             &header,
             None,
             ToolRenderProjection {
-                result: Some(&result),
+                results: &bodies,
                 result_mode: ToolResultMode::Hidden,
-                result_max_lines: None,
                 settled: true,
                 rewritten: true,
             },
@@ -1850,95 +1894,151 @@ mod tests {
     fn visible_body_reason_detection_respects_brief_clipping_wrapping_and_hidden_mode() {
         let reason = "permission denied";
         let layout = TranscriptLayout::uniform(40);
+        let shows = |block: &RenderedBlock,
+                     mode: ToolResultMode,
+                     max_lines: Option<u16>,
+                     layout: TranscriptLayout| {
+            let bodies = [ToolResultSegmentBody { max_lines, rendered: block }];
+            result_body_shows_reason(&bodies, mode, layout, false, reason)
+        };
 
         let visible = markdown_result("```\npermission denied\nsecond line\n```");
-        assert!(result_body_shows_reason(
-            &visible,
-            ToolResultMode::Full,
-            None,
-            layout,
-            false,
-            reason,
-        ));
-        assert!(result_body_shows_reason(
-            &visible,
-            ToolResultMode::Brief,
-            None,
-            layout,
-            false,
-            reason,
-        ));
-        assert!(!result_body_shows_reason(
-            &visible,
-            ToolResultMode::Hidden,
-            None,
-            layout,
-            false,
-            reason,
-        ));
+        assert!(shows(&visible, ToolResultMode::Full, None, layout));
+        assert!(shows(&visible, ToolResultMode::Brief, None, layout));
+        assert!(!shows(&visible, ToolResultMode::Hidden, None, layout));
 
         let clipped = markdown_result("```\nline 00\nline 01\nline 02\nline 03\npermission denied\n```");
-        assert!(!result_body_shows_reason(
-            &clipped,
-            ToolResultMode::Brief,
-            None,
-            layout,
-            false,
-            reason,
-        ));
-        assert!(result_body_shows_reason(
-            &clipped,
-            ToolResultMode::Brief,
-            Some(8),
-            layout,
-            false,
-            reason,
-        ));
-        assert!(result_body_shows_reason(
-            &clipped,
-            ToolResultMode::Full,
-            None,
-            layout,
-            false,
-            reason,
-        ));
+        assert!(!shows(&clipped, ToolResultMode::Brief, None, layout));
+        assert!(shows(&clipped, ToolResultMode::Brief, Some(8), layout));
+        assert!(shows(&clipped, ToolResultMode::Full, None, layout));
 
         let other = markdown_result("```\nother failure\n```");
-        assert!(!result_body_shows_reason(
-            &other,
-            ToolResultMode::Full,
-            None,
-            layout,
-            false,
-            reason,
-        ));
+        assert!(!shows(&other, ToolResultMode::Full, None, layout));
 
         let narrow = TranscriptLayout::uniform(12);
         let wrapped = markdown_result("permission denied");
-        assert!(result_body_shows_reason(
-            &wrapped,
-            ToolResultMode::Full,
-            None,
-            narrow,
-            false,
-            reason,
-        ));
-        assert!(result_body_shows_reason(
-            &wrapped,
-            ToolResultMode::Brief,
-            None,
-            narrow,
-            false,
-            reason,
-        ));
+        assert!(shows(&wrapped, ToolResultMode::Full, None, narrow));
+        assert!(shows(&wrapped, ToolResultMode::Brief, None, narrow));
 
-        assert!(!result_body_shows_reason(
+        assert!(!shows(
             &visible,
             ToolResultMode::Full,
             None,
             TranscriptLayout::uniform(1),
-            false,
-            reason,
         ));
+    }
+
+    #[test]
+    fn multi_segment_dividers_and_independent_brief_budgets_after_wrapping() {
+        let header = sample_header();
+        let first = markdown_result("first-a\nfirst-b\nfirst-c\nfirst-d\nfirst-e\nfirst-f");
+        let second = markdown_result("second-0\nsecond-1\nsecond-2");
+        let third = markdown_result("third-only");
+        let bodies = [
+            ToolResultSegmentBody {
+                max_lines: None,
+                rendered: &first,
+            },
+            ToolResultSegmentBody {
+                max_lines: Some(2),
+                rendered: &second,
+            },
+            ToolResultSegmentBody {
+                max_lines: None,
+                rendered: &third,
+            },
+        ];
+        let project = |mode: ToolResultMode, bodies: &[ToolResultSegmentBody<'_>]| {
+            render_tool_layout(
+                &header,
+                None,
+                ToolRenderProjection {
+                    results: bodies,
+                    result_mode: mode,
+                    settled: true,
+                    rewritten: false,
+                },
+                TranscriptLayout::uniform(64),
+                false,
+            )
+        };
+
+        let brief = project(ToolResultMode::Brief, &bodies);
+        let texts = brief.iter().map(row_text).collect::<Vec<_>>();
+        assert!(texts[0].starts_with('┌'), "{texts:?}");
+        assert!(texts.last().unwrap().starts_with('└'));
+        let dividers = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.starts_with('├') && text.ends_with('┤'))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(dividers.len(), 2, "{texts:?}");
+        assert_eq!(dividers[0] - 1, 4, "default 4-row cap on segment 1: {texts:?}");
+        assert!(texts[dividers[0] - 2].contains("first-c"), "{texts:?}");
+        assert!(texts[dividers[0] - 1].contains("toolresult full"), "{texts:?}");
+        assert!(!texts[..dividers[0]].iter().any(|t| t.contains("first-d")));
+        assert!(texts[dividers[0] + 1].contains("second-0"));
+        assert!(texts[dividers[1] - 1].contains("toolresult full"), "2-row cap keeps marker: {texts:?}");
+        assert!(!texts[dividers[1] - 1].contains("second-1"));
+        assert!(texts[dividers[1] + 1].contains("third-only"));
+        assert!(!texts[dividers[1] + 1].contains('…'));
+        assert_anchors(&brief);
+
+        // A single rendered segment never gets a divider.
+        let single = project(ToolResultMode::Brief, &bodies[2..]);
+        assert!(!single.iter().any(|row| row_text(row).starts_with('├')));
+        assert_anchors(&single);
+
+        let full = project(ToolResultMode::Full, &bodies);
+        let full_text = full.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        for needle in ["first-e", "first-f", "second-1", "second-2", "third-only"] {
+            assert!(full_text.contains(needle), "full shows {needle}: {full_text}");
+        }
+        assert!(!full_text.contains('…'));
+
+        let hidden = project(ToolResultMode::Hidden, &bodies);
+        assert!(hidden.iter().all(|row| !row.full_width));
+        assert_anchors(&hidden);
+    }
+
+    #[test]
+    fn shell_command_and_output_segments_render_in_one_frame_with_shared_budget_rules() {
+        let header = sample_header();
+        let command = markdown_result(
+            "```bash\nif [ \"$v\" = 1 ]; then\n  echo one\nfi\nprintf '%s\\n' tail\n```",
+        );
+        let output = markdown_result("```\nout-0\nout-1\nout-2\nout-3\nout-4\nout-5\nout-6\nout-7\nout-8\n```");
+        let bodies = [
+            ToolResultSegmentBody {
+                max_lines: Some(4),
+                rendered: &command,
+            },
+            ToolResultSegmentBody {
+                max_lines: Some(8),
+                rendered: &output,
+            },
+        ];
+        let rows = render_tool_layout(
+            &header,
+            None,
+            ToolRenderProjection {
+                results: &bodies,
+                result_mode: ToolResultMode::Brief,
+                settled: true,
+                rewritten: false,
+            },
+            TranscriptLayout::uniform(80),
+            false,
+        );
+        let texts = rows.iter().map(row_text).collect::<Vec<_>>();
+        let divider = texts.iter().position(|t| t.starts_with('├')).expect("divider");
+        assert_eq!(divider - 1, 4, "command segment capped at 4 body rows: {texts:?}");
+        assert_eq!(texts.len() - 1 - divider, 9, "8 output rows plus omission row: {texts:?}");
+        assert!(texts[divider + 1].contains("out-0"));
+        assert!(texts[divider + 7].contains("out-6"));
+        assert!(texts[divider + 8].contains("toolresult full"), "{texts:?}");
+        assert!(texts.iter().all(|t| t.len() > 0));
+        assert_anchors(&rows);
     }
 }

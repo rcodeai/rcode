@@ -641,9 +641,9 @@ async fn write_projects_original_requested_content_as_additions_only_diff() {
     assert_eq!(write_completed[0].status, ToolPresentationStatus::Succeeded);
     assert!(!write_completed[0].hook_rewritten);
     assert_eq!(write_completed[0].result_header_suffix, None);
-    assert_eq!(write_completed[0].result_max_lines, NonZeroU16::new(8));
+    assert_eq!(write_completed[0].result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     assert_eq!(
-        write_completed[0].result_markdown.as_deref(),
+        write_completed[0].result_segments.first().map(|segment| segment.text.as_str()),
         Some("````diff\n+first\n+\n+```third\n+last\n````")
     );
 
@@ -660,8 +660,10 @@ async fn write_projects_original_requested_content_as_additions_only_diff() {
     let empty_completed = drain(&mut completed);
     assert_eq!(empty_completed.len(), 1);
     assert_eq!(empty_completed[0].status, ToolPresentationStatus::Succeeded);
-    assert_eq!(empty_completed[0].result_markdown, None);
-    assert_eq!(empty_completed[0].result_max_lines, None);
+    assert!(empty_completed[0]
+        .result_segments
+        .iter()
+        .all(|segment| segment.text.is_empty() && segment.max_lines.is_none()));
     assert_eq!(empty_completed[0].result_header_suffix, None);
     assert!(workspace.join("notes/empty.txt").is_file());
 
@@ -669,10 +671,10 @@ async fn write_projects_original_requested_content_as_additions_only_diff() {
     let registry = common::registry(&root);
     let replay = replay_result_display(&registry, &request, &results[0], false);
     assert_eq!(
-        replay.markdown,
-        "````diff\n+first\n+\n+```third\n+last\n````"
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some("````diff\n+first\n+\n+```third\n+last\n````")
     );
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
     assert_eq!(replay.header_suffix, None);
 }
 
@@ -714,9 +716,9 @@ async fn write_rewritten_request_is_labelled_as_original_request() {
         Some(path_display(&["notes", "rewritten.txt"]).as_str())
     );
     assert_eq!(completed[0].result_header_suffix, None);
-    assert_eq!(completed[0].result_max_lines, NonZeroU16::new(8));
+    assert_eq!(completed[0].result_segments.first().and_then(|segment| segment.max_lines), NonZeroU16::new(8));
     assert_eq!(
-        completed[0].result_markdown.as_deref(),
+        completed[0].result_segments.first().map(|segment| segment.text.as_str()),
         Some("Requested additions\n\n```diff\n+original-content\n```")
     );
 
@@ -724,10 +726,10 @@ async fn write_rewritten_request_is_labelled_as_original_request() {
     let registry = common::registry(&root);
     let replay = replay_result_display(&registry, &request, &results[0], true);
     assert_eq!(
-        replay.markdown,
-        "Requested additions\n\n```diff\n+original-content\n```"
+        replay.segments.first().map(|segment| segment.text.as_str()),
+        Some("Requested additions\n\n```diff\n+original-content\n```")
     );
-    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(replay.segments[0].max_lines, NonZeroU16::new(8));
     assert_eq!(replay.header_suffix, None);
 
     // Legacy history without persisted rewrite provenance defaults to the ordinary layout.
@@ -741,8 +743,13 @@ async fn write_rewritten_request_is_labelled_as_original_request() {
         registry.as_ref(),
     );
     assert_eq!(
-        legacy.get(&1).expect("legacy replay display").markdown,
-        "```diff\n+original-content\n```"
+        legacy
+            .get(&1)
+            .expect("legacy replay display")
+            .segments
+            .first()
+            .map(|segment| segment.text.as_str()),
+        Some("```diff\n+original-content\n```")
     );
 }
 
@@ -770,8 +777,10 @@ async fn read_suffix_distinguishes_whole_and_partial_reads() {
     let whole_presentations = drain(&mut completed);
     assert_eq!(whole_presentations.len(), 1);
     assert_eq!(whole_presentations[0].status, ToolPresentationStatus::Succeeded);
-    assert_eq!(whole_presentations[0].result_markdown, None);
-    assert_eq!(whole_presentations[0].result_max_lines, None);
+    assert!(whole_presentations[0]
+        .result_segments
+        .iter()
+        .all(|segment| segment.text.is_empty() && segment.max_lines.is_none()));
     assert_eq!(whole_presentations[0].result_header_suffix.as_deref(), Some("3 lines, 17 B"));
 
     let partial_caller = caller_with_policy(
@@ -793,8 +802,10 @@ async fn read_suffix_distinguishes_whole_and_partial_reads() {
     let partial_presentations = drain(&mut partial_completed);
     assert_eq!(partial_presentations.len(), 1);
     assert_eq!(partial_presentations[0].status, ToolPresentationStatus::Succeeded);
-    assert_eq!(partial_presentations[0].result_markdown, None);
-    assert_eq!(partial_presentations[0].result_max_lines, None);
+    assert!(partial_presentations[0]
+        .result_segments
+        .iter()
+        .all(|segment| segment.text.is_empty() && segment.max_lines.is_none()));
     assert_eq!(
         partial_presentations[0].result_header_suffix.as_deref(),
         Some("2 of 3 lines (partial), 17 B file")
@@ -845,8 +856,7 @@ async fn read_suffix_distinguishes_whole_and_partial_reads() {
     let display = tool
         .render_result(&request, &result, None, false)
         .expect("whole read display");
-    assert_eq!(display.markdown, "");
-    assert_eq!(display.max_lines, None);
+    assert!(display.segments.iter().all(|s| s.text.is_empty() && s.max_lines.is_none()));
     assert_eq!(display.header_suffix.as_deref(), Some("2 lines"));
     let partial_result = ToolCallResult {
         truncated: true,
@@ -902,8 +912,10 @@ async fn read_suffix_replays_from_saved_observation_metadata() {
     let snapshot = owner
         .finish(ToolPresentationStatus::Succeeded, Some(&result))
         .expect("sealed snapshot");
-    assert_eq!(snapshot.result_markdown, None);
-    assert_eq!(snapshot.result_max_lines, None);
+    assert!(snapshot
+        .result_segments
+        .iter()
+        .all(|segment| segment.text.is_empty() && segment.max_lines.is_none()));
     assert_eq!(snapshot.result_header_suffix.as_deref(), Some("2 lines, 8 B"));
 
     let mut tool_message = DialogMessage::tool_result(&result, 2);
@@ -918,8 +930,7 @@ async fn read_suffix_replays_from_saved_observation_metadata() {
         registry.as_ref(),
     );
     let display = replay.get(&1).expect("replayed read display");
-    assert_eq!(display.markdown, "");
-    assert_eq!(display.max_lines, None);
+    assert!(display.segments.iter().all(|s| s.text.is_empty() && s.max_lines.is_none()));
     assert_eq!(display.header_suffix.as_deref(), Some("2 lines, 8 B"));
 }
 
@@ -2905,6 +2916,7 @@ async fn approval_preview_disk_read_default_and_explicit() {
                     start_char: None,
                     end_char: None,
                     default_read_chars: 8_000,
+                    content: None,
                 })
             );
             assert_eq!(
@@ -2942,6 +2954,7 @@ async fn approval_preview_disk_read_default_and_explicit() {
                     start_char: Some(1),
                     end_char: Some(2),
                     default_read_chars: 8_000,
+                    content: None,
                 })
             );
             ApprovalResponse::Allow
@@ -3053,6 +3066,7 @@ async fn read_preview_default_read_chars_pinned_across_broker_wait_and_reload() 
             start_char: None,
             end_char: None,
             default_read_chars: 12_000,
+            content: None,
         })
     );
 
@@ -3088,6 +3102,7 @@ async fn read_preview_default_read_chars_pinned_across_broker_wait_and_reload() 
                     start_char: None,
                     end_char: None,
                     default_read_chars: 0,
+                    content: None,
                 })
             );
             owner

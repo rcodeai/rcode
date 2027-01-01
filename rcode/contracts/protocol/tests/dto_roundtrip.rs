@@ -3753,7 +3753,11 @@ fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapsh
         max_lines: 4,
         kind: ToolPreviewKind::Tool,
     });
-    presentation.result_markdown = Some("**rendered result**".to_string());
+    presentation.result_segments = vec![ToolResultSegment {
+        format: TextFormat::Markdown,
+        text: "**rendered result**".to_string(),
+        max_lines: None,
+    }];
     let started = ToolCallStartedEvent {
         session_id: SessionId::new("session-presentation"),
         agent_id: AgentId::new("agent-root"),
@@ -3865,9 +3869,12 @@ fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapsh
             })
         );
         assert_eq!(
-            encoded["data"]["presentation"]["result_markdown"],
-            json!("**rendered result**")
+            encoded["data"]["presentation"]["result_segments"],
+            json!([{"format": "markdown", "text": "**rendered result**"}])
         );
+        assert!(encoded["data"]["presentation"]
+            .get("result_markdown")
+            .is_none());
         assert_roundtrip(activity);
     }
 }

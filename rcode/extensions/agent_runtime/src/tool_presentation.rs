@@ -507,7 +507,7 @@ mod tests {
     use rcode_protocol::{
         AgentContextState, BgTaskAck, BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskStatus,
         ContextMode, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHints,
-        TurnId, TurnInterval, TurnMetricsTotals, WorkspacePolicy, BGTASK_KEY,
+        ToolResultSegment, TurnId, TurnInterval, TurnMetricsTotals, WorkspacePolicy, BGTASK_KEY,
         BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY, TOOL_PRESENTATION_KEY,
     };
     use std::sync::Arc;
@@ -734,8 +734,10 @@ mod tests {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("none");
             Some(ToolResultDisplay {
-                markdown: format!("rendered:{}:{marker}", result.output),
-                max_lines: std::num::NonZeroU16::new(8),
+                segments: vec![ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: format!("rendered:{}:{marker}", result.output),
+                    max_lines: std::num::NonZeroU16::new(8),
+                }],
                 header_suffix: Some("2 lines".to_string()),
                 failure_reason: result
                     .is_error
@@ -814,10 +816,12 @@ mod tests {
         assert_eq!(presentation.summary, "succeeded");
         assert_eq!(presentation.content.as_deref(), Some("done"));
         assert_eq!(
-            presentation.result_markdown.as_deref(),
-            Some("rendered:done:extra")
+            presentation.result_segments.as_slice(),
+            &[ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "rendered:done:extra".to_string(),
+                max_lines: std::num::NonZeroU16::new(8),
+            }]
         );
-        assert_eq!(presentation.result_max_lines, std::num::NonZeroU16::new(8));
         assert_eq!(
             presentation.result_header_suffix.as_deref(),
             Some("2 lines")
@@ -829,8 +833,7 @@ mod tests {
         mismatched.display_id = Some("other-display".to_string());
         mismatched.validate().expect("still structurally valid");
         let mismatched_presentation = report_presentation(&mismatched, Some(tool_ref));
-        assert_eq!(mismatched_presentation.result_markdown, None);
-        assert_eq!(mismatched_presentation.result_max_lines, None);
+        assert!(mismatched_presentation.result_segments.is_empty());
         assert_eq!(mismatched_presentation.result_header_suffix, None);
         assert!(mismatched_presentation.hook_rewritten);
 
@@ -847,8 +850,7 @@ mod tests {
         );
         assert_eq!(unknown_presentation.summary, "outcome_unknown");
         assert_eq!(unknown_presentation.content, None);
-        assert_eq!(unknown_presentation.result_markdown, None);
-        assert_eq!(unknown_presentation.result_max_lines, None);
+        assert!(unknown_presentation.result_segments.is_empty());
         assert_eq!(unknown_presentation.result_header_suffix, None);
         assert!(unknown_presentation.hook_rewritten);
     }
@@ -918,11 +920,17 @@ mod tests {
             Some(registry.as_ref()),
         );
         assert_eq!(
-            results.get(&2).map(|display| display.markdown.as_str()),
+            results
+                .get(&2)
+                .and_then(|display| display.segments.first())
+                .map(|segment| segment.text.as_str()),
             Some("rendered:done:extra")
         );
         let report_display = results.get(&2).expect("report result display");
-        assert_eq!(report_display.max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(
+            report_display.segments[0].max_lines,
+            std::num::NonZeroU16::new(8)
+        );
         assert_eq!(report_display.header_suffix.as_deref(), Some("2 lines"));
         assert!(!replay[1].extra.contains_key(BGTASK_KEY));
         assert!(!replay[2].extra.contains_key(BGTASK_REPORT_KEY));
@@ -937,8 +945,7 @@ mod tests {
         assert_eq!(replay_report.title, report.description);
         assert_eq!(replay_report.target.as_deref(), Some("lookup target"));
         assert_eq!(replay_report.content, None);
-        assert_eq!(replay_report.result_markdown, None);
-        assert_eq!(replay_report.result_max_lines, None);
+        assert!(replay_report.result_segments.is_empty());
         assert_eq!(replay_report.result_header_suffix, None);
         assert!(replay_report.hook_rewritten);
         let replay_metadata = replay[2]
@@ -979,7 +986,7 @@ mod tests {
         assert_eq!(presentation.status, ToolPresentationStatus::Failed);
         assert_eq!(presentation.summary, "provider failure reason");
         assert_eq!(
-            presentation.result_markdown.as_deref(),
+            presentation.result_segments.first().map(|s| s.text.as_str()),
             Some("rendered:{\"targets\":[{\"error\":\"structured detail\"}]}:extra")
         );
 

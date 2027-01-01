@@ -80,6 +80,7 @@ pub(crate) fn file_preview_text(preview: &FileApprovalPreview) -> (&'static str,
             start_char,
             end_char,
             default_read_chars,
+            content,
         } => {
             let bounds = [
                 ("start_line", *start_line),
@@ -92,19 +93,25 @@ pub(crate) fn file_preview_text(preview: &FileApprovalPreview) -> (&'static str,
                 .filter_map(|(name, value)| value.map(|value| format!("{name} {value}")))
                 .collect();
             if present.is_empty() {
-                let body = match *default_read_chars {
-                    8000 => Cow::Borrowed("First 8,000 characters"),
-                    0 => Cow::Borrowed(
-                        "Default character cap is disabled; full default selection is bounded by the output budget",
-                    ),
-                    count => Cow::Owned(format!("First {count} characters")),
+                let body = if let Some(content) = content {
+                    Cow::Borrowed(content.text.as_str())
+                } else {
+                    match *default_read_chars {
+                        8000 => Cow::Borrowed("First 8,000 characters"),
+                        0 => Cow::Borrowed(
+                            "Default character cap is disabled; full default selection is bounded by the output budget",
+                        ),
+                        count => Cow::Owned(format!("First {count} characters")),
+                    }
                 };
                 ("Read (default selection)", body)
             } else {
-                (
-                    "Read (explicit range)",
-                    Cow::Owned(format!("Inclusive bounds: {}", present.join(", "))),
-                )
+                let body = if let Some(content) = content {
+                    Cow::Borrowed(content.text.as_str())
+                } else {
+                    Cow::Owned(format!("Inclusive bounds: {}", present.join(", ")))
+                };
+                ("Read (explicit range)", body)
             }
         }
         FileApprovalPreview::EditPreimage => (
@@ -293,6 +300,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 8000,
+                content: None,
             }),
         };
         let rendered = describe(&request);
@@ -365,6 +373,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 8000,
+                content: None,
             }),
             ("Read (default selection)", Cow::Borrowed("First 8,000 characters"))
         );
@@ -381,6 +390,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: count,
+                content: None,
             };
             let request = file_request(Some(custom));
             let (label, body) =
@@ -403,6 +413,7 @@ mod tests {
             start_char: None,
             end_char: Some(9),
             default_read_chars: 12500,
+            content: None,
         };
         let (label, body) = file_preview_text(&read);
         assert_eq!(label, "Read (explicit range)");
@@ -430,6 +441,61 @@ mod tests {
         let (label, body) = file_preview_text(&edit);
         assert_eq!(label, "Proposed edit");
         assert_eq!(body.as_ref(), "Mode: replace\n--- a\n+++ b");
+    }
+
+    #[test]
+    fn read_content_replaces_body_keeps_label_and_escapes_controls() {
+        use rcode_protocol::{ApprovalPreviewContent, TextFormat};
+        for (format, raw) in [
+            (TextFormat::Plain, "**literal** # hash\nctrl\u{1b}\tend"),
+            (TextFormat::Markdown, "**bold** body\nline2"),
+        ] {
+            let text = raw.to_string();
+            let preview = FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: 12500,
+                content: Some(ApprovalPreviewContent {
+                    format,
+                    text: text.clone(),
+                }),
+            };
+            let (label, body) = file_preview_text(&preview);
+            assert_eq!(label, "Read (default selection)");
+            assert_eq!(body.as_ref(), text);
+            let described = describe(&file_request(Some(preview)));
+            assert!(described.contains(&format!(
+                "Preview: Read (default selection)\n{}",
+                display_preview_text(&text)
+            )));
+            assert!(!described.contains("8,000"));
+            assert!(!described.contains('\u{1b}'));
+            assert!(!described.contains('\t'));
+
+            let explicit = FileApprovalPreview::Read {
+                start_line: Some(3),
+                end_line: Some(6),
+                start_char: None,
+                end_char: None,
+                default_read_chars: 0,
+                content: Some(ApprovalPreviewContent { format, text: text.clone() }),
+            };
+            let (label, body) = file_preview_text(&explicit);
+            assert_eq!(label, "Read (explicit range)");
+            assert_eq!(body.as_ref(), text);
+        }
+        let absent = FileApprovalPreview::Read {
+            start_line: None,
+            end_line: None,
+            start_char: None,
+            end_char: None,
+            default_read_chars: 8000,
+            content: None,
+        };
+        let value = serde_json::to_value(&absent).expect("serialize read preview");
+        assert!(value.get("content").is_none());
     }
 
     #[test]

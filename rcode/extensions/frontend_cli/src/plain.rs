@@ -891,6 +891,7 @@ mod tests {
                     start_char: None,
                     end_char: None,
                     default_read_chars: 12500,
+                    content: None,
                 },
                 "First 12500 characters",
                 &["8,000"][..],
@@ -902,6 +903,7 @@ mod tests {
                     start_char: None,
                     end_char: None,
                     default_read_chars: 0,
+                    content: None,
                 },
                 "Default character cap is disabled",
                 &["8,000", "First 0 characters"][..],
@@ -955,6 +957,85 @@ mod tests {
             for text in forbidden {
                 assert!(!rendered.contains(text), "{rendered}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_read_content_prints_full_escaped_body_with_range_label() {
+        use rcode_protocol::{
+            AgentId, ApprovalPreviewContent, ApprovalRequest, ApprovalOperation,
+            FileApprovalPreview, FileOperation, SessionId, TextFormat, TurnId,
+        };
+        use tokio::io::AsyncReadExt;
+
+        for format in [TextFormat::Plain, TextFormat::Markdown] {
+            let content = format!(
+                "**raw** # markup\n{}\nctrl\u{1b}[31m\tend",
+                "q".repeat(300)
+            );
+            let preview = FileApprovalPreview::Read {
+                start_line: Some(2),
+                end_line: Some(9),
+                start_char: None,
+                end_char: None,
+                default_read_chars: 12500,
+                content: Some(ApprovalPreviewContent {
+                    format,
+                    text: content.clone(),
+                }),
+            };
+            let request = ApprovalRequest {
+                request_id: format!("request-{format:?}"),
+                session_id: SessionId::new("session"),
+                agent_id: AgentId::new("agent"),
+                turn_id: TurnId::new("turn"),
+                call_id: "call".into(),
+                description: "read a file".into(),
+                operation: ApprovalOperation::File {
+                    action: FileOperation::Read,
+                    workspace_root: "/workspace".into(),
+                    path: "notes.rs".into(),
+                    resolved_path: "/workspace/notes.rs".into(),
+                    destination: None,
+                    resolved_destination: None,
+                },
+                preview: Some(preview),
+            };
+            let (input, _input_writer) = tokio::io::duplex(64);
+            let (output, mut output_reader) = tokio::io::duplex(8192);
+            let mut surface = PlainSurface::new(
+                Box::new(tokio::io::BufReader::new(input)),
+                Box::new(output),
+            );
+            surface.interactive = true;
+            surface
+                .set_approvals(std::slice::from_ref(&request))
+                .await
+                .unwrap();
+            let mut rendered = String::new();
+            let mut bytes = [0; 1024];
+            loop {
+                let count = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    output_reader.read(&mut bytes),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_ne!(count, 0);
+                rendered.push_str(&String::from_utf8_lossy(&bytes[..count]));
+                if rendered.contains("Deny with feedback: ") {
+                    break;
+                }
+            }
+            let escaped = crate::approval::display_preview_text(&content);
+            assert!(
+                rendered.contains(&format!("Preview: Read (explicit range)\n{escaped}")),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("First 12500 characters"), "{rendered}");
+            assert!(!rendered.contains('\u{1b}'));
+            assert!(!rendered.contains('\t'));
         }
     }
 

@@ -35,9 +35,9 @@ pub const TOOL_PRESENTATION_DETAIL_MAX_LIMIT: usize = 16_384;
 /// Maximum Unicode scalar count retained by a live rolling preview.
 pub const TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS: usize = 4_096;
 /// Maximum compact JSON byte length of one accepted provider display object.
-pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 16 * 1024;
-/// Maximum Unicode scalar count of one rendered result Markdown frame including its marker.
-pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS: usize = 64 * 1024;
+pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 512 * 1024;
+/// Maximum Unicode scalar count of one rendered result segment including its marker.
+pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS: usize = 65_535;
 /// Maximum Unicode scalar count of one terminal-safe single-line result header suffix.
 pub const TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS: usize = 256;
 /// Maximum Unicode scalar count of one terminal-safe single-line compact presentation target.
@@ -137,23 +137,33 @@ pub struct ToolPreview {
     pub kind: ToolPreviewKind,
 }
 
+/// One ordered result block, its render format and its advisory visual-row hint.
+///
+/// Spec: PROTO-API-13
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultSegment {
+    pub format: crate::TextFormat,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<NonZeroU16>,
+}
+
 /// Typed display-only result hints returned by [`Tool::render_result`].
 ///
-/// `markdown` is bounded to [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] including an
-/// explicit omission marker. `max_lines` is an advisory client hint that is
-/// preserved only with nonempty Markdown and never triggers a server-side line cut.
+/// Each segment's `text` is bounded independently to
+/// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] including an explicit omission marker, with
+/// no aggregate cap across segments. `max_lines` is an advisory client hint that is preserved
+/// only with nonempty segment text and never triggers a server-side line cut.
 /// `header_suffix` is terminal-safe single-line plain text within
 /// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS`] Unicode scalars and may stand alone with
-/// empty Markdown. `failure_reason` is an optional direct tool-owned failure reason selected
+/// empty `segments`. `failure_reason` is an optional direct tool-owned failure reason selected
 /// only for confirmed failures and never rendered as Markdown body or header suffix.
 ///
 /// Spec: PROTO-API-13
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResultDisplay {
-    #[serde(default)]
-    pub markdown: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_lines: Option<NonZeroU16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<ToolResultSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_suffix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,13 +171,16 @@ pub struct ToolResultDisplay {
 }
 
 impl ToolResultDisplay {
-    /// Creates a Markdown-only display with no line hint, header suffix or direct reason.
+    /// Creates a single-segment Markdown display with no line hint, header suffix or direct reason.
     ///
     /// Spec: PROTO-API-13
     pub fn markdown(markdown: String) -> Self {
         Self {
-            markdown,
-            max_lines: None,
+            segments: vec![ToolResultSegment {
+                format: crate::TextFormat::Markdown,
+                text: markdown,
+                max_lines: None,
+            }],
             header_suffix: None,
             failure_reason: None,
         }
@@ -223,13 +236,10 @@ pub struct ToolPresentation {
     /// on settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<ToolPreview>,
-    /// Deterministic display-only Markdown rendered from the canonical tool result. Never
-    /// serialized into message metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_markdown: Option<String>,
-    /// Advisory client line hint returned alongside Markdown; never a server-side line cut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_max_lines: Option<NonZeroU16>,
+    /// Ordered display-only segments rendered from the canonical tool result. Never serialized
+    /// into message metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_segments: Vec<ToolResultSegment>,
     /// Terminal-safe single-line header suffix returned with or without Markdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_header_suffix: Option<String>,
@@ -274,8 +284,7 @@ impl ToolPresentation {
             duration_ms: None,
             turn_interval: None,
             preview: None,
-            result_markdown: None,
-            result_max_lines: None,
+            result_segments: Vec::new(),
             result_header_suffix: None,
             hook_rewritten: false,
         }
@@ -283,17 +292,17 @@ impl ToolPresentation {
 
     /// Replaces this snapshot's callback-derived result display fields after shared sanitation.
     ///
-    /// Markdown is capped at [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] with an explicit
-    /// omission marker; empty or whitespace-only Markdown clears both
-    /// Markdown and the line hint; the line hint is preserved only alongside nonempty Markdown;
-    /// and the header suffix is reduced to terminal-safe single-line plain text within
-    /// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS`] Unicode scalars, standing alone when
-    /// Markdown is empty. Reference and backgrounded rows never retain callback display output.
+    /// Each segment's Markdown is capped independently at
+    /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] with an explicit omission marker and no
+    /// aggregate cap; empty or whitespace-only segments are dropped; each segment's line hint is
+    /// preserved with its nonempty Markdown; and the header suffix is reduced to terminal-safe
+    /// single-line plain text within [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS`] Unicode
+    /// scalars, standing alone when `result_segments` is empty. Reference and backgrounded rows
+    /// never retain callback display output.
     ///
     /// Spec: PROTO-API-13
     pub fn set_result_display(&mut self, display: Option<ToolResultDisplay>) {
-        self.result_markdown = None;
-        self.result_max_lines = None;
+        self.result_segments = Vec::new();
         self.result_header_suffix = None;
         if self.mode == ToolPresentationMode::Reference
             || self.status == ToolPresentationStatus::Backgrounded
@@ -301,22 +310,17 @@ impl ToolPresentation {
             return;
         }
         let Some(ToolResultDisplay {
-            markdown,
-            max_lines,
+            segments,
             header_suffix,
             ..
         }) = display
         else {
             return;
         };
-        let markdown = normalize_result_markdown(markdown);
+        self.result_segments = normalize_result_segments(segments);
         self.result_header_suffix = header_suffix
             .as_deref()
             .and_then(sanitize_result_header_suffix);
-        if let Some(markdown) = markdown {
-            self.result_markdown = Some(markdown);
-            self.result_max_lines = max_lines;
-        }
     }
 
     /// Replaces this snapshot's ordered consumed report presentation identities.
@@ -1578,7 +1582,7 @@ impl ToolPresentationOwner {
     /// failures or panics are contained and never change execution, reference-mode bridges never
     /// render, and [`ToolPresentationHandle::discard_extra`] permanently revokes render
     /// eligibility. Rendered Markdown is capped at
-    /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] including an omission marker. Any live
+    /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] per segment including an omission marker. Any live
     /// preview is closed and cleared, and the terminal snapshot plus rendered Markdown are
     /// installed atomically so no provisional terminal state is observable without its result.
     ///
@@ -2034,15 +2038,10 @@ fn without_body(row: &ToolPresentation) -> ToolPresentation {
         } else {
             row.preview.clone()
         },
-        result_markdown: if redact_result {
-            None
+        result_segments: if redact_result {
+            Vec::new()
         } else {
-            row.result_markdown.clone()
-        },
-        result_max_lines: if redact_result {
-            None
-        } else {
-            row.result_max_lines
+            row.result_segments.clone()
         },
         result_header_suffix: if redact_result {
             None
@@ -2056,8 +2055,7 @@ fn without_body(row: &ToolPresentation) -> ToolPresentation {
 fn summary_without_body(row: &ToolPresentation) -> ToolPresentation {
     let mut summary = without_body(row);
     summary.preview = None;
-    summary.result_markdown = None;
-    summary.result_max_lines = None;
+    summary.result_segments.clear();
     summary.result_header_suffix = None;
     summary
 }
@@ -2330,27 +2328,39 @@ fn project_render_result(
 
 fn normalize_result_display(display: ToolResultDisplay) -> Option<ToolResultDisplay> {
     let ToolResultDisplay {
-        markdown,
-        max_lines,
+        segments,
         header_suffix,
         failure_reason,
     } = display;
-    let markdown = normalize_result_markdown(markdown);
+    let segments = normalize_result_segments(segments);
     let header_suffix = header_suffix
         .as_deref()
         .and_then(sanitize_result_header_suffix);
     let failure_reason = failure_reason
         .as_deref()
         .and_then(sanitize_failure_reason);
-    if markdown.is_none() && header_suffix.is_none() && failure_reason.is_none() {
+    if segments.is_empty() && header_suffix.is_none() && failure_reason.is_none() {
         return None;
     }
     Some(ToolResultDisplay {
-        max_lines: if markdown.is_some() { max_lines } else { None },
-        markdown: markdown.unwrap_or_default(),
+        segments,
         header_suffix,
         failure_reason,
     })
+}
+
+fn normalize_result_segments(segments: Vec<ToolResultSegment>) -> Vec<ToolResultSegment> {
+    segments
+        .into_iter()
+        .filter_map(|segment| {
+            let text = normalize_result_markdown(segment.text)?;
+            Some(ToolResultSegment {
+                format: segment.format,
+                text,
+                max_lines: segment.max_lines,
+            })
+        })
+        .collect()
 }
 
 fn normalize_result_markdown(markdown: String) -> Option<String> {
@@ -2984,8 +2994,7 @@ fn system_report_metadata_presentation(
         duration_ms: metadata.duration_ms,
         turn_interval: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         hook_rewritten: metadata.hook_rewritten,
     };
@@ -3300,8 +3309,7 @@ fn metadata_details(
         duration_ms: metadata.duration_ms,
         turn_interval: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         hook_rewritten: metadata.hook_rewritten,
     };
@@ -3398,8 +3406,7 @@ fn legacy_presentation(
         duration_ms: None,
         turn_interval: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         hook_rewritten: false,
     }
@@ -3893,8 +3900,8 @@ mod tests {
             .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
             .expect("finish seals");
         assert_eq!(
-            finished.result_markdown.as_deref(),
-            Some("```text\ncanonical-output\n```")
+            finished.result_segments[0].text.as_str(),
+            "```text\ncanonical-output\n```"
         );
         assert_eq!(finished.content.as_deref(), Some("canonical-output"));
         assert!(finished.truncated);
@@ -3971,7 +3978,7 @@ mod tests {
             let finished = owner
                 .finish(case.status, case.result.as_ref())
                 .expect("terminal status seals");
-            assert_eq!(finished.result_markdown, None);
+            assert!(finished.result_segments.is_empty());
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 0,
@@ -3997,7 +4004,7 @@ mod tests {
             let finished = owner
                 .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
                 .expect("empty return still seals");
-            assert_eq!(finished.result_markdown, None);
+            assert!(finished.result_segments.is_empty());
             assert_eq!(finished.content.as_deref(), Some("body"));
         }
 
@@ -4016,7 +4023,7 @@ mod tests {
         let finished = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
             .expect("mismatched bind seals without rendering");
-        assert_eq!(finished.result_markdown, None);
+        assert!(finished.result_segments.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -4035,7 +4042,7 @@ mod tests {
         assert_eq!(finished.status, ToolPresentationStatus::Failed);
         assert_eq!(finished.content.as_deref(), Some("body"));
         assert!(finished.truncated);
-        assert_eq!(finished.result_markdown, None);
+        assert!(finished.result_segments.is_empty());
     }
 
     #[test]
@@ -4051,16 +4058,17 @@ mod tests {
             max_lines: 3,
             kind: ToolPreviewKind::Answer,
         });
-        row.result_markdown = Some("**rendered**".to_string());
-        row.result_max_lines = NonZeroU16::new(8);
+        row.result_segments = vec![ToolResultSegment {
+            format: crate::TextFormat::Markdown, text: "**rendered**".to_string(),
+            max_lines: NonZeroU16::new(8),
+        }];
         row.result_header_suffix = Some("12 lines".to_string());
         row.hook_rewritten = true;
 
         let detail = tool_presentation_detail(&row, 1, 2).expect("detail slice");
-        assert_eq!(detail.presentation.content.as_deref(), Some("é"));
+        assert_eq!(detail.presentation.content.as_deref(), Some("é😀"));
         assert_eq!(detail.presentation.preview, row.preview);
-        assert_eq!(detail.presentation.result_markdown, row.result_markdown);
-        assert_eq!(detail.presentation.result_max_lines, row.result_max_lines);
+        assert_eq!(detail.presentation.result_segments, row.result_segments);
         assert_eq!(
             detail.presentation.result_header_suffix,
             row.result_header_suffix
@@ -4072,21 +4080,22 @@ mod tests {
             .expect("page");
         assert_eq!(page.items[0].content, None);
         assert_eq!(page.items[0].preview, None);
-        assert_eq!(page.items[0].result_markdown, None);
-        assert_eq!(page.items[0].result_max_lines, None);
+        assert!(page.items[0].result_segments.is_empty());
         assert_eq!(page.items[0].result_header_suffix, None);
         assert!(page.items[0].hook_rewritten, "lists keep the rewrite flag");
 
         let mut reference = row.clone();
         reference.mode = ToolPresentationMode::Reference;
-        reference.result_markdown = Some("bridge".to_string());
+        reference.result_segments = vec![ToolResultSegment {
+            format: crate::TextFormat::Markdown, text: "bridge".to_string(),
+            max_lines: None,
+        }];
         let reference_detail =
             tool_presentation_detail(&reference, 0, TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT)
                 .expect("reference detail");
         assert_eq!(reference_detail.presentation.content, None);
         assert_eq!(reference_detail.presentation.preview, reference.preview);
-        assert_eq!(reference_detail.presentation.result_markdown, None);
-        assert_eq!(reference_detail.presentation.result_max_lines, None);
+        assert!(reference_detail.presentation.result_segments.is_empty());
         assert_eq!(reference_detail.presentation.result_header_suffix, None);
         assert!(
             reference_detail.presentation.hook_rewritten,
@@ -4105,6 +4114,7 @@ mod tests {
         assert!(metadata.get("preview").is_none());
         assert!(metadata.get("result_markdown").is_none());
         assert!(metadata.get("result_max_lines").is_none());
+        assert!(metadata.get("result_segments").is_none());
         assert!(metadata.get("result_header_suffix").is_none());
         assert_eq!(metadata.get("hook_rewritten"), Some(&json!(true)));
         let metadata_json = serde_json::to_string(metadata).expect("serialize metadata");
@@ -4115,13 +4125,11 @@ mod tests {
         let history = ToolPresentation::history(&session_id_for_tests(), &messages);
         let summaries = ToolPresentation::history_summaries(&session_id_for_tests(), &messages);
         assert_eq!(history[0].preview, None);
-        assert_eq!(history[0].result_markdown, None);
-        assert_eq!(history[0].result_max_lines, None);
+        assert!(history[0].result_segments.is_empty());
         assert_eq!(history[0].result_header_suffix, None);
         assert!(history[0].hook_rewritten);
         assert_eq!(summaries[0].preview, None);
-        assert_eq!(summaries[0].result_markdown, None);
-        assert_eq!(summaries[0].result_max_lines, None);
+        assert!(summaries[0].result_segments.is_empty());
         assert_eq!(summaries[0].result_header_suffix, None);
         assert!(summaries[0].hook_rewritten);
         let history_detail = ToolPresentation::history_detail(
@@ -4134,8 +4142,7 @@ mod tests {
         .expect("history detail")
         .expect("row present");
         assert_eq!(history_detail.presentation.preview, None);
-        assert_eq!(history_detail.presentation.result_markdown, None);
-        assert_eq!(history_detail.presentation.result_max_lines, None);
+        assert!(history_detail.presentation.result_segments.is_empty());
         assert_eq!(history_detail.presentation.result_header_suffix, None);
         assert!(history_detail.presentation.hook_rewritten);
         assert_eq!(
@@ -4160,29 +4167,26 @@ mod tests {
         let fallback = ToolPresentation::history(&session_id_for_tests(), &[injected]);
         assert!(fallback[0].execution_id.starts_with("legacy-"));
         assert_eq!(fallback[0].preview, None);
-        assert_eq!(fallback[0].result_markdown, None);
-        assert_eq!(fallback[0].result_max_lines, None);
+        assert!(fallback[0].result_segments.is_empty());
         assert_eq!(fallback[0].result_header_suffix, None);
         assert!(!fallback[0].hook_rewritten);
     }
 
     #[test]
-    fn set_result_display_sanitizes_hints_and_suffix_and_bounds_markdown() {
+    fn set_result_display_sanitizes_hints_and_suffix_and_bounds_each_segment() {
         let request = call("call-display", "read_file");
         let mut presentation = running(&request, "exec-display");
         presentation.status = ToolPresentationStatus::Succeeded;
 
         presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: " \n\t ".to_string(),
-            max_lines: NonZeroU16::new(12),
+            segments: vec![ToolResultSegment {
+                format: crate::TextFormat::Markdown, text: " \n\t ".to_string(),
+                max_lines: NonZeroU16::new(12),
+            }],
             header_suffix: Some("  line\t1\nline 2\u{1b}[31m  ".to_string()),
             failure_reason: None,
         }));
-        assert_eq!(presentation.result_markdown, None);
-        assert_eq!(
-            presentation.result_max_lines, None,
-            "whitespace-only Markdown drops the line hint"
-        );
+        assert!(presentation.result_segments.is_empty());
         assert_eq!(
             presentation.result_header_suffix.as_deref(),
             Some("line 1 line 2 [31m")
@@ -4193,33 +4197,43 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: many_lines.clone(),
-            max_lines: NonZeroU16::new(3),
+            segments: vec![
+                ToolResultSegment {
+                    format: crate::TextFormat::Markdown,
+                    text: many_lines.clone(),
+                    max_lines: NonZeroU16::new(3),
+                },
+                ToolResultSegment {
+                    format: crate::TextFormat::Markdown, text: "second".to_string(),
+                    max_lines: None,
+                },
+            ],
             header_suffix: Some("8 lines".to_string()),
             failure_reason: None,
         }));
-        assert_eq!(presentation.result_markdown.as_deref(), Some(many_lines.as_str()));
-        assert_eq!(presentation.result_max_lines, NonZeroU16::new(3));
+        assert_eq!(presentation.result_segments.len(), 2);
+        assert_eq!(presentation.result_segments[0].text, many_lines);
+        assert_eq!(presentation.result_segments[0].max_lines, NonZeroU16::new(3));
+        assert_eq!(presentation.result_segments[1].text, "second");
+        assert_eq!(presentation.result_segments[1].max_lines, None);
         assert_eq!(presentation.result_header_suffix.as_deref(), Some("8 lines"));
         assert_eq!(
-            presentation.result_markdown.as_deref().unwrap().lines().count(),
+            presentation.result_segments[0].text.lines().count(),
             500,
             "the line hint is advisory and never truncates server-side"
         );
 
         let long_suffix = format!("HEAD-{}\tTAIL", "é".repeat(300));
         presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: String::new(),
-            max_lines: NonZeroU16::new(8),
+            segments: Vec::new(),
             header_suffix: Some(long_suffix),
             failure_reason: None,
         }));
-        assert_eq!(presentation.result_markdown, None);
-        assert_eq!(presentation.result_max_lines, None);
+        assert!(presentation.result_segments.is_empty());
         let suffix = presentation
             .result_header_suffix
             .as_deref()
-            .expect("suffix stands alone without Markdown");
+            .expect("suffix stands alone without segments");
         assert!(suffix.chars().count() <= TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS);
         assert!(!suffix.chars().any(char::is_control));
         assert!(suffix.starts_with("HEAD-"));
@@ -4227,46 +4241,53 @@ mod tests {
 
         let huge_markdown = format!("{}TAIL-SENTINEL", "é".repeat(70_000));
         presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: huge_markdown,
-            max_lines: NonZeroU16::new(8),
+            segments: vec![
+                ToolResultSegment {
+                    format: crate::TextFormat::Markdown,
+                    text: huge_markdown.clone(),
+                    max_lines: NonZeroU16::new(8),
+                },
+                ToolResultSegment {
+                    format: crate::TextFormat::Markdown,
+                    text: huge_markdown,
+                    max_lines: NonZeroU16::new(4),
+                },
+            ],
             header_suffix: Some("kept".to_string()),
             failure_reason: None,
         }));
-        let markdown = presentation
-            .result_markdown
-            .as_deref()
-            .expect("capped Markdown");
-        assert!(markdown.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
-        assert!(markdown.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
-        assert!(!markdown.contains("TAIL-SENTINEL"));
-        assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
+        assert_eq!(presentation.result_segments.len(), 2);
+        assert_eq!(
+            presentation.result_segments[0].text,
+            presentation.result_segments[1].text
+        );
+        for (segment, hint) in presentation
+            .result_segments
+            .iter()
+            .zip([NonZeroU16::new(8), NonZeroU16::new(4)])
+        {
+            assert_eq!(
+                segment.text.chars().count(),
+                TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS
+            );
+            assert_eq!(
+                TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS,
+                65_535,
+                "per-segment scalar cap is 65,535 (`PROTO-API-13`)"
+            );
+            assert!(segment.text.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
+            assert!(!segment.text.contains("TAIL-SENTINEL"));
+            assert_eq!(segment.max_lines, hint);
+        }
         assert_eq!(presentation.result_header_suffix.as_deref(), Some("kept"));
 
-        presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: String::new(),
-            max_lines: None,
-            header_suffix: Some("lines 1-10 of 10".to_string()),
-            failure_reason: None,
-        }));
-        assert_eq!(presentation.result_markdown, None);
-        assert_eq!(
-            presentation.result_header_suffix.as_deref(),
-            Some("lines 1-10 of 10")
-        );
         presentation.set_result_display(None);
-        assert_eq!(presentation.result_markdown, None);
-        assert_eq!(presentation.result_max_lines, None);
+        assert!(presentation.result_segments.is_empty());
         assert_eq!(presentation.result_header_suffix, None);
 
         presentation.mode = ToolPresentationMode::Reference;
-        presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: "**bridge**".to_string(),
-            max_lines: NonZeroU16::new(8),
-            header_suffix: Some("bridge hint".to_string()),
-            failure_reason: None,
-        }));
-        assert_eq!(presentation.result_markdown, None);
-        assert_eq!(presentation.result_max_lines, None);
+        presentation.set_result_display(Some(ToolResultDisplay::markdown("**bridge**".to_string())));
+        assert!(presentation.result_segments.is_empty());
         assert_eq!(presentation.result_header_suffix, None);
     }
 
@@ -4286,8 +4307,10 @@ mod tests {
                     calls_capture.fetch_add(1, Ordering::SeqCst);
                     flags_capture.lock().unwrap().push(hook_rewritten);
                     Some(ToolResultDisplay {
-                        markdown: "**1-8 of 8**".to_string(),
-                        max_lines: NonZeroU16::new(8),
+                        segments: vec![ToolResultSegment {
+                            format: crate::TextFormat::Markdown, text: "**1-8 of 8**".to_string(),
+                            max_lines: NonZeroU16::new(8),
+                        }],
                         header_suffix: Some("8 lines".to_string()),
                         failure_reason: None,
                     })
@@ -4310,8 +4333,8 @@ mod tests {
             .finish(ToolPresentationStatus::Succeeded, Some(&result))
             .expect("live seal");
         assert!(finished.hook_rewritten);
-        assert_eq!(finished.result_markdown.as_deref(), Some("**1-8 of 8**"));
-        assert_eq!(finished.result_max_lines, NonZeroU16::new(8));
+        assert_eq!(finished.result_segments[0].text, "**1-8 of 8**");
+        assert_eq!(finished.result_segments[0].max_lines, NonZeroU16::new(8));
         assert_eq!(finished.result_header_suffix.as_deref(), Some("8 lines"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(*flags.lock().unwrap(), vec![true]);
@@ -4324,6 +4347,7 @@ mod tests {
             .expect("metadata written");
         assert!(metadata.get("result_markdown").is_none());
         assert!(metadata.get("result_max_lines").is_none());
+        assert!(metadata.get("result_segments").is_none());
         assert!(metadata.get("result_header_suffix").is_none());
         let messages = vec![
             DialogMessage::assistant("", vec![request.clone()], 0),
@@ -4333,8 +4357,10 @@ mod tests {
         assert_eq!(
             replayed.get(&1),
             Some(&ToolResultDisplay {
-                markdown: "**1-8 of 8**".to_string(),
-                max_lines: NonZeroU16::new(8),
+                segments: vec![ToolResultSegment {
+                    format: crate::TextFormat::Markdown, text: "**1-8 of 8**".to_string(),
+                    max_lines: NonZeroU16::new(8),
+                }],
                 header_suffix: Some("8 lines".to_string()),
                 failure_reason: None,
             })
@@ -4488,7 +4514,7 @@ mod tests {
         assert_eq!(
             rendered
                 .into_iter()
-                .map(|(index, display)| (index, display.markdown))
+                .map(|(index, display)| (index, display.segments[0].text.clone()))
                 .collect::<Vec<_>>(),
             vec![
                 (2usize, "md:call-1:A:first".to_string()),
@@ -4663,7 +4689,7 @@ mod tests {
         assert_eq!(
             rendered
                 .into_iter()
-                .map(|(index, display)| (index, display.markdown))
+                .map(|(index, display)| (index, display.segments[0].text.clone()))
                 .collect::<Vec<_>>(),
             vec![
                 (3usize, "ok:call-ok:false:false".to_string()),
@@ -4728,6 +4754,38 @@ mod tests {
             .get(TOOL_PRESENTATION_KEY)
             .expect("sealed metadata");
         assert!(metadata.get("provider_extra").is_none());
+    }
+
+    #[test]
+    fn submit_extra_accepts_exact_512_kib_for_generic_provider_without_replacement() {
+        assert_eq!(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES, 512 * 1024);
+        let overhead = serde_json::to_vec(&json!({"payload": ""}))
+            .expect("serialize empty payload")
+            .len();
+        let exact = extra_map(json!({
+            "payload": "x".repeat(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES - overhead)
+        }));
+        assert_eq!(
+            serde_json::to_vec(&exact).expect("serialize exact").len(),
+            TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES
+        );
+        let mut above = exact.clone();
+        above.insert("extra".to_string(), Value::Bool(true));
+        assert!(
+            serde_json::to_vec(&above).expect("serialize above").len()
+                > TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES
+        );
+
+        let request = call("call-extra-limit", "custom_non_shell_tool");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-extra-limit"));
+        let handle = owner.handle();
+        assert!(handle.submit_extra(above).is_err());
+        assert_eq!(handle.accepted_extra(), None);
+        assert!(handle.submit_extra(exact.clone()).is_ok());
+        assert!(handle
+            .submit_extra(extra_map(json!({"replacement": true})))
+            .is_err());
+        assert_eq!(handle.accepted_extra(), Some(exact));
     }
 
     #[test]
@@ -4798,7 +4856,7 @@ mod tests {
         assert_eq!(observed[0].0, Some(accepted.clone()));
         assert!(observed[0].1, "extra is frozen before the callback");
         assert_eq!(observed[0].2, ToolPresentationStatus::Running);
-        assert_eq!(winner.result_markdown.as_deref(), Some("**frozen**"));
+        assert_eq!(winner.result_segments[0].text, "**frozen**");
         assert_eq!(winner.preview, None);
         assert_eq!(handle.snapshot(), winner);
 
@@ -4860,7 +4918,7 @@ mod tests {
             let finished = owner
                 .finish(status, result.as_ref())
                 .expect("terminal status seals");
-            assert_eq!(finished.result_markdown, expected_markdown);
+            assert_eq!(finished.result_segments.is_empty(), expected_markdown.is_none());
             assert_eq!(seen.lock().unwrap().len(), 0);
             let message_result =
                 result_for("call-discard", "renderer", "observed", false, false);
@@ -4893,7 +4951,7 @@ mod tests {
         let finished = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
             .expect("finish after discard");
-        assert_eq!(finished.result_markdown, None);
+        assert!(finished.result_segments.is_empty());
         assert!(seen.lock().unwrap().is_empty());
         let mut message = DialogMessage::tool_result(&canonical, 4);
         owner.write_metadata(&mut message);
@@ -4944,7 +5002,7 @@ mod tests {
             .finish(ToolPresentationStatus::Succeeded, Some(&live_result))
             .expect("live finish");
         assert!(live_sealed.hook_rewritten);
-        assert_eq!(live_sealed.result_markdown.as_deref(), Some("md:v1"));
+        assert_eq!(live_sealed.result_segments[0].text, "md:v1");
         let mut live_message = DialogMessage::tool_result(&live_result, 10);
         live_owner.write_metadata(&mut live_message);
         let live_metadata = live_message
@@ -5017,7 +5075,7 @@ mod tests {
         assert_eq!(
             rendered
                 .into_iter()
-                .map(|(index, display)| (index, display.markdown))
+                .map(|(index, display)| (index, display.segments[0].text.clone()))
                 .collect::<Vec<_>>(),
             vec![
                 (1usize, "md:v1".to_string()),
@@ -5032,7 +5090,7 @@ mod tests {
         assert_eq!(*seen_flags.lock().unwrap(), vec![true, false, false]);
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 5)
-                .map(|display| display.markdown),
+                .map(|display| display.segments[0].text.clone()),
             Some("md:none".to_string())
         );
         assert_eq!(*seen_flags.lock().unwrap(), vec![true, false, false, false]);
@@ -5133,7 +5191,7 @@ mod tests {
         let finished = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
             .expect("revoked owner still seals");
-        assert_eq!(finished.result_markdown, None);
+        assert!(finished.result_segments.is_empty());
         assert_eq!(finished.content.as_deref(), Some("body"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let mut message = DialogMessage::tool_result(&canonical, 1);
@@ -5178,7 +5236,7 @@ mod tests {
         let finished = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
             .expect("revoked extra owner seals");
-        assert_eq!(finished.result_markdown, None);
+        assert!(finished.result_segments.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let mut message = DialogMessage::tool_result(&canonical, 2);
         owner.write_metadata(&mut message);
@@ -5228,7 +5286,7 @@ mod tests {
         .expect("reference row preserved");
         assert_eq!(detail.presentation.mode, ToolPresentationMode::Reference);
         assert_eq!(detail.presentation.content, None);
-        assert_eq!(detail.presentation.result_markdown, None);
+        assert!(detail.presentation.result_segments.is_empty());
 
         let registry = Arc::new(ToolRegistry::new());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -5293,7 +5351,7 @@ mod tests {
         assert_eq!(
             rendered
                 .into_iter()
-                .map(|(index, display)| (index, display.markdown))
+                .map(|(index, display)| (index, display.segments[0].text.clone()))
                 .collect::<Vec<_>>(),
             vec![(2usize, "md:call-ok".to_string())]
         );
@@ -5307,7 +5365,7 @@ mod tests {
         assert!(observed.lock().unwrap().is_empty());
         assert_eq!(
             ToolPresentation::history_result_at(&session, &batch, &registry, 2)
-                .map(|display| display.markdown),
+                .map(|display| display.segments[0].text.clone()),
             Some("md:call-ok".to_string())
         );
         assert_eq!(
@@ -5443,7 +5501,7 @@ mod tests {
         assert_eq!(
             rendered
                 .into_iter()
-                .map(|(index, display)| (index, display.markdown))
+                .map(|(index, display)| (index, display.segments[0].text.clone()))
                 .collect::<Vec<_>>(),
             vec![(1usize, "md".to_string())]
         );
@@ -5583,7 +5641,7 @@ mod tests {
         assert_eq!(
             rendered
                 .into_iter()
-                .map(|(index, display)| (index, display.markdown))
+                .map(|(index, display)| (index, display.segments[0].text.clone()))
                 .collect::<Vec<_>>(),
             vec![(1usize, "md:none".to_string())]
         );
@@ -5614,7 +5672,7 @@ mod tests {
         let finished = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&result))
             .expect("seal cap");
-        let live = finished.result_markdown.expect("capped markdown");
+        let live = finished.result_segments[0].text.clone();
         assert!(live.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
         assert!(live.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
         let prefix_len = live.len() - TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER.len();
@@ -5632,7 +5690,7 @@ mod tests {
         assert_eq!(replay.get(&1), Some(&markdown_display(live.clone())));
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 1)
-                .map(|display| display.markdown),
+                .map(|display| display.segments[0].text.clone()),
             Some(live)
         );
     }
@@ -5652,7 +5710,7 @@ mod tests {
             .expect("mismatched name still seals");
         assert_eq!(finished.content, None);
         assert!(!finished.truncated);
-        assert_eq!(finished.result_markdown, None);
+        assert!(finished.result_segments.is_empty());
         let mut message = DialogMessage::tool_result(&wrong_name, 1);
         owner.write_metadata(&mut message);
         let metadata = message
@@ -5674,7 +5732,7 @@ mod tests {
             .expect("matching result seals");
         assert_eq!(finished.content.as_deref(), Some("canonical-body"));
         assert!(finished.truncated);
-        assert_eq!(finished.result_markdown.as_deref(), Some("**rendered**"));
+        assert_eq!(finished.result_segments[0].text, "**rendered**");
     }
 
     #[test]
@@ -5734,7 +5792,7 @@ mod tests {
         assert_eq!(sealed.content, None);
         assert!(!sealed.truncated);
         assert_eq!(sealed.preview, None);
-        assert_eq!(sealed.result_markdown, None);
+        assert!(sealed.result_segments.is_empty());
         assert!(sealed.duration_ms.is_some());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0, "ack has no callback");
         assert!(!owner.mark_backgrounded(), "sealed owner rejects marking");
@@ -5792,14 +5850,14 @@ mod tests {
         assert_eq!(history[0].status, ToolPresentationStatus::Backgrounded);
         assert_eq!(history[0].summary, "backgrounded");
         assert_eq!(history[0].content, None);
-        assert_eq!(history[0].result_markdown, None);
+        assert!(history[0].result_segments.is_empty());
         assert_eq!(history[0].preview, None);
         let summaries = ToolPresentation::history_summaries(&session, &messages);
         assert_eq!(summaries[0].content, None);
-        assert_eq!(summaries[0].result_markdown, None);
+        assert!(summaries[0].result_segments.is_empty());
         let page = tool_presentation_page(&history, None, 10).expect("page");
         assert_eq!(page.items[0].content, None);
-        assert_eq!(page.items[0].result_markdown, None);
+        assert!(page.items[0].result_segments.is_empty());
         let detail = ToolPresentation::history_detail(
             &session,
             &messages,
@@ -5810,7 +5868,7 @@ mod tests {
         .expect("detail")
         .expect("row");
         assert_eq!(detail.presentation.content, None);
-        assert_eq!(detail.presentation.result_markdown, None);
+        assert!(detail.presentation.result_segments.is_empty());
         assert!(ToolPresentation::history_detail(
             &session,
             &messages,
@@ -5827,12 +5885,15 @@ mod tests {
 
         let mut synthetic = history[0].clone();
         synthetic.content = Some("synthetic-body-sentinel".to_string());
-        synthetic.result_markdown = Some("**synthetic-markdown**".to_string());
+        synthetic.result_segments = vec![ToolResultSegment {
+            format: crate::TextFormat::Markdown, text: "**synthetic-markdown**".to_string(),
+            max_lines: None,
+        }];
         let synthetic_detail =
             tool_presentation_detail(&synthetic, 0, TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT)
                 .expect("backgrounded row detail");
         assert_eq!(synthetic_detail.presentation.content, None);
-        assert_eq!(synthetic_detail.presentation.result_markdown, None);
+        assert!(synthetic_detail.presentation.result_segments.is_empty());
 
         let child_message = crate::SubagentMessage::from_dialog(&ack_message);
         assert_eq!(child_message.content, "");
@@ -5844,7 +5905,7 @@ mod tests {
             ToolPresentationStatus::Backgrounded
         );
         assert_eq!(child_presentation.content, None);
-        assert_eq!(child_presentation.result_markdown, None);
+        assert!(child_presentation.result_segments.is_empty());
 
         let mut newer = history[0].clone();
         newer.revision += 1;
@@ -5878,7 +5939,7 @@ mod tests {
             .expect("normal settlement seals");
         assert_eq!(normal.status, ToolPresentationStatus::Succeeded);
         assert_eq!(normal.content.as_deref(), Some("backgrounded"));
-        assert_eq!(normal.result_markdown.as_deref(), Some("**backgrounded**"));
+        assert_eq!(normal.result_segments[0].text, "**backgrounded**");
         assert_eq!(callbacks.load(Ordering::SeqCst), 1);
         assert!(!owner.is_backgrounded());
 
@@ -5899,7 +5960,7 @@ mod tests {
             .expect("typed backgrounded status seals");
         assert_eq!(sealed.status, ToolPresentationStatus::Backgrounded);
         assert_eq!(sealed.content, None);
-        assert_eq!(sealed.result_markdown, None);
+        assert!(sealed.result_segments.is_empty());
         assert_eq!(direct_callbacks.load(Ordering::SeqCst), 0);
         assert!(direct.is_backgrounded());
     }
@@ -6042,12 +6103,12 @@ mod tests {
 
         let rendered = ToolPresentation::history_results(&session, &messages, &registry);
         assert_eq!(
-            rendered.get(&2).map(|display| display.markdown.as_str()),
+            rendered.get(&2).map(|display| display.segments[0].text.as_str()),
             Some("md:real result:v1")
         );
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 2)
-                .map(|display| display.markdown),
+                .map(|display| display.segments[0].text.clone()),
             Some("md:real result:v1".to_string())
         );
         assert_eq!(callbacks.load(Ordering::SeqCst), 2);

@@ -268,7 +268,7 @@ After handoff, transferred work survives ordinary turn completion and cancellati
 
 Every terminal outcome saves one distinct `Role::System` report in the owning agent context under every policy. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback. Private task provenance and display metadata never enter model input, hooks, cache identity, or public wire fields. Rendered Markdown is never persisted.
 
-Background reports preserve display-only result fields (`result_max_lines`, `result_header_suffix`) and the `hook_rewritten` flag in compact metadata and report provenance; the runtime copies no extra raw content. Clients apply the same result modes and rewrite notices to reports as to ordinary results, preserving byte budgets, and the runtime applies no line-based shortening.
+Background reports preserve `result_header_suffix` and the `hook_rewritten` flag in compact metadata and report provenance, and rebuild ordered `result_segments` through the same verified result callback; the runtime copies no extra raw content. Clients apply the same result modes and rewrite notices to reports as to ordinary results, preserving byte budgets, and the runtime applies no line-based shortening.
 
 Reports deliver through the shared owner-context injection path and are not pending user injections: `/inject` list, pop, and remove never touch them, and delivery does not require a live execution. Frontends show a report independently from the acknowledgement using the original call, true result, accepted display extra, and result callback rules; replay shows it once without a duplicate system row.
 

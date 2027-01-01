@@ -19,7 +19,7 @@ use rcode_protocol::{
     ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentation,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationOwner,
     ToolPresentationStatus, ToolReference, ToolRegistry, ToolReservation, ToolResultDisplay,
-    ToolVisibility, TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
+    ToolResultSegment, ToolVisibility, TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
 };
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1730,11 +1730,13 @@ impl Tool for ReplayProbeTool {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("none");
         Some(ToolResultDisplay {
-            markdown: format!(
-                "rendered[{tag}] {} => {} [{label}]",
-                call.id, result.output
-            ),
-            max_lines: NonZeroU16::new(8),
+            segments: vec![ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: format!(
+                    "rendered[{tag}] {} => {} [{label}]",
+                    call.id, result.output
+                ),
+                max_lines: NonZeroU16::new(8),
+            }],
             header_suffix: Some(format!("{tag} suffix")),
             failure_reason: None,
         })
@@ -1771,9 +1773,14 @@ impl Tool for MismatchDisplayTool {
         _extra: Option<&serde_json::Map<String, serde_json::Value>>,
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
-        Some(ToolResultDisplay::markdown(
-            "mismatched provider display".to_string(),
-        ))
+        Some(ToolResultDisplay {
+            segments: vec![ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "mismatched provider display".to_string(),
+                max_lines: None,
+            }],
+            header_suffix: None,
+            failure_reason: None,
+        })
     }
 }
 
@@ -2149,10 +2156,12 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 .expect("live terminal suffix tag");
             let label = format!("{tag}-extra");
             let expected = format!("rendered[{tag}] call-repeat => out:{tag} [{label}]");
-            assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
             assert_eq!(
-                presentation.result_markdown.as_deref(),
-                Some(expected.as_str())
+                presentation.result_segments.as_slice(),
+                &[ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: expected.clone(),
+                    max_lines: NonZeroU16::new(8),
+                }]
             );
             assert_eq!(
                 presentation.hook_rewritten,
@@ -2189,8 +2198,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             item.call_id == "call-repeat"
                 && item.content.is_none()
                 && item.preview.is_none()
-                && item.result_markdown.is_none()
-                && item.result_max_lines.is_none()
+                && item.result_segments.is_empty()
                 && item.result_header_suffix.is_none()
         }));
         assert_eq!(
@@ -2237,7 +2245,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 tag == "first",
                 "compact metadata retains the hook rewrite flag"
             );
-            assert!(metadata.get("result_max_lines").is_none());
+            assert!(metadata.get("result_segments").is_none());
             assert!(metadata.get("result_header_suffix").is_none());
             assert_eq!(
                 metadata.get("provider_extra"),
@@ -2254,6 +2262,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert!(metadata.get("content").is_none());
             assert!(metadata.get("preview").is_none());
             assert!(metadata.get("result_markdown").is_none());
+            assert!(metadata.get("result_segments").is_none());
         }
 
         harness
@@ -2285,20 +2294,24 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .get(&tool_positions[0])
             .expect("first replay display");
         assert_eq!(
-            first_replay.markdown,
-            "rendered[first] call-repeat => out:first [first-extra]"
+            first_replay.segments.as_slice(),
+            &[ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "rendered[first] call-repeat => out:first [first-extra]".to_string(),
+                max_lines: NonZeroU16::new(8),
+            }]
         );
-        assert_eq!(first_replay.max_lines, NonZeroU16::new(8));
         assert_eq!(first_replay.header_suffix.as_deref(), Some("first suffix"));
         let second_replay = replay
             .tool_results
             .get(&tool_positions[1])
             .expect("second replay display");
         assert_eq!(
-            second_replay.markdown,
-            "rendered[second] call-repeat => out:second [second-extra]"
+            second_replay.segments.as_slice(),
+            &[ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "rendered[second] call-repeat => out:second [second-extra]".to_string(),
+                max_lines: NonZeroU16::new(8),
+            }]
         );
-        assert_eq!(second_replay.max_lines, NonZeroU16::new(8));
         assert_eq!(second_replay.header_suffix.as_deref(), Some("second suffix"));
         let replay_results_json =
             serde_json::to_string(&replay.tool_results).expect("serialize replay results");
@@ -2339,7 +2352,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 "frontend replay copy retains the hook rewrite flag"
             );
             assert!(metadata.get("result_markdown").is_none());
-            assert!(metadata.get("result_max_lines").is_none());
+            assert!(metadata.get("result_segments").is_none());
             assert!(metadata.get("result_header_suffix").is_none());
             assert!(metadata.get("execution_id").is_some());
             let message_json =
@@ -2436,8 +2449,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             item.call_id == "call-repeat"
                 && item.content.is_none()
                 && item.preview.is_none()
-                && item.result_markdown.is_none()
-                && item.result_max_lines.is_none()
+                && item.result_segments.is_empty()
                 && item.result_header_suffix.is_none()
         }));
         assert_eq!(
@@ -2498,12 +2510,11 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert_eq!(detail.presentation.content.as_deref(), Some(output));
             let expected = format!("rendered[{tag}] call-repeat => {output} [{label}]");
             assert_eq!(
-                detail.presentation.result_markdown.as_deref(),
-                Some(expected.as_str())
-            );
-            assert_eq!(
-                detail.presentation.result_max_lines,
-                NonZeroU16::new(8)
+                detail.presentation.result_segments.as_slice(),
+                &[ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: expected,
+                    max_lines: NonZeroU16::new(8),
+                }]
             );
             let expected_suffix = format!("{tag} suffix");
             assert_eq!(
@@ -2559,10 +2570,12 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .as_ref()
             .expect("child tool presentation");
         assert_eq!(
-            child_presentation.result_markdown.as_deref(),
-            Some("rendered[child-first] child-repeat => out:child-first [child-extra]")
+            child_presentation.result_segments.as_slice(),
+            &[ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "rendered[child-first] child-repeat => out:child-first [child-extra]".to_string(),
+                max_lines: NonZeroU16::new(8),
+            }]
         );
-        assert_eq!(child_presentation.result_max_lines, NonZeroU16::new(8));
         assert_eq!(
             child_presentation.result_header_suffix.as_deref(),
             Some("child-first suffix")
@@ -2579,8 +2592,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .presentation
             .as_ref()
             .expect("mismatched child tool presentation");
-        assert_eq!(mismatch_presentation.result_markdown, None);
-        assert_eq!(mismatch_presentation.result_max_lines, None);
+        assert!(mismatch_presentation.result_segments.is_empty());
         assert_eq!(mismatch_presentation.result_header_suffix, None);
         assert!(!mismatch_presentation.hook_rewritten);
 
@@ -2608,8 +2620,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .expect("restored detail without visible provider")
             .expect("tool detail is supported");
         assert_eq!(fallback_detail.presentation.content.as_deref(), Some("out:first"));
-        assert_eq!(fallback_detail.presentation.result_markdown, None);
-        assert_eq!(fallback_detail.presentation.result_max_lines, None);
+        assert!(fallback_detail.presentation.result_segments.is_empty());
         assert_eq!(fallback_detail.presentation.result_header_suffix, None);
         assert!(
             fallback_detail.presentation.hook_rewritten,
@@ -2632,8 +2643,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .presentation
             .as_ref()
             .expect("child tool presentation without visible provider");
-        assert_eq!(fallback_child_presentation.result_markdown, None);
-        assert_eq!(fallback_child_presentation.result_max_lines, None);
+        assert!(fallback_child_presentation.result_segments.is_empty());
         assert_eq!(fallback_child_presentation.result_header_suffix, None);
         assert!(
             fallback_child_presentation.hook_rewritten,
@@ -2737,8 +2747,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert_eq!(row.status, ToolPresentationStatus::Succeeded);
             assert_eq!(row.content.as_deref(), Some(output));
             assert_eq!(row.hook_rewritten, tag == "first");
-            assert!(row.result_markdown.is_none());
-            assert!(row.result_max_lines.is_none());
+            assert!(row.result_segments.is_empty());
             assert!(row.result_header_suffix.is_none());
         }
 
@@ -2769,8 +2778,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert_eq!(item.hook_rewritten, tag == "first");
             assert!(item.content.is_none());
             assert!(item.preview.is_none());
-            assert!(item.result_markdown.is_none());
-            assert!(item.result_max_lines.is_none());
+            assert!(item.result_segments.is_empty());
             assert!(item.result_header_suffix.is_none());
         }
         let deleted_page_json =
@@ -2800,8 +2808,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert_eq!(detail.presentation.content.as_deref(), Some(output));
             assert_eq!(detail.presentation.hook_rewritten, tag == "first");
             assert_eq!(detail.next_offset_chars, None);
-            assert!(detail.presentation.result_markdown.is_none());
-            assert!(detail.presentation.result_max_lines.is_none());
+            assert!(detail.presentation.result_segments.is_empty());
             assert!(detail.presentation.result_header_suffix.is_none());
             let detail_json =
                 serde_json::to_string(&detail).expect("serialize deleted provider detail");
@@ -2836,8 +2843,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
             assert_eq!(presentation.content.as_deref(), Some(output));
             assert_eq!(presentation.hook_rewritten, hook_rewritten);
-            assert!(presentation.result_markdown.is_none());
-            assert!(presentation.result_max_lines.is_none());
+            assert!(presentation.result_segments.is_empty());
             assert!(presentation.result_header_suffix.is_none());
         }
         let deleted_child_json =

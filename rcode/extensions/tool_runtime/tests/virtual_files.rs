@@ -2313,9 +2313,12 @@ async fn content_withheld_write_suppresses_raw_presentation_output_and_byte_coun
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
     assert!(
-        completed[0].result_markdown.is_none(),
+        completed[0]
+            .result_segments
+            .iter()
+            .all(|segment| segment.text.is_empty()),
         "withheld write must suppress content presentation: {:?}",
-        completed[0].result_markdown
+        completed[0].result_segments
     );
     {
         let state = provider.0.lock().unwrap();
@@ -2336,7 +2339,8 @@ async fn content_withheld_write_suppresses_raw_presentation_output_and_byte_coun
     assert!(!normal.output.contains("normal body"), "{}", normal.output);
     let completed = drain(&mut events);
     assert_eq!(completed.len(), 1);
-    if let Some(markdown) = completed[0].result_markdown.as_deref() {
+    for segment in &completed[0].result_segments {
+        let markdown = segment.text.as_str();
         assert!(!markdown.contains("normal body"), "virtual write rendered requested content: {markdown}");
         assert!(!markdown.contains("+normal"), "virtual write rendered raw additions diff: {markdown}");
     }
@@ -2381,7 +2385,8 @@ async fn content_withheld_edit_suppresses_diff_output_and_presentation() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
-    if let Some(markdown) = completed[0].result_markdown.as_deref() {
+    for segment in &completed[0].result_segments {
+        let markdown = segment.text.as_str();
         assert!(!markdown.contains("classified-old"), "withheld edit rendered diff: {markdown}");
         assert!(!markdown.contains("classified-new"), "withheld edit rendered diff: {markdown}");
         assert!(!markdown.contains("-classified"), "withheld edit rendered diff: {markdown}");
@@ -2461,9 +2466,9 @@ async fn virtual_read_empty_config_uri_guides_agent_and_presents_short_non_json_
     assert!(!live.summary.starts_with('{'));
     assert!(!live.summary.contains("\"results\""));
     assert!(
-        live.result_markdown.is_none(),
+        live.result_segments.iter().all(|segment| segment.text.is_empty()),
         "malformed virtual read must not render the JSON envelope: {:?}",
-        live.result_markdown
+        live.result_segments
     );
     assert!(live.result_header_suffix.is_none());
 
@@ -2484,11 +2489,11 @@ async fn virtual_read_empty_config_uri_guides_agent_and_presents_short_non_json_
     assert!(!replay_reason.starts_with('{'));
     assert!(!replay_reason.contains("\"results\""));
     assert!(
-        replay_display.markdown.is_empty(),
+        replay_display.segments.iter().all(|s| s.text.is_empty()),
         "reason-only replay must not render the JSON envelope: {:?}",
-        replay_display.markdown
+        replay_display.segments
     );
-    assert!(replay_display.max_lines.is_none());
+    assert!(replay_display.segments.iter().all(|s| s.max_lines.is_none()));
     assert!(replay_display.header_suffix.is_none());
 }
 
@@ -2549,10 +2554,11 @@ async fn virtual_partial_edit_presents_reason_count_and_retained_diff_without_en
     );
 
     let markdown = live
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("confirmed diff must be retained");
-    assert_eq!(live.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(live.result_segments[0].max_lines, NonZeroU16::new(8));
     assert!(markdown.contains("```diff"), "{markdown}");
     assert!(markdown.contains("-old"), "{markdown}");
     assert!(markdown.contains("+new"), "{markdown}");
@@ -2567,8 +2573,11 @@ async fn virtual_partial_edit_presents_reason_count_and_retained_diff_without_en
     assert_eq!(replay_presentation.status, ToolPresentationStatus::Failed);
     assert_eq!(replay_presentation.summary, live.summary);
     let replay_display = replay_owned_display(&root, &request, &owned).expect("replayed edit display");
-    assert_eq!(replay_display.markdown, markdown);
-    assert_eq!(replay_display.max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        replay_display.segments.first().map(|segment| segment.text.as_str()),
+        Some(markdown)
+    );
+    assert_eq!(replay_display.segments[0].max_lines, NonZeroU16::new(8));
 }
 
 #[tokio::test]

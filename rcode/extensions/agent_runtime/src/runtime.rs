@@ -10694,10 +10694,14 @@ mod replay_tests {
             _extra: Option<&serde_json::Map<String, serde_json::Value>>,
             _hook_rewritten: bool,
         ) -> Option<rcode_protocol::ToolResultDisplay> {
-            Some(rcode_protocol::ToolResultDisplay::markdown(format!(
-                "{}:{}:{}",
-                self.label, call.id, result.output
-            )))
+            Some(rcode_protocol::ToolResultDisplay {
+                segments: vec![rcode_protocol::ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: format!("{}:{}:{}", self.label, call.id, result.output),
+                    max_lines: None,
+                }],
+                header_suffix: None,
+                failure_reason: None,
+            })
         }
     }
 
@@ -10789,7 +10793,8 @@ mod replay_tests {
         assert_eq!(
             live.tool_results
                 .get(&1)
-                .map(|display| display.markdown.as_str()),
+                .and_then(|display| display.segments.first())
+                .map(|segment| segment.text.as_str()),
             Some("session:call-1:out")
         );
 
@@ -10803,7 +10808,8 @@ mod replay_tests {
             fallback
                 .tool_results
                 .get(&1)
-                .map(|display| display.markdown.as_str()),
+                .and_then(|display| display.segments.first())
+                .map(|segment| segment.text.as_str()),
             Some("root:call-1:out")
         );
     }

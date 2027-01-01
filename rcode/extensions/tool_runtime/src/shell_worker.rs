@@ -22,7 +22,7 @@ const WORKER_ARG: &str = "--rcode-private-shell-worker";
 const JOB_ARG: &str = "--rcode-private-shell-job";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Managed Rubash executes Bash-compatible syntax.
-const SHELL_TYPE: &str = "bash";
+pub(crate) const SHELL_TYPE: &str = "bash";
 
 /// Structured provenance for a refused managed shell operation.
 ///
@@ -121,6 +121,7 @@ struct Bootstrap {
     capability: [u8; 32],
     load_profile: bool,
     load_bashrc: bool,
+    env: Vec<(String, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -331,6 +332,13 @@ fn worker_main() -> io::Result<i32> {
         }
     }
     session.executor_mut().managed_capture_launch_environment().map_err(io::Error::other)?;
+    if !bootstrap.env.is_empty() {
+        let mut variables = session.variables();
+        for (name, value) in &bootstrap.env {
+            variables.set(name, value);
+            variables.set_exported(name, true);
+        }
+    }
     let address = bootstrap.address;
     let capability = bootstrap.capability;
     let mut control = TcpStream::connect(address)?;
@@ -339,6 +347,9 @@ fn worker_main() -> io::Result<i32> {
     control.write_all(&frame(&Request::Ready { capability })?)?;
     let execution: Execution = read_frame(&mut control)?;
     session.set_trusted_cwd(&execution.cwd).map_err(io::Error::other)?;
+    // Notify the supervisor only once startup, environment capture and cwd adoption have
+    // succeeded and the worker is entering the agent command.
+    control.write_all(&frame(&true)?)?;
     let outcome = session.run(&execution.command, &rubash::api::RunOptions::new()).map_err(io::Error::other)?;
     let status = if rubash::managed::denied() { 125 } else { outcome.status };
     if rubash::managed::denied() {
@@ -387,9 +398,35 @@ pub(crate) struct ManagedChild {
     denial: Arc<Mutex<Option<Refusal>>>,
     tree: Arc<Mutex<ProcessTree>>,
     control: tokio::sync::watch::Receiver<ControlState>,
+    handoff: tokio::sync::watch::Receiver<bool>,
 }
 
 impl ManagedChild {
+    /// Waits until the worker confirms it is actually entering the agent command, or fails
+    /// if control is lost (e.g. startup or cwd adoption failed before handoff).
+    pub(crate) async fn wait_for_handoff(&mut self) -> io::Result<()> {
+        loop {
+            if *self.handoff.borrow_and_update() {
+                return Ok(());
+            }
+            if matches!(*self.control.borrow_and_update(), ControlState::Lost) {
+                return Err(io::Error::other("shell worker failed before command handoff"));
+            }
+            tokio::select! {
+                changed = self.handoff.changed() => {
+                    if changed.is_err() {
+                        return Err(io::Error::other("shell worker handoff channel closed"));
+                    }
+                }
+                _ = self.control.changed() => {}
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                        return Err(io::Error::other("shell worker exited before command handoff"));
+                    }
+                }
+            }
+        }
+    }
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
         let control = &mut self.control;
         let tree = &self.tree;
@@ -436,7 +473,7 @@ impl Drop for ManagedChild {
     }
 }
 
-pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &str, command: &str, cwd: &Path, description: &str) -> CoreResult<ManagedChild> {
+pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &str, command: &str, cwd: &Path, description: &str, env: Vec<(String, String)>) -> CoreResult<ManagedChild> {
     let boundaries = policy::resolve_boundaries(workspace).await?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.map_err(|e| policy::tool_error(format!("shell control listener: {e}")))?;
     let address = listener.local_addr().map_err(|e| policy::tool_error(format!("shell control address: {e}")))?;
@@ -457,7 +494,7 @@ pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &
     }
     let mut child = launch.spawn().map_err(|e| policy::tool_error(format!("spawn shell worker: {e}")))?;
     let tree = Arc::new(Mutex::new(ProcessTree::new(&child).map_err(|e| policy::tool_error(format!("supervise shell worker: {e}")))?));
-    let bootstrap = Bootstrap { address, capability, home, load_profile: workspace.shell.load_profile, load_bashrc: workspace.shell.load_bashrc };
+    let bootstrap = Bootstrap { address, capability, home, load_profile: workspace.shell.load_profile, load_bashrc: workspace.shell.load_bashrc, env };
     let mut input = child.stdin.take().ok_or_else(|| policy::tool_error("shell worker stdin unavailable"))?;
     input.write_all(&frame(&bootstrap).map_err(|e| policy::tool_error(format!("shell bootstrap: {e}")))?).await.map_err(|e| policy::tool_error(format!("shell bootstrap: {e}")))?;
     drop(input);
@@ -465,8 +502,9 @@ pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &
     let stderr = child.stderr.take();
     let denial = Arc::new(Mutex::new(None));
     let (control_tx, control) = tokio::sync::watch::channel(ControlState::Pending);
-    let server = tokio::spawn(serve(listener, capability, workspace.shell.clone(), boundaries.workspace_root, scope.clone(), call_id.to_owned(), description.to_owned(), Execution { command: command.to_owned(), cwd: cwd.to_path_buf() }, denial.clone(), tree.clone(), control_tx));
-    Ok(ManagedChild { child, stdout, stderr, server, denial, tree, control })
+    let (handoff_tx, handoff_rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(serve(listener, capability, workspace.shell.clone(), boundaries.workspace_root, scope.clone(), call_id.to_owned(), description.to_owned(), Execution { command: command.to_owned(), cwd: cwd.to_path_buf() }, denial.clone(), tree.clone(), control_tx, handoff_tx));
+    Ok(ManagedChild { child, stdout, stderr, server, denial, tree, control, handoff: handoff_rx })
 }
 
 async fn wait_for_failure(control: &mut tokio::sync::watch::Receiver<ControlState>) {
@@ -525,7 +563,7 @@ fn record_denial(
     }
 }
 
-async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protocol::ShellPolicy, root: PathBuf, scope: Scope, call_id: String, description: String, execution: Execution, denial: Arc<Mutex<Option<Refusal>>>, tree: Arc<Mutex<ProcessTree>>, control: tokio::sync::watch::Sender<ControlState>) {
+async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protocol::ShellPolicy, root: PathBuf, scope: Scope, call_id: String, description: String, execution: Execution, denial: Arc<Mutex<Option<Refusal>>>, tree: Arc<Mutex<ProcessTree>>, control: tokio::sync::watch::Sender<ControlState>, handoff: tokio::sync::watch::Sender<bool>) {
     let slots = Arc::new(tokio::sync::Semaphore::new(64));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tickets = Arc::new(Mutex::new(std::collections::HashMap::<[u8; 32], std::time::Instant>::new()));
@@ -549,6 +587,7 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                 let control = control.clone();
                 let ready = ready.clone();
                 let tickets = tickets.clone();
+                let handoff = handoff.clone();
                 connections.spawn(async move {
                     let permit = permit;
                     let Ok(Ok(request)) = tokio::time::timeout(Duration::from_secs(5), read_async::<Request>(&mut stream)).await else { return };
@@ -566,7 +605,15 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                                 Ok(bytes) => stream.write_all(&bytes).await.is_ok(),
                                 Err(_) => false,
                             };
-                            if sent && matches!(read_async::<bool>(&mut stream).await, Ok(true)) {
+                            if !sent || !matches!(
+                                tokio::time::timeout(Duration::from_secs(5), read_async::<bool>(&mut stream)).await,
+                                Ok(Ok(true))
+                            ) {
+                                fail_control(&tree, &control);
+                                return;
+                            }
+                            let _ = handoff.send(true);
+                            if matches!(read_async::<bool>(&mut stream).await, Ok(true)) {
                                 let acknowledged = match frame(&true) {
                                     Ok(bytes) => stream.write_all(&bytes).await.is_ok(),
                                     Err(_) => false,

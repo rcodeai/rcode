@@ -136,6 +136,12 @@ fn startup_runs_in_trusted_cwd_independent_of_agent_cwd() {
 
 #[cfg(unix)]
 #[test]
+fn shell_env_post_hook_extra_and_bounded_segments() {
+    common::run_shell_scenario("env-extra");
+}
+
+#[cfg(unix)]
+#[test]
 fn startup_early_exit_cannot_report_command_success() {
     let home = tempfile::TempDir::new().expect("isolated home");
     std::fs::write(home.path().join(".bash_profile"), "exit 0\n").expect("profile");

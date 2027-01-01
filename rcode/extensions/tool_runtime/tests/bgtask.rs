@@ -452,7 +452,14 @@ impl Tool for RenderEchoTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         *self.rendered_arguments.lock().unwrap() = Some(call.arguments.clone());
-        Some(ToolResultDisplay::markdown("rendered".to_string()))
+        Some(rcode_protocol::ToolResultDisplay {
+            segments: vec![rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "rendered".to_string(),
+                max_lines: None,
+            }],
+            header_suffix: None,
+            failure_reason: None,
+        })
     }
 
     async fn execute(
@@ -518,7 +525,14 @@ impl Tool for ExtraGatedTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.rendered.fetch_add(1, Ordering::SeqCst);
-        Some(ToolResultDisplay::markdown("rendered".to_string()))
+        Some(rcode_protocol::ToolResultDisplay {
+            segments: vec![rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "rendered".to_string(),
+                max_lines: None,
+            }],
+            header_suffix: None,
+            failure_reason: None,
+        })
     }
 
     async fn execute(

@@ -33,6 +33,12 @@ Each `shell` call starts a fresh noninteractive managed Rubash interpreter in a 
 
 With `load_profile` or `load_bashrc` enabled, the worker loads trusted system and user login profiles and the user bashrc before any agent input. These startup scripts run as trusted user code without per-operation approval and use trusted home paths independent of the agent working directory. That exemption never extends to functions, aliases, traps, or sourced code invoked by agent input.
 
+The optional `shell` argument `env` accepts an arbitrary count of string entries, validated before worker execution: keys must match `[A-Za-z_][A-Za-z0-9_]*`, values must be strings, and neither may contain NUL. Invalid entries fail with zero partial application. Entries are exported in the fresh Rubash session only after trusted startup and the managed launch-environment capture, without changing that trusted tracked baseline; values never leak into later invocations.
+
+Supplying `env` adds no approval prompt or shell-operation rule and does not broaden `TOOL-API-02` authorization or alter approval matching. Managed supervision, cwd bounds, timeouts, output caps, and the tracked-variable sticky guard remain active, so changing a tracked variable such as `PATH` still triggers that guard. Original arguments (including `env`), canonical history, hook behavior, and `ToolCallResult.output` formatting are unchanged; history that prints a value is not redacted.
+
+For display provenance, `shell` submits only its post-hook, pre-expansion command and `shell_type`—never an `env` map—through `submit_extra` (512 KiB compact JSON). Fitting that budget may shorten only the stored display command with `[truncated]`; execution, history, and approval `command` text stay full. Valid provenance yields two segments: a dialect-tagged command fence (`max_lines: 4`) and a bare output fence (`max_lines: 8`). Without provenance, `shell` returns one bare output segment (`max_lines: 8`), never a command inferred from arguments.
+
 ## Approvals, denials, and limitations
 
 An `ask` decision sends one request through the shared approval broker; file requests use the same broker and decision semantics. Each request identifies the session, agent, turn, and call, carries a short `description`, and nests an `operation` object tagged by `type`. Shell operations include kind, expanded target, arguments, and working directory, plus the original command source and executing shell type (`bash` for managed Rubash).

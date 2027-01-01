@@ -3,15 +3,20 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-use rcode_core::{ConfigDocument, QuiescePhase, Scope, ScopeFilter};
-use rcode_protocol::{
-    keys, topics, AgentContextState, AgentId, ApprovalBroker, ApprovalOperation, ApprovalRequest,
-    ContextMode, SessionId, ShellOperationKind, Tool, ToolPresentationMode, ToolPresentationStatus,
-    ToolExecutor, TurnId, TurnState,
+use rcode_core::{
+    BoxFuture, ConfigDocument, CoreResult, HookOutcome, QuiescePhase, Scope, ScopeFilter,
 };
-use serde_json::json;
+use rcode_protocol::{
+    hooks, keys, topics, AgentContextState, AgentId, ApprovalBroker, ApprovalOperation,
+    ApprovalOwner, ApprovalRequest, ContextMode, DialogMessage, SessionId, ShellOperationKind, Tool,
+    ToolCallRequest, ToolCallResult, ToolExecuteHookPayload, ToolPresentation, ToolPresentationMode,
+    ToolPresentationOwner, ToolPresentationStatus, ToolExecutor, TurnId, TurnState,
+};
+use serde_json::{json, Value};
 use std::io::Write;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 struct Workspace(PathBuf);
@@ -1339,17 +1344,49 @@ async fn presentation(markdown: bool) {
     assert_ne!(success.summary, "Command output stream");
     assert!(success.preview.is_none());
     if markdown {
-        let rendered = success.result_markdown.as_deref().expect("markdown");
-        assert!(rendered.starts_with("````\n") && rendered.contains("before\n```\nafter") && rendered.ends_with("\n````"));
-        let messages = vec![
-            rcode_protocol::DialogMessage::assistant("running", vec![request], 1),
-            rcode_protocol::DialogMessage::tool_result(&result, 2),
-        ];
-        let registry = common::registry(&root);
-        let replay = rcode_protocol::ToolPresentation::history_results(
-            &rcode_protocol::SessionId::new("session-1"), &messages, registry.as_ref());
-        assert_eq!(replay.get(&1).map(|display| display.markdown.as_str()), Some(rendered));
+        assert_eq!(success.result_segments.len(), 2, "{success:?}");
+        let command_segment = &success.result_segments[0];
+        let first_line = command_segment.text.lines().next().expect("command fence");
+        assert!(first_line.starts_with("```") && first_line.ends_with("bash"), "{first_line}");
+        assert_eq!(command_segment.max_lines, NonZeroU16::new(4));
+        assert!(command_segment.text.contains(command), "{command_segment:?}");
+        let output_segment = &success.result_segments[1];
+        assert!(output_segment.text.starts_with("````\n") && output_segment.text.contains("before\n```\nafter") && output_segment.text.ends_with("\n````"), "{output_segment:?}");
+        assert_eq!(output_segment.max_lines, NonZeroU16::new(8));
+    } else {
+        assert_eq!(success.result_segments.len(), 2, "{success:?}");
+        assert!(success.result_segments[0].text.contains(command));
+        assert!(success.result_segments[1].text.contains(expected));
     }
+    let registry = common::registry(&root);
+    let expected_extra = json!({"command": command, "shell_type": "bash"})
+        .as_object()
+        .expect("extra object")
+        .clone();
+    let replay = replay_shell_display(
+        &registry,
+        &request,
+        &result,
+        ToolPresentationStatus::Succeeded,
+        expected_extra.clone(),
+    );
+    assert_eq!(replay.segments, success.result_segments, "live and replay shell segments match");
+    // Legacy rows without display metadata still render through the provider callback with
+    // `extra: None`, yielding shell's legitimate single bare output-only fallback segment.
+    let legacy_messages = vec![
+        rcode_protocol::DialogMessage::assistant("running", vec![request.clone()], 1),
+        rcode_protocol::DialogMessage::tool_result(&result, 2),
+    ];
+    let legacy = ToolPresentation::history_results(
+        &SessionId::new("session-1"), &legacy_messages, &registry);
+    let legacy_display = legacy.get(&1).expect("legacy row renders provider fallback");
+    assert_eq!(legacy_display.segments.len(), 1);
+    let legacy_segment = &legacy_display.segments[0];
+    assert_eq!(legacy_segment.format, rcode_protocol::TextFormat::Markdown);
+    assert!(legacy_segment.text.contains(expected), "{legacy_segment:?}");
+    assert!(legacy_segment.text.lines().next().is_some_and(|line| {
+        line.len() >= 3 && line.bytes().all(|byte| byte == b'`')
+    }), "legacy fallback must be a bare unlabelled fence: {legacy_segment:?}");
 
     let failure_description = "Run failing command";
     let failure_request = common::call(
@@ -1395,7 +1432,9 @@ async fn presentation(markdown: bool) {
     assert!(!failure.summary.contains("rcode-tool-runtime"), "{}", failure.summary);
     assert!(!failure.summary.contains("extension '"), "{}", failure.summary);
     assert!(failure.preview.is_none());
-    let rendered_failure = failure.result_markdown.as_deref().expect("failure markdown");
+    let failure_segments = &failure.result_segments;
+    assert!(!failure_segments.is_empty(), "{failure:?}");
+    let rendered_failure = &failure_segments.last().expect("output segment").text;
     assert!(rendered_failure.starts_with("```\n"), "{rendered_failure:?}");
     assert!(
         rendered_failure.contains("exit status: 7")
@@ -1407,17 +1446,217 @@ async fn presentation(markdown: bool) {
         !rendered_failure.contains("rcode-tool-runtime") && !rendered_failure.contains("extension '"),
         "{rendered_failure:?}"
     );
-    let messages = vec![
-        rcode_protocol::DialogMessage::assistant("running", vec![failure_request], 1),
-        rcode_protocol::DialogMessage::tool_result(&failed, 2),
-    ];
-    let registry = common::registry(&root);
-    let replay = rcode_protocol::ToolPresentation::history_results(
-        &rcode_protocol::SessionId::new("session-1"), &messages, registry.as_ref());
-    assert_eq!(
-        replay.get(&1).map(|display| display.markdown.as_str()),
-        Some(rendered_failure)
+    let failure_extra = json!({"command": helper_command("emit-nonzero"), "shell_type": "bash"})
+        .as_object()
+        .expect("failure extra")
+        .clone();
+    let failure_replay = replay_shell_display(
+        &registry,
+        &failure_request,
+        &failed,
+        ToolPresentationStatus::Failed,
+        failure_extra,
     );
+    assert_eq!(failure_replay.segments, failure.result_segments);
+}
+
+fn replay_shell_display(
+    registry: &Arc<rcode_protocol::ToolRegistry>,
+    request: &ToolCallRequest,
+    result: &ToolCallResult,
+    status: ToolPresentationStatus,
+    extra: serde_json::Map<String, Value>,
+) -> rcode_protocol::ToolResultDisplay {
+    let session_id = SessionId::new("session-1");
+    let owner = ToolPresentationOwner::new(ToolPresentation::running(
+        session_id.clone(),
+        AgentId::new("session-1.agent-0"),
+        TurnId::new("turn-1"),
+        format!("replay-{}", request.id),
+        None,
+        true,
+        request,
+    ));
+    let tool = registry.get(&request.name).expect("registered shell tool");
+    owner.handle().bind_provider(tool, request.clone());
+    owner.handle().submit_extra(extra).expect("submit replay extra");
+    owner.finish(status, Some(result)).expect("sealed replay snapshot");
+    let mut message = DialogMessage::tool_result(result, 2);
+    owner.write_metadata(&mut message);
+    let messages = vec![
+        DialogMessage::assistant("replay", vec![request.clone()], 1),
+        message,
+    ];
+    let mut replay = ToolPresentation::history_results(&session_id, &messages, registry);
+    replay.remove(&1).expect("replayed shell display")
+}
+
+async fn run_shell_arguments(caller: &Scope, mut arguments: Value) -> ToolCallResult {
+    if arguments.get("description").is_none() {
+        arguments["description"] = json!(SHELL_DESCRIPTION);
+    }
+    common::execute(
+        caller,
+        vec![common::call("shell-env", "shell", arguments)],
+    )
+    .await
+    .remove(0)
+}
+
+fn rewrite_shell_before<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if payload.call.name == "shell" {
+            payload.call.arguments.insert(
+                "command".to_string(),
+                json!("printf 'rewritten:%s:%s' \"$RCODE_ENV_ONE\" \"$RCODE_ENV_TWO\""),
+            );
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+async fn answer_allow_all(
+    caller: &Scope,
+    owner: &ApprovalOwner,
+    arguments: Value,
+) -> (ToolCallResult, Vec<(String, String)>) {
+    let mut task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run_shell_arguments(&caller, arguments).await }
+    });
+    let mut seen = Vec::new();
+    let mut revision = owner.revision();
+    let result = loop {
+        tokio::select! {
+            joined = &mut task => break joined.expect("shell task"),
+            _ = owner.wait_for_change(revision) => {
+                for request in owner.snapshot() {
+                    let (.., command, shell_type) = shell_parts(&request);
+                    seen.push((command.to_string(), shell_type.to_string()));
+                    let _ = owner.respond(&request.request_id, true, None);
+                }
+                revision = owner.revision();
+            }
+        }
+    };
+    (result, seen)
+}
+
+#[cfg(unix)]
+async fn env_and_extra() {
+    let workspace = Workspace::new();
+    let (root, _extension) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+
+    // Arbitrary-count exported env reaches child execution and never leaks across invocations.
+    let many: serde_json::Map<String, Value> = (0..40)
+        .map(|index| (format!("RCODE_MANY_{index}"), json!(format!("value-{index}"))))
+        .collect();
+    let mut env = many.clone();
+    env.insert("RCODE_ALPHA".to_string(), json!("one"));
+    env.insert("RCODE_BETA".to_string(), json!("two words"));
+    let exported = run_shell_arguments(&caller, json!({
+        "command": "printf '%s|%s|%s' \"$RCODE_ALPHA\" \"$RCODE_BETA\" \"$RCODE_MANY_39\"",
+        "env": env,
+    })).await;
+    assert!(!exported.is_error && exported.output == "one|two words|value-39", "{exported:?}");
+    let fresh = run_shell_arguments(&caller, json!({
+        "command": "printf '%s' \"${RCODE_ALPHA-unset}\"",
+    })).await;
+    assert!(!fresh.is_error && fresh.output == "unset", "{fresh:?}");
+
+    // Invalid env fails with zero partial injection, including alongside valid entries.
+    for invalid in [
+        json!({"command": "echo must-not-run", "env": {"RCODE_PARTIAL": "partial-leak", "1BAD": "x"}}),
+        json!({"command": "echo must-not-run", "env": {"RCODE_PARTIAL": "partial-leak", "BAD-KEY": "x"}}),
+        json!({"command": "echo must-not-run", "env": {"RCODE_PARTIAL": "has\0nul"}}),
+        json!({"command": "echo must-not-run", "env": {"BAD\0KEY": "partial-leak"}}),
+        json!({"command": "echo must-not-run", "env": {"RCODE_PARTIAL": 9}}),
+        json!({"command": "echo must-not-run", "env": "not-a-map"}),
+    ] {
+        let result = run_shell_arguments(&caller, invalid).await;
+        assert!(result.is_error && !result.output.contains("partial-leak") && !result.output.contains("must-not-run"), "{result:?}");
+        let check = run_shell_arguments(&caller, json!({"command": "printf '%s' \"${RCODE_PARTIAL-unset}\""})).await;
+        assert_eq!(check.output, "unset", "partial env leaked: {check:?}");
+    }
+
+    // Changing a tracked variable through env after baseline capture trips the sticky launch guard.
+    let guarded = run_shell_arguments(&caller, json!({
+        "command": helper_command("emit-job"),
+        "env": {"PATH": "/nonexistent-rcode-guard"},
+    })).await;
+    assert!(guarded.is_error, "tracked PATH override bypassed launch guard: {guarded:?}");
+
+    // env adds no approval prompts and approvals carry the full unchanged command and shell_type.
+    let (ask_root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let ask_caller = common::caller(&ask_root);
+    let broker = ask_root.require_service::<ApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let script = format!("echo \"$RCODE_APPROVAL_VALUE\"; {}", helper_command("emit-job"));
+    let (plain_result, plain_approvals) = answer_allow_all(&ask_caller, &owner, json!({
+        "command": script,
+    })).await;
+    assert!(!plain_result.is_error, "{plain_result:?}");
+    let (env_result, env_approvals) = answer_allow_all(&ask_caller, &owner, json!({
+        "command": script,
+        "env": {"RCODE_APPROVAL_VALUE": "from-env"},
+    })).await;
+    assert!(!env_result.is_error && env_result.output.contains("from-env"), "{env_result:?}");
+    assert_eq!(env_approvals.len(), plain_approvals.len(), "env added approval prompts");
+    assert!(!env_approvals.is_empty());
+    for (command, shell_type) in &env_approvals {
+        assert_eq!(command, &script, "approval command must stay full and unmodified");
+        assert_eq!(shell_type, "bash");
+    }
+
+    // Oversized stored command truncates only in display provenance to fit 512 KiB compact JSON;
+    // acceptance is proven by the two-segment frame (fallback has one) and bounded safe fences.
+    let huge_command = format!("true # {}", "x".repeat(600 * 1024));
+    let mut huge_completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("huge completed subscription");
+    let huge_result = run_shell_arguments(&caller, json!({"command": huge_command})).await;
+    assert!(!huge_result.is_error, "{huge_result:?}");
+    let huge_events = huge_completed.drain_observer_snapshot().expect("huge events");
+    assert_eq!(huge_events.len(), 1);
+    let huge_segments = &huge_events[0].payload.result_segments;
+    assert_eq!(huge_segments.len(), 2, "oversized display extra must still be accepted");
+    let fenced = &huge_segments[0].text;
+    assert!(fenced.chars().count() <= 65_535);
+    assert!(fenced.contains("[truncated]") && fenced.contains("true # "), "segment clipping is explicit");
+    let first = fenced.lines().next().expect("open fence");
+    let fence_len = first.bytes().take_while(|b| *b == b'`').count();
+    assert_eq!(fenced.lines().last().expect("close fence"), "`".repeat(fence_len));
+
+    // Post-hook effective command and execution shell_type are recorded; env is absent from provenance.
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_shell_before)
+        .expect("before hook registration");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("completed subscription");
+    let requested = "printf 'original-pre-hook-must-not-execute'";
+    let result = run_shell_arguments(&caller, json!({
+        "command": requested,
+        "env": {"RCODE_ENV_ONE": "alpha", "RCODE_ENV_TWO": "beta"},
+    })).await;
+    assert!(!result.is_error && result.output == "rewritten:alpha:beta", "{result:?}");
+    let events = completed.drain_observer_snapshot().expect("completed events");
+    assert_eq!(events.len(), 1);
+    let segments = &events[0].payload.result_segments;
+    assert_eq!(segments.len(), 2, "{segments:?}");
+    assert_eq!(segments[0].max_lines, NonZeroU16::new(4));
+    assert_eq!(segments[1].max_lines, NonZeroU16::new(8));
+    assert!(segments[0].text.lines().next().expect("fence").ends_with("bash"));
+    assert!(segments[0].text.contains("rewritten:%s:%s"), "{segments:?}");
+    assert!(!segments[0].text.contains(requested), "must show effective post-hook command");
+    assert!(!segments[0].text.contains("alpha") && !segments[0].text.contains("beta"), "env values leaked into command segment: {segments:?}");
+    assert!(segments[1].text.contains("rewritten:alpha:beta"));
 }
 
 fn main() {
@@ -1578,6 +1817,8 @@ fn main() {
             "description" => description_validity().await,
             "presentation" => presentation(false).await,
             "markdown" => presentation(true).await,
+            #[cfg(unix)]
+            "env-extra" => env_and_extra().await,
             _ => panic!("unknown scenario: {scenario}"),
         }
     });

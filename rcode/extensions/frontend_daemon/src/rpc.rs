@@ -2588,7 +2588,13 @@ async fn session_tools_list(scope: &Scope, params: Value) -> Result<Value, RpcEr
     if !matches!(current, Some(status) if status.scope_id == initial.scope_id) {
         return Err(fixed_value_error());
     }
-    let page = page.map_err(|_| fixed_value_error())?.ok_or_else(fixed_value_error)?;
+    let mut page = page.map_err(|_| fixed_value_error())?.ok_or_else(fixed_value_error)?;
+    for item in &mut page.items {
+        item.content = None;
+        item.preview = None;
+        item.result_segments.clear();
+        item.result_header_suffix = None;
+    }
     serde_json::to_value(page).map_err(|_| fixed_value_error())
 }
 

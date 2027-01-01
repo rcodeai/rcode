@@ -2120,6 +2120,23 @@ mod tests {
     }
 
     #[test]
+    fn bgtask_provider_extra_budget_matches_512_kib_limit() {
+        let overhead = serde_json::to_vec(&serde_json::json!({"payload": ""}))
+            .unwrap()
+            .len();
+        let exact: Map<String, Value> = serde_json::json!({
+            "payload": "x".repeat(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES - overhead)
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(provider_extra_within_budget(&exact));
+        let mut above = exact.clone();
+        above.insert("overflow".to_string(), Value::Bool(true));
+        assert!(!provider_extra_within_budget(&above));
+    }
+
+    #[test]
     fn bgtask_report_rejects_malformed_provenance_and_placement() {
         let base = BgTaskReport {
             version: BGTASK_RECORD_VERSION,

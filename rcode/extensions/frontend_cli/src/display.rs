@@ -375,12 +375,16 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
             lines.push(format!("preview message:\n{}", preview.message));
         }
     }
-    if let Some(markdown) = presentation
-        .result_markdown
-        .as_deref()
-        .filter(|markdown| !markdown.trim().is_empty())
+    for segment in presentation
+        .result_segments
+        .iter()
+        .filter(|segment| !segment.text.trim().is_empty())
     {
-        lines.push(format!("result markdown:\n{markdown}"));
+        let kind = match segment.format {
+            rcode_protocol::TextFormat::Plain => "plain",
+            rcode_protocol::TextFormat::Markdown => "markdown",
+        };
+        lines.push(format!("result {kind}:\n{}", segment.text));
     }
     let references = tool_reference_ids(presentation);
     if presentation.mode == ToolPresentationMode::Reference {
@@ -718,7 +722,7 @@ pub(crate) fn plain_subagent_view(
 mod tests {
     use super::{
         plain_subagent_summary, plain_subagent_view, plain_tool_detail, plain_tool_list,
-        plain_tool_presentation, tool_display_summary, TOOL_REWRITE_NOTICE,
+        plain_tool_presentation, tool_detail_lines, tool_display_summary, TOOL_REWRITE_NOTICE,
     };
     use crate::surface::OutputKind;
     use rcode_protocol::{
@@ -756,8 +760,7 @@ mod tests {
             duration_ms: Some(4),
             turn_interval: None,
             preview: None,
-            result_markdown: None,
-            result_max_lines: None,
+            result_segments: Vec::new(),
             result_header_suffix: None,
             target: None,
             hook_rewritten: false,
@@ -1028,7 +1031,11 @@ mod tests {
             max_lines: 3,
             kind: ToolPreviewKind::Tool,
         });
-        succeeded_inline.result_markdown = Some("**result frame body**".to_string());
+        succeeded_inline.result_segments = vec![rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown,
+            text: "**result frame body**".to_string(),
+            max_lines: None,
+        }];
         let (_, text) = plain_tool_presentation(&succeeded_inline, true)
             .expect("root succeeded inline presentation renders");
         assert!(text.contains("[tool] shell ok (4 ms)"), "{text}");
@@ -1213,7 +1220,11 @@ mod tests {
             false,
         );
         completed.summary = "completed summary".to_string();
-        completed.result_markdown = Some("**RESULT FRAME LEAK**".to_string());
+        completed.result_segments = vec![rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown,
+            text: "**RESULT FRAME LEAK**".to_string(),
+            max_lines: None,
+        }];
         let view = SubagentView {
             summary: test_summary(),
             messages: vec![
@@ -1451,7 +1462,11 @@ mod tests {
         failed.name = "resume_subagent".to_string();
         failed.title = "Resume subagent".to_string();
         failed.summary = reason.to_string();
-        failed.result_markdown = Some(format!("```\n{reason}\n```"));
+        failed.result_segments = vec![rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown,
+            text: format!("```\n{reason}\n```"),
+            max_lines: None,
+        }];
         let message = SubagentMessage {
             role: Role::Tool,
             content: "PRIVATE CHILD ERROR BODY".to_string(),
@@ -1477,5 +1492,49 @@ mod tests {
         );
         assert_eq!(output.matches(reason).count(), 1, "{output}");
         assert!(!output.contains("PRIVATE CHILD ERROR BODY"), "{output}");
+    }
+
+    #[test]
+    fn plain_segments_stay_out_of_summaries_and_appear_only_in_explicit_detail() {
+        let mut completed = test_presentation(
+            "exec-plain-segments",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "done summary",
+            true,
+        );
+        completed.name = "shell".to_string();
+        completed.title = "shell".to_string();
+        completed.summary = "done summary".to_string();
+        completed.result_segments = vec![
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: "```bash\nCMD-SEGMENT-SECRET\n```".to_string(),
+                max_lines: std::num::NonZeroU16::new(4),
+            },
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: "```\nOUTPUT-SEGMENT-SECRET\n```".to_string(),
+                max_lines: std::num::NonZeroU16::new(8),
+            },
+        ];
+        for show_tool_output in [false, true] {
+            let (_, text) = plain_tool_presentation(&completed, show_tool_output)
+                .expect("plain summary renders");
+            assert!(text.contains("[tool] shell ok"), "{text}");
+            assert!(text.contains("done summary"), "{text}");
+            assert!(!text.contains("CMD-SEGMENT-SECRET"), "{text}");
+            assert!(!text.contains("OUTPUT-SEGMENT-SECRET"), "{text}");
+            assert!(!text.contains("```"), "{text}");
+        }
+
+        let detail = ToolPresentationDetail {
+            presentation: completed,
+            next_offset_chars: None,
+        };
+        let lines = tool_detail_lines(&detail).join("\n");
+        assert!(lines.contains("result markdown:\n```bash\nCMD-SEGMENT-SECRET\n```"), "{lines}");
+        assert!(lines.contains("result markdown:\n```\nOUTPUT-SEGMENT-SECRET\n```"), "{lines}");
     }
 }

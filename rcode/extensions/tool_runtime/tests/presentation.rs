@@ -17,7 +17,7 @@ use rcode_protocol::{
     SubagentSpec, TokenUsage, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolExecuteHookPayload, ToolExecutor, ToolPresentation, ToolPresentationHandle,
     ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
-    ToolPreviewKind, ToolReference, ToolResultDisplay, ToolResultHookPayload, TurnId,
+    ToolPreviewKind, ToolReference, ToolResultDisplay, ToolResultHookPayload, ToolResultSegment, TurnId,
     WorkspacePolicy, BACKGROUND_TASK_ARGUMENT,
 };
 use serde_json::{json, Map, Value};
@@ -918,10 +918,17 @@ impl Tool for RewriteRenderEchoTool {
         hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.observed.lock().unwrap().push(hook_rewritten);
-        Some(ToolResultDisplay::markdown(format!(
-            "read-back:{hook_rewritten}:{}",
-            result.output
-        )))
+        Some(ToolResultDisplay {
+            segments: vec![ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: format!(
+                    "read-back:{hook_rewritten}:{}",
+                    result.output
+                ),
+                max_lines: None,
+            }],
+            header_suffix: None,
+            failure_reason: None,
+        })
     }
 
     async fn execute(
@@ -976,7 +983,7 @@ async fn hook_rewritten_reaches_provider_callback_for_live_results() {
     assert_eq!(rewritten_completed.len(), 1);
     assert!(rewritten_completed[0].hook_rewritten);
     assert_eq!(
-        rewritten_completed[0].result_markdown.as_deref(),
+        rewritten_completed[0].result_segments.first().map(|segment| segment.text.as_str()),
         Some("read-back:true:echo:mutated")
     );
 
@@ -994,7 +1001,7 @@ async fn hook_rewritten_reaches_provider_callback_for_live_results() {
     assert_eq!(plain_completed.len(), 1);
     assert!(!plain_completed[0].hook_rewritten);
     assert_eq!(
-        plain_completed[0].result_markdown.as_deref(),
+        plain_completed[0].result_segments.first().map(|segment| segment.text.as_str()),
         Some("read-back:false:echo:mutated")
     );
     assert_eq!(*observed.lock().unwrap(), vec![true, false]);
@@ -1703,7 +1710,14 @@ impl Tool for PushPreviewTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.call_id == call.id && !result.output.is_empty() {
-            Some(ToolResultDisplay::markdown(format!("**{}**", result.output)))
+            Some(ToolResultDisplay {
+                segments: vec![ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: format!("**{}**", result.output),
+                    max_lines: None,
+                }],
+                header_suffix: None,
+                failure_reason: None,
+            })
         } else {
             None
         }
@@ -1817,7 +1831,7 @@ async fn custom_provider_preview_push_flushes_final_update_and_renders_replay_pa
     assert!(completed[0].preview.is_none());
     assert!(completed[0].revision > revision);
     assert_eq!(
-        completed[0].result_markdown.as_deref(),
+        completed[0].result_segments.first().map(|segment| segment.text.as_str()),
         Some("**push output**")
     );
 
@@ -1832,8 +1846,14 @@ async fn custom_provider_preview_push_flushes_final_update_and_renders_replay_pa
         registry.as_ref(),
     );
     assert_eq!(
-        replay.get(&1).map(|display| display.markdown.as_str()),
-        completed[0].result_markdown.as_deref()
+        replay
+            .get(&1)
+            .and_then(|display| display.segments.first())
+            .map(|segment| segment.text.as_str()),
+        completed[0]
+            .result_segments
+            .first()
+            .map(|segment| segment.text.as_str())
     );
 }
 
@@ -1899,7 +1919,7 @@ async fn managed_provider_preview_push_publishes_and_clears_without_sealing() {
     let snapshot = handle.snapshot();
     assert_eq!(snapshot.status, ToolPresentationStatus::Running);
     assert!(snapshot.preview.is_none());
-    assert!(snapshot.result_markdown.is_none());
+    assert!(snapshot.result_segments.is_empty());
     let revision = snapshot.revision;
     handle.set_preview(Some(ToolPreview {
         title: "Late".to_string(),
@@ -1954,7 +1974,14 @@ impl Tool for ExtraProviderTool {
         let extra = extra?;
         *self.seen_extra.lock().expect("seen extra lock") = Some(extra.clone());
         if result.call_id == call.id && extra.get("phase") == Some(&json!("done")) {
-            Some(ToolResultDisplay::markdown(format!("extra:{}", result.output)))
+            Some(ToolResultDisplay {
+                segments: vec![ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: format!("extra:{}", result.output),
+                    max_lines: None,
+                }],
+                header_suffix: None,
+                failure_reason: None,
+            })
         } else {
             None
         }
@@ -2035,7 +2062,7 @@ async fn custom_provider_submit_extra_invokes_result_callback_once_for_confirmed
     assert_eq!(completed.len(), 1);
     assert!(completed[0].preview.is_none());
     assert_eq!(
-        completed[0].result_markdown.as_deref(),
+        completed[0].result_segments.first().map(|segment| segment.text.as_str()),
         Some("extra:extra output")
     );
     let extra = seen_extra
@@ -2087,8 +2114,9 @@ async fn custom_provider_submit_extra_retains_extra_for_confirmed_error_result()
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
     let markdown = completed[0]
-        .result_markdown
-        .as_deref()
+        .result_segments
+        .first()
+        .map(|segment| segment.text.as_str())
         .expect("confirmed error result markdown");
     assert!(markdown.starts_with("extra:"));
     assert!(markdown.contains("confirmed failure"));
@@ -2300,7 +2328,14 @@ impl Tool for RejectRenderTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
-        Some(ToolResultDisplay::markdown("synthetic frame".to_string()))
+        Some(ToolResultDisplay {
+            segments: vec![ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "synthetic frame".to_string(),
+                max_lines: None,
+            }],
+            header_suffix: None,
+            failure_reason: None,
+        })
     }
 
     async fn execute(
@@ -2368,7 +2403,7 @@ async fn rejected_calls_and_short_circuit_do_not_render_provider_results() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
-    assert!(completed[0].result_markdown.is_none());
+    assert!(completed[0].result_segments.is_empty());
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 
     let restricted = caller_with_allowed(&root, Some(vec!["other".to_string()]));
@@ -2389,7 +2424,7 @@ async fn rejected_calls_and_short_circuit_do_not_render_provider_results() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
-    assert!(completed[0].result_markdown.is_none());
+    assert!(completed[0].result_segments.is_empty());
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 
     root.hooks()
@@ -2410,7 +2445,7 @@ async fn rejected_calls_and_short_circuit_do_not_render_provider_results() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
-    assert!(completed[0].result_markdown.is_none());
+    assert!(completed[0].result_segments.is_empty());
     assert!(
         completed[0].hook_rewritten,
         "short-circuiting changes the invocation outcome"

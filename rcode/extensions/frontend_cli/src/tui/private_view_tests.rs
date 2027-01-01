@@ -3667,8 +3667,7 @@ fn tool_presentation(
         duration_ms: None,
         turn_interval: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         target: None,
         hook_rewritten: false,
@@ -4243,7 +4242,11 @@ async fn cli_api_10_background_report_live_and_replay_frames_match_once() {
     report.is_root = true;
     report.parent_execution_id = None;
     report.duration_ms = Some(12);
-    report.result_markdown = Some("**report frame body**".to_string());
+    report.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**report frame body**".to_string(),
+        max_lines: None,
+    }];
 
     let (mut live_surface, _) = test_surface(&config, 100, 24);
     live_surface.model.focus_session(Some(&session_id));
@@ -4587,14 +4590,17 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     presentation.turn_id = child_turn;
     presentation.name = "read".to_string();
     presentation.is_root = false;
-    presentation.result_markdown = Some(format!(
-        "```\n{}\n```",
-        (0..16)
-            .map(|index| format!("line {index:02}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    ));
-    presentation.result_max_lines = std::num::NonZeroU16::new(2);
+    presentation.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: format!(
+            "```\n{}\n```",
+            (0..16)
+                .map(|index| format!("line {index:02}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        max_lines: std::num::NonZeroU16::new(2),
+    }];
     presentation.result_header_suffix = Some("16 lines".to_string());
     presentation.target = Some("src/main.rs:10@301-600".to_string());
     presentation.hook_rewritten = true;
@@ -5763,7 +5769,11 @@ async fn subagent_inspector_active_preview_visibility_replacement_and_result_mar
     settled.references = vec![rcode_protocol::ToolReference::Subagent {
         child_agent_id: referenced.clone(),
     }];
-    settled.result_markdown = Some("## Result summary\n\n**RESULT-DONE**".to_string());
+    settled.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "## Result summary\n\n**RESULT-DONE**".to_string(),
+        max_lines: None,
+    }];
     view.live = vec![
         rcode_protocol::SubagentActivity::ToolStarted {
             call_id: call_id.clone(),
@@ -7027,7 +7037,11 @@ async fn tool_result_frames_span_full_surface_with_inner_padding_and_inset_neigh
     );
     settled.session_id = session.clone();
     settled.revision = 1;
-    settled.result_markdown = Some("FRAME-BODY".to_string());
+    settled.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "FRAME-BODY".to_string(),
+        max_lines: None,
+    }];
     settled.hook_rewritten = true;
     surface
         .write_tool_presentation(Some(&session), &settled, true)
@@ -7120,7 +7134,11 @@ async fn child_inspector_frames_span_full_surface_with_inner_padding_and_inset_n
     presentation.turn_id = rcode_protocol::TurnId::new("child-frame-turn");
     presentation.name = "read".to_string();
     presentation.is_root = false;
-    presentation.result_markdown = Some("CHILD-FRAME-BODY".to_string());
+    presentation.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "CHILD-FRAME-BODY".to_string(),
+        max_lines: None,
+    }];
     let mut tool_message = subagent_message(rcode_protocol::Role::Tool, "RAW-CHILD-BODY");
     tool_message.presentation = Some(presentation);
     let view = rcode_protocol::SubagentView {

@@ -4,7 +4,7 @@ use rcode_protocol::{
     keys, AgentId, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SessionId,
     SubagentActivity, SubagentMessage, ThinkingDisplay, ToolFeedback, ToolPresentation,
     ToolPresentationHandle, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
-    ToolPreviewKind, ToolReference, ToolRegistry, ToolResultDisplay, TurnDisplayAnchor,
+    ToolPreviewKind, ToolReference, ToolRegistry, ToolResultDisplay, ToolResultSegment, TurnDisplayAnchor,
     TurnDisplayAnchorKind, TurnId, BGTASK_REPORT_EXECUTION_PREFIX, THINKING_DISPLAY_KEY,
     TOOL_PRESENTATION_KEY,
 };
@@ -1478,8 +1478,7 @@ impl CaptureState {
                     snapshot.duration_ms = None;
                 }
                 snapshot.preview = None;
-                snapshot.result_markdown = None;
-                snapshot.result_max_lines = None;
+                snapshot.result_segments = Vec::new();
                 snapshot.result_header_suffix = None;
                 if reference {
                     snapshot.mode = ToolPresentationMode::Reference;
@@ -1910,40 +1909,52 @@ fn message_size(message: &SubagentMessage) -> usize {
 }
 
 fn clip_projected_markdown(message: &mut SubagentMessage, limit: usize) -> bool {
-    let markdown = {
+    let segments = {
         let Some(presentation) = message.presentation.as_mut() else {
             return false;
         };
-        let Some(markdown) = presentation.result_markdown.take() else {
-            return false;
-        };
-        markdown
+        std::mem::take(&mut presentation.result_segments)
     };
-    if markdown.is_empty() {
-        if let Some(presentation) = message.presentation.as_mut() {
-            presentation.result_max_lines = None;
-        }
+    if segments.is_empty() {
         return false;
     }
     let base = message_size(message);
     if base > limit {
         if let Some(presentation) = message.presentation.as_mut() {
-            presentation.result_markdown = Some(markdown);
+            presentation.result_segments = segments;
         }
         return false;
     }
-    let available = limit.saturating_sub(base);
-    let piece = prefix(&markdown, available);
-    let clipped = piece.len() < markdown.len();
+    let mut available = limit.saturating_sub(base);
+    let mut retained = Vec::new();
+    let mut clipped = false;
+    for segment in segments {
+        if segment.text.is_empty() {
+            continue;
+        }
+        if available == 0 {
+            clipped = true;
+            break;
+        }
+        let piece = prefix(&segment.text, available);
+        let piece_clipped = piece.len() < segment.text.len();
+        if !piece.is_empty() {
+            available -= piece.len();
+            retained.push(ToolResultSegment {
+                format: segment.format, text: piece.to_owned(),
+                max_lines: segment.max_lines,
+            });
+        }
+        if piece_clipped {
+            clipped = true;
+            break;
+        }
+    }
     if let Some(presentation) = message.presentation.as_mut() {
         if clipped {
             presentation.truncated = true;
         }
-        if piece.is_empty() {
-            presentation.result_max_lines = None;
-        } else {
-            presentation.result_markdown = Some(piece.to_owned());
-        }
+        presentation.result_segments = retained;
     }
     clipped
 }
@@ -2099,13 +2110,13 @@ fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
 }
 
 fn tool_presentation_size(presentation: &ToolPresentation) -> usize {
-    tool_presentation_base_size(presentation)
-        .saturating_add(presentation.content.as_ref().map_or(0, String::len))
-        .saturating_add(
-            presentation
-                .result_markdown
-                .as_ref()
-                .map_or(0, String::len),
+    presentation
+        .result_segments
+        .iter()
+        .fold(
+            tool_presentation_base_size(presentation)
+                .saturating_add(presentation.content.as_ref().map_or(0, String::len)),
+            |bytes, segment| bytes.saturating_add(segment.text.len()),
         )
 }
 
@@ -2141,12 +2152,7 @@ fn bounded_presentation(
         duration_ms: presentation.duration_ms,
         turn_interval: presentation.turn_interval.clone(),
         preview: presentation.preview.clone(),
-        result_markdown: None,
-        result_max_lines: if reference {
-            None
-        } else {
-            presentation.result_max_lines
-        },
+        result_segments: Vec::new(),
         result_header_suffix: if reference {
             None
         } else {
@@ -2176,24 +2182,30 @@ fn bounded_presentation(
                 copy.content = Some(piece.to_owned());
             }
         }
-        if let Some(markdown) = presentation.result_markdown.as_deref() {
-            if !markdown.is_empty() {
-                let remaining = max_bytes.saturating_sub(used);
-                let piece = prefix(markdown, remaining);
-                if piece.len() < markdown.len() {
-                    copy.truncated = true;
-                    clipped = true;
-                }
-                if piece.is_empty() {
-                    copy.result_max_lines = None;
-                } else {
-                    copy.result_markdown = Some(piece.to_owned());
-                }
-            } else {
-                copy.result_max_lines = None;
+        for segment in &presentation.result_segments {
+            if segment.text.is_empty() {
+                continue;
             }
-        } else {
-            copy.result_max_lines = None;
+            let remaining = max_bytes.saturating_sub(used);
+            if remaining == 0 {
+                copy.truncated = true;
+                clipped = true;
+                break;
+            }
+            let piece = prefix(&segment.text, remaining);
+            let piece_clipped = piece.len() < segment.text.len();
+            if !piece.is_empty() {
+                used = used.saturating_add(piece.len());
+                copy.result_segments.push(ToolResultSegment {
+                    format: segment.format, text: piece.to_owned(),
+                    max_lines: segment.max_lines,
+                });
+            }
+            if piece_clipped {
+                copy.truncated = true;
+                clipped = true;
+                break;
+            }
         }
     }
     Some((copy, clipped))
@@ -2976,7 +2988,7 @@ mod tests {
                     presentation.mode == ToolPresentationMode::Reference
                         && presentation.status == ToolPresentationStatus::Running
                         && presentation.preview.is_none()
-                        && presentation.result_markdown.is_none()
+                        && presentation.result_segments.is_empty()
                         && presentation.content.is_none()
                 })
         ));
@@ -2996,7 +3008,7 @@ mod tests {
                 && presentation.status == ToolPresentationStatus::Succeeded
                 && presentation.content.is_none()
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
                 && presentation.references
                     == vec![ToolReference::Subagent {
                         child_agent_id: nested.clone()
@@ -3815,7 +3827,7 @@ mod tests {
         );
         let mut completed_snapshot = handle.snapshot();
         completed_snapshot.preview = None;
-        completed_snapshot.result_markdown = None;
+        completed_snapshot.result_segments = Vec::new();
         let completed = tool_completed(
             session_id.clone(),
             child.clone(),
@@ -3864,7 +3876,10 @@ mod tests {
             max_lines: 1,
             kind: ToolPreviewKind::Tool,
         });
-        ref_completed.result_markdown = Some("**bridge markdown sentinel**".to_string());
+        ref_completed.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**bridge markdown sentinel**".to_string(),
+            max_lines: None,
+        }];
         let ref_completed_event = tool_completed(
             session_id,
             child.clone(),
@@ -3917,7 +3932,7 @@ mod tests {
             } if presentation.status == ToolPresentationStatus::Running
                 && presentation.revision == completed_snapshot.revision
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
         ));
         assert!(matches!(
             &provisional.live[3],
@@ -3928,7 +3943,7 @@ mod tests {
             } if presentation.mode == ToolPresentationMode::Reference
                 && presentation.status == ToolPresentationStatus::Running
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
                 && content.is_empty()
         ));
 
@@ -3936,7 +3951,7 @@ mod tests {
         sealed.status = ToolPresentationStatus::Succeeded;
         sealed.revision = 8;
         sealed.preview = None;
-        sealed.result_markdown = None;
+        sealed.result_segments = Vec::new();
         apply_settled_presentation(&turn_scope, &sealed);
 
         let display = displays.snapshot(&child);
@@ -3947,7 +3962,7 @@ mod tests {
                 ..
             } if presentation.status == ToolPresentationStatus::Succeeded
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
                 && presentation.revision == 8
         ));
         assert!(matches!(
@@ -3957,7 +3972,7 @@ mod tests {
                 ..
             } if presentation.status == ToolPresentationStatus::Succeeded
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
                 && presentation.revision == 8
         ));
         assert!(matches!(
@@ -3967,7 +3982,7 @@ mod tests {
                 ..
             } if presentation.status == ToolPresentationStatus::Succeeded
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
                 && presentation.revision == 8
         ));
         assert!(matches!(
@@ -3979,7 +3994,7 @@ mod tests {
             } if presentation.mode == ToolPresentationMode::Reference
                 && presentation.status == ToolPresentationStatus::Running
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
+                && presentation.result_segments.is_empty()
                 && content.is_empty()
         ));
         let encoded = serde_json::to_string(&display.live).expect("serialize live activities");
@@ -4067,8 +4082,10 @@ mod tests {
         let mut completed_snapshot = owner.handle().snapshot();
         completed_snapshot.status = ToolPresentationStatus::Succeeded;
         completed_snapshot.revision = chunk_snapshot.revision.saturating_add(1);
-        completed_snapshot.result_markdown = Some("early result".to_string());
-        completed_snapshot.result_max_lines = std::num::NonZeroU16::new(8);
+        completed_snapshot.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "early result".to_string(),
+            max_lines: std::num::NonZeroU16::new(8),
+        }];
         completed_snapshot.result_header_suffix = Some("early suffix".to_string());
         record(
             &turn_scope,
@@ -4103,8 +4120,7 @@ mod tests {
             } if presentation.status == ToolPresentationStatus::Running
                 && presentation.revision == completed_snapshot.revision
                 && presentation.preview.is_none()
-                && presentation.result_markdown.is_none()
-                && presentation.result_max_lines.is_none()
+                && presentation.result_segments.is_empty()
                 && presentation.result_header_suffix.is_none()
         ));
 
@@ -4114,8 +4130,10 @@ mod tests {
         // result must still supersede it rather than being blocked as stale.
         sealed.revision = completed_snapshot.revision;
         sealed.duration_ms = Some(42);
-        sealed.result_markdown = Some("**sealed result**".to_string());
-        sealed.result_max_lines = std::num::NonZeroU16::new(8);
+        sealed.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**sealed result**".to_string(),
+            max_lines: std::num::NonZeroU16::new(8),
+        }];
         sealed.result_header_suffix = Some("sealed suffix".to_string());
         sealed.hook_rewritten = true;
         sealed.preview = Some(ToolPreview {
@@ -4148,10 +4166,13 @@ mod tests {
             assert_eq!(presentation.revision, sealed.revision);
             assert_eq!(presentation.duration_ms, Some(42));
             assert_eq!(
-                presentation.result_markdown.as_deref(),
+                presentation.result_segments.first().map(|segment| segment.text.as_str()),
                 Some("**sealed result**")
             );
-            assert_eq!(presentation.result_max_lines, std::num::NonZeroU16::new(8));
+            assert_eq!(
+                presentation.result_segments[0].max_lines,
+                std::num::NonZeroU16::new(8)
+            );
             assert_eq!(
                 presentation.result_header_suffix.as_deref(),
                 Some("sealed suffix")
@@ -4227,7 +4248,10 @@ mod tests {
         );
         let mut forged_completion = first_started.clone();
         forged_completion.status = ToolPresentationStatus::Succeeded;
-        forged_completion.result_markdown = Some("**forged first result**".to_string());
+        forged_completion.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**forged first result**".to_string(),
+            max_lines: None,
+        }];
         let first_completed_event = tool_completed(
             session_id.clone(),
             child.clone(),
@@ -4255,7 +4279,10 @@ mod tests {
             },
         );
         let mut provisional_second = second_started.clone();
-        provisional_second.result_markdown = Some("**forged second result**".to_string());
+        provisional_second.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**forged second result**".to_string(),
+            max_lines: None,
+        }];
         let second_completed_event = tool_completed(
             session_id.clone(),
             child.clone(),
@@ -4350,7 +4377,7 @@ mod tests {
             assert_eq!(presentation.status, ToolPresentationStatus::Running);
             assert_eq!(presentation.revision, first_started.revision);
             assert!(presentation.preview.is_none());
-            assert!(presentation.result_markdown.is_none());
+            assert!(presentation.result_segments.is_empty());
         }
         let second_rows = rows_for(&provisional, "exec-second");
         assert_eq!(second_rows.len(), 2);
@@ -4358,7 +4385,7 @@ mod tests {
             assert_eq!(presentation.status, ToolPresentationStatus::Running);
             assert_eq!(presentation.revision, second_started.revision);
             assert!(presentation.preview.is_none());
-            assert!(presentation.result_markdown.is_none());
+            assert!(presentation.result_segments.is_empty());
         }
         assert!(matches!(
             &provisional.live[4],
@@ -4386,14 +4413,17 @@ mod tests {
         );
         stale.status = ToolPresentationStatus::Succeeded;
         stale.revision = 99;
-        stale.result_markdown = Some("**stale result**".to_string());
+        stale.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**stale result**".to_string(),
+            max_lines: None,
+        }];
         apply_settled_presentation(&turn_scope, &stale);
         let after_stale = displays.snapshot(&child);
         assert_eq!(after_stale.live.len(), 6);
         for execution_id in ["exec-first", "exec-second"] {
             for presentation in rows_for(&after_stale, execution_id) {
                 assert_eq!(presentation.status, ToolPresentationStatus::Running);
-                assert!(presentation.result_markdown.is_none());
+                assert!(presentation.result_segments.is_empty());
             }
         }
         assert!(!format!("{:?}", after_stale.live).contains("stale result"));
@@ -4401,7 +4431,10 @@ mod tests {
         let mut orphan_sealed = orphan_owner.handle().snapshot();
         orphan_sealed.status = ToolPresentationStatus::Succeeded;
         orphan_sealed.revision = 1;
-        orphan_sealed.result_markdown = Some("**orphan result**".to_string());
+        orphan_sealed.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**orphan result**".to_string(),
+            max_lines: None,
+        }];
         apply_settled_presentation(&turn_scope, &orphan_sealed);
         let after_orphan = displays.snapshot(&child);
         assert_eq!(after_orphan.live.len(), 6);
@@ -4411,7 +4444,7 @@ mod tests {
                 presentation: Some(presentation),
                 ..
             } if presentation.status == ToolPresentationStatus::Succeeded
-                && presentation.result_markdown.as_deref() == Some("**orphan result**")
+                && presentation.result_segments.first().map(|segment| segment.text.as_str()) == Some("**orphan result**")
         ));
         assert!(matches!(
             &after_orphan.live[5],
@@ -4425,7 +4458,10 @@ mod tests {
         first_sealed.status = ToolPresentationStatus::Succeeded;
         first_sealed.revision = 4;
         first_sealed.duration_ms = Some(11);
-        first_sealed.result_markdown = Some("**first result**".to_string());
+        first_sealed.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**first result**".to_string(),
+            max_lines: None,
+        }];
         apply_settled_presentation(&turn_scope, &first_sealed);
         let after_first = displays.snapshot(&child);
         let first_rows = rows_for(&after_first, "exec-first");
@@ -4435,7 +4471,7 @@ mod tests {
             assert_eq!(presentation.revision, 4);
             assert_eq!(presentation.duration_ms, Some(11));
             assert_eq!(
-                presentation.result_markdown.as_deref(),
+                presentation.result_segments.first().map(|segment| segment.text.as_str()),
                 Some("**first result**")
             );
             assert!(presentation.preview.is_none());
@@ -4444,14 +4480,17 @@ mod tests {
         assert_eq!(second_rows.len(), 2);
         for presentation in &second_rows {
             assert_eq!(presentation.status, ToolPresentationStatus::Running);
-            assert!(presentation.result_markdown.is_none());
+            assert!(presentation.result_segments.is_empty());
         }
 
         let mut second_sealed = second_owner.handle().snapshot();
         second_sealed.status = ToolPresentationStatus::Failed;
         second_sealed.revision = 3;
         second_sealed.duration_ms = Some(22);
-        second_sealed.result_markdown = Some("**second result**".to_string());
+        second_sealed.result_segments = vec![ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown, text: "**second result**".to_string(),
+            max_lines: None,
+        }];
         apply_settled_presentation(&turn_scope, &second_sealed);
         let after_second = displays.snapshot(&child);
         let second_rows = rows_for(&after_second, "exec-second");
@@ -4461,7 +4500,7 @@ mod tests {
             assert_eq!(presentation.revision, 3);
             assert_eq!(presentation.duration_ms, Some(22));
             assert_eq!(
-                presentation.result_markdown.as_deref(),
+                presentation.result_segments.first().map(|segment| segment.text.as_str()),
                 Some("**second result**")
             );
             assert!(presentation.preview.is_none());
@@ -4471,7 +4510,7 @@ mod tests {
         for presentation in &first_rows {
             assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
             assert_eq!(
-                presentation.result_markdown.as_deref(),
+                presentation.result_segments.first().map(|segment| segment.text.as_str()),
                 Some("**first result**")
             );
         }
@@ -4573,8 +4612,13 @@ mod tests {
             _extra: Option<&serde_json::Map<String, Value>>,
             _hook_rewritten: bool,
         ) -> Option<ToolResultDisplay> {
-            (!result.output.is_empty()).then(|| {
-                ToolResultDisplay::markdown(format!("**{}**: {}", call.name, result.output))
+            (!result.output.is_empty()).then(|| ToolResultDisplay {
+                segments: vec![ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: format!("**{}**: {}", call.name, result.output),
+                    max_lines: None,
+                }],
+                header_suffix: None,
+                failure_reason: None,
             })
         }
     }
@@ -4628,7 +4672,7 @@ mod tests {
         assert_eq!(
             tool.presentation
                 .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
+                .and_then(|presentation| presentation.result_segments.first().map(|segment| segment.text.as_str())),
             Some("**render**: body")
         );
 
@@ -4646,7 +4690,7 @@ mod tests {
             other_session_tool
                 .presentation
                 .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
+                .and_then(|presentation| presentation.result_segments.first().map(|segment| segment.text.as_str())),
             None
         );
 
@@ -4679,7 +4723,7 @@ mod tests {
                 message
                     .presentation
                     .as_ref()
-                    .and_then(|presentation| presentation.result_markdown.as_deref())
+                    .and_then(|presentation| presentation.result_segments.first().map(|segment| segment.text.as_str()))
             })
             .collect();
         assert_eq!(
@@ -4711,7 +4755,7 @@ mod tests {
         assert_eq!(
             tool.presentation
                 .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
+                .and_then(|presentation| presentation.result_segments.first().map(|segment| segment.text.as_str())),
             Some("**render**: body")
         );
 
@@ -4736,7 +4780,7 @@ mod tests {
         assert_eq!(
             tool.presentation
                 .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
+                .and_then(|presentation| presentation.result_segments.first().map(|segment| segment.text.as_str())),
             None
         );
     }
@@ -4852,7 +4896,7 @@ mod tests {
         assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
         assert_eq!(presentation.content.as_deref(), Some("body"));
         assert_eq!(
-            presentation.result_markdown.as_deref(),
+            presentation.result_segments.first().map(|segment| segment.text.as_str()),
             Some("**render**: body")
         );
         let encoded = serde_json::to_string(&projected).expect("serialize child report");
@@ -5062,8 +5106,10 @@ mod tests {
         presentation.status = ToolPresentationStatus::Succeeded;
         presentation.revision = 1;
         presentation.set_result_display(Some(ToolResultDisplay {
-            markdown: "abcdefghij".to_string(),
-            max_lines: std::num::NonZeroU16::new(8),
+            segments: vec![ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "abcdefghij".to_string(),
+                max_lines: std::num::NonZeroU16::new(8),
+            }],
             header_suffix: Some("suffix".to_string()),
             failure_reason: None,
         }));
@@ -5096,8 +5142,13 @@ mod tests {
                 .expect("clipped presentation");
         assert!(changed);
         assert!(clipped.truncated);
-        assert_eq!(clipped.result_markdown.as_deref(), Some("abcd"));
-        assert_eq!(clipped.result_max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(
+            clipped.result_segments.as_slice(),
+            &[ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "abcd".to_string(),
+                max_lines: std::num::NonZeroU16::new(8),
+            }]
+        );
         assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
         assert_eq!(clipped.target.as_deref(), Some("compact target"));
         assert!(clipped.hook_rewritten);
@@ -5105,8 +5156,7 @@ mod tests {
         let (suffix_only, changed) = bounded_presentation(&presentation, false, base, None)
             .expect("suffix-only presentation");
         assert!(changed);
-        assert_eq!(suffix_only.result_markdown, None);
-        assert_eq!(suffix_only.result_max_lines, None);
+        assert!(suffix_only.result_segments.is_empty());
         assert_eq!(suffix_only.result_header_suffix.as_deref(), Some("suffix"));
         assert_eq!(suffix_only.target.as_deref(), Some("compact target"));
         assert!(suffix_only.hook_rewritten);
@@ -5114,8 +5164,7 @@ mod tests {
         let (reference, _) =
             bounded_presentation(&presentation, true, base.saturating_add(64), None)
                 .expect("reference presentation");
-        assert_eq!(reference.result_markdown, None);
-        assert_eq!(reference.result_max_lines, None);
+        assert!(reference.result_segments.is_empty());
         assert_eq!(reference.result_header_suffix, None);
         assert_eq!(reference.target.as_deref(), Some("compact target"));
         assert!(reference.hook_rewritten);
@@ -5137,23 +5186,33 @@ mod tests {
             .presentation
             .as_mut()
             .expect("presentation")
-            .result_markdown
-            .take()
-            .expect("result markdown");
+            .result_segments
+            .pop()
+            .expect("result segment")
+            .text;
         let base = message_size(&message);
         message
             .presentation
             .as_mut()
             .expect("presentation")
-            .result_markdown = Some(markdown.clone());
+            .result_segments
+            .push(ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: markdown.clone(),
+                max_lines: std::num::NonZeroU16::new(8),
+            });
         assert!(clip_projected_markdown(
             &mut message,
             base.saturating_add(3)
         ));
         let clipped = message.presentation.as_ref().expect("presentation");
         assert!(clipped.truncated);
-        assert_eq!(clipped.result_markdown.as_deref(), Some("abc"));
-        assert_eq!(clipped.result_max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(
+            clipped.result_segments.as_slice(),
+            &[ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown, text: "abc".to_string(),
+                max_lines: std::num::NonZeroU16::new(8),
+            }]
+        );
         assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
         assert_eq!(clipped.target.as_deref(), Some("compact target"));
 
@@ -5167,20 +5226,136 @@ mod tests {
         };
         let base = {
             let presentation = suffix_only.presentation.as_mut().expect("presentation");
-            presentation.result_markdown.take();
+            presentation.result_segments.clear();
             message_size(&suffix_only)
         };
         suffix_only
             .presentation
             .as_mut()
             .expect("presentation")
-            .result_markdown = Some(markdown);
+            .result_segments
+            .push(ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: markdown,
+                max_lines: std::num::NonZeroU16::new(8),
+            });
         assert!(clip_projected_markdown(&mut suffix_only, base));
         let clipped = suffix_only.presentation.as_ref().expect("presentation");
         assert!(clipped.truncated);
-        assert_eq!(clipped.result_markdown, None);
-        assert_eq!(clipped.result_max_lines, None);
+        assert!(clipped.result_segments.is_empty());
         assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
         assert_eq!(clipped.target.as_deref(), Some("compact target"));
+    }
+
+    #[test]
+    fn bounded_child_presentation_preserves_segment_boundaries() {
+        let mut presentation = hinted_presentation();
+        presentation.set_result_display(Some(ToolResultDisplay {
+            segments: vec![
+                ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: "first".to_string(),
+                    max_lines: std::num::NonZeroU16::new(4),
+                },
+                ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: "second-part".to_string(),
+                    max_lines: std::num::NonZeroU16::new(6),
+                },
+            ],
+            header_suffix: None,
+            failure_reason: None,
+        }));
+        let mut bare = presentation.clone();
+        bare.result_segments.clear();
+        let base = tool_presentation_base_size(&bare);
+
+        let full_budget = base + "first".len() + "second-part".len();
+        let (full, changed) = bounded_presentation(&presentation, false, full_budget, None)
+            .expect("full multi-segment presentation");
+        assert!(!changed);
+        assert_eq!(full.result_segments, presentation.result_segments);
+
+        let (clipped, changed) = bounded_presentation(&presentation, false, base + 8, None)
+            .expect("clipped multi-segment presentation");
+        assert!(changed);
+        assert!(clipped.truncated);
+        assert_eq!(
+            clipped.result_segments.as_slice(),
+            &[
+                ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: "first".to_string(),
+                    max_lines: std::num::NonZeroU16::new(4),
+                },
+                ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: "sec".to_string(),
+                    max_lines: std::num::NonZeroU16::new(6),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn child_clips_preserve_plain_and_markdown_segment_formats() {
+        use rcode_protocol::TextFormat;
+
+        let segments = vec![
+            ToolResultSegment {
+                format: TextFormat::Plain,
+                text: "plain-body".to_string(),
+                max_lines: std::num::NonZeroU16::new(2),
+            },
+            ToolResultSegment {
+                format: TextFormat::Markdown,
+                text: "**bold-body**".to_string(),
+                max_lines: None,
+            },
+        ];
+        let mut presentation = hinted_presentation();
+        presentation.result_segments = segments.clone();
+        presentation.result_header_suffix = None;
+        let mut bare = presentation.clone();
+        bare.result_segments.clear();
+        let base = tool_presentation_base_size(&bare);
+        let budget = base + "plain-body".len() + "**bo".len();
+        let expected = vec![
+            segments[0].clone(),
+            ToolResultSegment {
+                format: TextFormat::Markdown,
+                text: "**bo".to_string(),
+                max_lines: None,
+            },
+        ];
+
+        let (clipped, changed) = bounded_presentation(&presentation, false, budget, None)
+            .expect("clipped mixed-format presentation");
+        assert!(changed);
+        assert_eq!(clipped.result_segments, expected);
+
+        let mut message = SubagentMessage {
+            role: Role::Tool,
+            content: String::new(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(presentation),
+        };
+        message
+            .presentation
+            .as_mut()
+            .expect("presentation")
+            .result_segments
+            .clear();
+        let message_base = message_size(&message);
+        message
+            .presentation
+            .as_mut()
+            .expect("presentation")
+            .result_segments = segments;
+        assert!(clip_projected_markdown(
+            &mut message,
+            message_base + "plain-body".len() + "**bo".len()
+        ));
+        let projected = message.presentation.expect("clipped presentation");
+        assert!(projected.truncated);
+        assert_eq!(projected.result_segments, expected);
     }
 }

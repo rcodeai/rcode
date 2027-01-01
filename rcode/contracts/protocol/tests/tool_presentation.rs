@@ -117,8 +117,8 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert!(initial_json.get("duration_ms").is_none());
     assert!(initial_json.get("turn_interval").is_none());
     assert!(initial_json.get("preview").is_none());
+    assert!(initial_json.get("result_segments").is_none());
     assert!(initial_json.get("result_markdown").is_none());
-    assert!(initial_json.get("result_max_lines").is_none());
     assert!(initial_json.get("result_header_suffix").is_none());
     assert!(initial_json.get("hook_rewritten").is_none());
     assert!(initial_json.get("consumed_report_execution_ids").is_none());
@@ -165,8 +165,16 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
             max_lines: 3,
             kind: ToolPreviewKind::Thinking,
         }),
-        result_markdown: Some("**done**".to_string()),
-        result_max_lines: NonZeroU16::new(8),
+        result_segments: vec![
+            ToolResultSegment {
+                format: TextFormat::Markdown, text: "**done**".to_string(),
+                max_lines: NonZeroU16::new(8),
+            },
+            ToolResultSegment {
+                format: TextFormat::Markdown, text: "second block".to_string(),
+                max_lines: None,
+            },
+        ],
         result_header_suffix: Some("12 lines".to_string()),
         hook_rewritten: true,
     };
@@ -199,8 +207,15 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
             "kind": "thinking"
         })
     );
-    assert_eq!(encoded_value["result_markdown"], json!("**done**"));
-    assert_eq!(encoded_value["result_max_lines"], json!(8));
+    assert_eq!(
+        encoded_value["result_segments"],
+        json!([
+            {"format": "markdown", "text": "**done**", "max_lines": 8},
+            {"format": "markdown", "text": "second block"}
+        ])
+    );
+    assert!(encoded_value.get("result_markdown").is_none());
+    assert!(encoded_value.get("result_max_lines").is_none());
     assert_eq!(encoded_value["result_header_suffix"], json!("12 lines"));
     assert_eq!(encoded_value["hook_rewritten"], json!(true));
     let legacy_without_display_fields: ToolPresentation =
@@ -210,8 +225,9 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
                 .as_object_mut()
                 .expect("presentation JSON object");
             object.remove("preview");
-            object.remove("result_markdown");
-            object.remove("result_max_lines");
+            object.remove("result_segments");
+            object.insert("result_markdown".to_string(), json!("legacy singular"));
+            object.insert("result_max_lines".to_string(), json!(4));
             object.remove("result_header_suffix");
             object.remove("hook_rewritten");
             object.remove("consumed_report_execution_ids");
@@ -221,8 +237,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         .expect("legacy presentation without display fields deserializes");
     assert_eq!(legacy_without_display_fields.target, None);
     assert_eq!(legacy_without_display_fields.preview, None);
-    assert_eq!(legacy_without_display_fields.result_markdown, None);
-    assert_eq!(legacy_without_display_fields.result_max_lines, None);
+    assert!(legacy_without_display_fields.result_segments.is_empty());
     assert_eq!(legacy_without_display_fields.result_header_suffix, None);
     assert!(!legacy_without_display_fields.hook_rewritten);
     assert!(legacy_without_display_fields
@@ -1781,11 +1796,18 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
         )
         .is_err());
     }
+    let legacy_at_end = ToolPresentation::history_detail(
+        &session, &messages, legacy_id, 13, 4,
+    )
+    .expect("legacy detail offset at content end")
+    .expect("legacy row found at content end");
+    assert_eq!(legacy_at_end.presentation.content.as_deref(), Some(""));
+    assert_eq!(legacy_at_end.next_offset_chars, None);
     assert!(ToolPresentation::history_detail(
         &session,
         &messages,
         legacy_id,
-        13,
+        14,
         4,
     )
     .is_err());
@@ -2070,7 +2092,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     assert_eq!(sealed.content, None);
     assert_eq!(sealed.target.as_deref(), Some("hidden/body.txt:10-"));
     assert!(!sealed.truncated);
-    assert_eq!(sealed.result_markdown, None);
+    assert!(sealed.result_segments.is_empty());
     assert_eq!(sealed.preview, None);
     assert_eq!(owner.finish(ToolPresentationStatus::Failed, Some(&ack_result)), None);
 
@@ -2113,15 +2135,15 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     assert_eq!(history[0].status, ToolPresentationStatus::Backgrounded);
     assert_eq!(history[0].target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(history[0].content, None);
-    assert_eq!(history[0].result_markdown, None);
+    assert!(history[0].result_segments.is_empty());
     let summaries = ToolPresentation::history_summaries(&session, &messages);
     assert_eq!(summaries[0].target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(summaries[0].content, None);
-    assert_eq!(summaries[0].result_markdown, None);
+    assert!(summaries[0].result_segments.is_empty());
     let page = tool_presentation_page(&history, None, 10).expect("backgrounded page");
     assert_eq!(page.items[0].target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(page.items[0].content, None);
-    assert_eq!(page.items[0].result_markdown, None);
+    assert!(page.items[0].result_segments.is_empty());
     let detail = ToolPresentation::history_detail(
         &session,
         &messages,
@@ -2133,7 +2155,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     .expect("backgrounded row");
     assert_eq!(detail.presentation.target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(detail.presentation.content, None);
-    assert_eq!(detail.presentation.result_markdown, None);
+    assert!(detail.presentation.result_segments.is_empty());
     assert!(ToolPresentation::history_detail(
         &session,
         &messages,
@@ -2151,7 +2173,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     assert_eq!(child_presentation.status, ToolPresentationStatus::Backgrounded);
     assert_eq!(child_presentation.target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(child_presentation.content, None);
-    assert_eq!(child_presentation.result_markdown, None);
+    assert!(child_presentation.result_segments.is_empty());
 
     let mut newer = history[0].clone();
     newer.revision += 1;
@@ -2274,11 +2296,19 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
 fn tool_result_display_serde_and_sanitation_contract() {
     assert_eq!(
         serde_json::to_value(ToolResultDisplay::default()).expect("serialize default display"),
-        json!({"markdown": ""})
+        json!({})
     );
     let display = ToolResultDisplay {
-        markdown: "**md**".to_string(),
-        max_lines: NonZeroU16::new(8),
+        segments: vec![
+            ToolResultSegment {
+                format: TextFormat::Markdown, text: "**md**".to_string(),
+                max_lines: NonZeroU16::new(8),
+            },
+            ToolResultSegment {
+                format: TextFormat::Markdown, text: "plain".to_string(),
+                max_lines: None,
+            },
+        ],
         header_suffix: Some("8 lines".to_string()),
         failure_reason: Some("disk write failed".to_string()),
     };
@@ -2286,8 +2316,10 @@ fn tool_result_display_serde_and_sanitation_contract() {
     assert_eq!(
         encoded,
         json!({
-            "markdown": "**md**",
-            "max_lines": 8,
+            "segments": [
+                {"format": "markdown", "text": "**md**", "max_lines": 8},
+                {"format": "markdown", "text": "plain"}
+            ],
             "header_suffix": "8 lines",
             "failure_reason": "disk write failed"
         })
@@ -2296,23 +2328,63 @@ fn tool_result_display_serde_and_sanitation_contract() {
         serde_json::from_value::<ToolResultDisplay>(encoded).expect("decode display"),
         display
     );
-    let legacy: ToolResultDisplay =
-        serde_json::from_value(json!({"markdown": "legacy"})).expect("decode legacy display");
-    assert_eq!(legacy.max_lines, None);
-    assert_eq!(legacy.header_suffix, None);
+    let segment_roundtrip: ToolResultSegment = serde_json::from_value(
+        serde_json::to_value(&display.segments[0]).expect("encode segment"),
+    )
+    .expect("decode segment");
+    assert_eq!(segment_roundtrip, display.segments[0]);
+
+    let legacy: ToolResultDisplay = serde_json::from_value(json!({
+        "markdown": "legacy singular",
+        "max_lines": 3,
+        "header_suffix": "kept suffix"
+    }))
+    .expect("decode legacy display");
+    assert!(legacy.segments.is_empty());
+    assert_eq!(legacy.header_suffix.as_deref(), Some("kept suffix"));
     assert_eq!(legacy.failure_reason, None);
+
+    let plain_segment = ToolResultSegment {
+        format: TextFormat::Plain,
+        text: "plain **body**".to_string(),
+        max_lines: NonZeroU16::new(4),
+    };
+    let plain_json = serde_json::to_value(&plain_segment).expect("serialize plain segment");
+    assert_eq!(
+        plain_json,
+        json!({"format": "plain", "text": "plain **body**", "max_lines": 4})
+    );
+    assert!(plain_json.get("markdown").is_none());
+    assert_eq!(
+        serde_json::from_value::<ToolResultSegment>(plain_json).unwrap(),
+        plain_segment
+    );
+    assert!(serde_json::from_value::<ToolResultSegment>(
+        json!({"markdown": "legacy body", "max_lines": 4})
+    )
+    .is_err());
+    let mut plain_presentation =
+        running_root(&tool_call("call-plain-display", "read_file"), "exec-plain-display");
+    plain_presentation.set_result_display(Some(ToolResultDisplay {
+        segments: vec![plain_segment.clone()],
+        header_suffix: None,
+        failure_reason: None,
+    }));
+    assert_eq!(plain_presentation.result_segments, vec![plain_segment]);
+    assert_eq!(plain_presentation.result_segments[0].format, TextFormat::Plain);
 
     let call = tool_call("call-display", "read_file");
     let mut presentation = running_root(&call, "exec-display");
     presentation.status = ToolPresentationStatus::Succeeded;
     presentation.set_result_display(Some(ToolResultDisplay {
-        markdown: "  \n".to_string(),
-        max_lines: NonZeroU16::new(8),
+        segments: vec![ToolResultSegment {
+            format: TextFormat::Markdown, text: "  \n".to_string(),
+            max_lines: NonZeroU16::new(8),
+        }],
         header_suffix: Some("line\t1\nline 2".to_string()),
         failure_reason: None,
     }));
-    assert_eq!(presentation.result_markdown, None);
-    assert_eq!(presentation.result_max_lines, None);
+    assert!(presentation.result_segments.is_empty());
     assert_eq!(
         presentation.result_header_suffix.as_deref(),
         Some("line 1 line 2")
@@ -2323,29 +2395,47 @@ fn tool_result_display_serde_and_sanitation_contract() {
         .collect::<Vec<_>>()
         .join("\n");
     presentation.set_result_display(Some(ToolResultDisplay::markdown(long_lines.clone())));
-    assert_eq!(presentation.result_markdown.as_deref(), Some(long_lines.as_str()));
-    assert_eq!(presentation.result_max_lines, None);
+    assert_eq!(presentation.result_segments.len(), 1);
+    assert_eq!(presentation.result_segments[0].text, long_lines);
+    assert_eq!(presentation.result_segments[0].max_lines, None);
     assert_eq!(presentation.result_header_suffix, None);
     assert_eq!(
-        presentation.result_markdown.as_deref().unwrap().lines().count(),
+        presentation.result_segments[0].text.lines().count(),
         400,
         "advisory hints never truncate server-side"
     );
+    let page = tool_presentation_page(std::slice::from_ref(&presentation), None, 10)
+        .expect("summary page");
+    assert!(page.items[0].result_segments.is_empty());
+    let page_json = serde_json::to_value(&page.items[0]).expect("serialize summary row");
+    assert!(page_json.get("result_segments").is_none());
+    assert!(page_json.get("result_markdown").is_none());
 
     let huge = format!("{}TAIL-SENTINEL", "é".repeat(70_000));
     presentation.set_result_display(Some(ToolResultDisplay {
-        markdown: huge,
-        max_lines: NonZeroU16::new(8),
+        segments: vec![
+            ToolResultSegment {
+                format: TextFormat::Markdown,
+                text: huge.clone(),
+                max_lines: NonZeroU16::new(8),
+            },
+            ToolResultSegment {
+                format: TextFormat::Markdown,
+                text: huge,
+                max_lines: Some(NonZeroU16::new(2).unwrap()),
+            },
+        ],
         header_suffix: Some(format!("{}TAIL", "é".repeat(300))),
         failure_reason: None,
     }));
-    let markdown = presentation
-        .result_markdown
-        .as_deref()
-        .expect("bounded Markdown");
-    assert!(markdown.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
-    assert!(!markdown.contains("TAIL-SENTINEL"));
-    assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(presentation.result_segments.len(), 2);
+    for segment in &presentation.result_segments {
+        assert_eq!(segment.text.chars().count(), 65_535);
+        assert!(segment.text.ends_with("[truncated]"));
+        assert!(!segment.text.contains("TAIL-SENTINEL"));
+    }
+    assert_eq!(presentation.result_segments[0].max_lines, NonZeroU16::new(8));
+    assert_eq!(presentation.result_segments[1].max_lines, NonZeroU16::new(2));
     let suffix = presentation
         .result_header_suffix
         .as_deref()
@@ -2379,7 +2469,7 @@ fn handle_hook_rewritten_propagates_to_metadata_and_backgrounded_provenance() {
     assert_eq!(metadata.get("hook_rewritten"), Some(&json!(true)));
     let summaries = ToolPresentation::history_summaries(&session_id(), &[message]);
     assert!(summaries[0].hook_rewritten);
-    assert_eq!(summaries[0].result_max_lines, None);
+    assert!(summaries[0].result_segments.is_empty());
     assert_eq!(summaries[0].result_header_suffix, None);
 
     let bg_owner = ToolPresentationOwner::new(running_root(&call, "exec-bg-rewrite"));
@@ -2467,10 +2557,7 @@ fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
     let finished = live_owner
         .finish(ToolPresentationStatus::Succeeded, Some(&live_result))
         .expect("live seal");
-    assert_eq!(
-        finished.result_markdown.as_deref(),
-        Some("md:call-live-rewrite:true")
-    );
+    assert_eq!(finished.result_segments[0].text, "md:call-live-rewrite:true");
     assert_eq!(
         *observed.lock().unwrap(),
         vec![("live".to_string(), true)]
@@ -2485,7 +2572,7 @@ fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
     ];
     let replayed = ToolPresentation::history_results(&session, &replay_messages, &registry);
     assert_eq!(
-        replayed.get(&1).map(|display| display.markdown.as_str()),
+        replayed.get(&1).map(|display| display.segments[0].text.as_str()),
         Some("md:call-live-rewrite:true")
     );
     assert_eq!(
@@ -2508,7 +2595,7 @@ fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
     ];
     let legacy = ToolPresentation::history_results(&session, &legacy_messages, &registry);
     assert_eq!(
-        legacy.get(&1).map(|display| display.markdown.as_str()),
+        legacy.get(&1).map(|display| display.segments[0].text.as_str()),
         Some("md:call-legacy-rewrite:false")
     );
     assert_eq!(
@@ -2590,7 +2677,7 @@ fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
     ];
     let rendered = ToolPresentation::history_results(&session, &report_messages, &registry);
     assert_eq!(
-        rendered.get(&2).map(|display| display.markdown.as_str()),
+        rendered.get(&2).map(|display| display.segments[0].text.as_str()),
         Some("md:call-bg-rewrite:true")
     );
     assert_eq!(
@@ -2636,8 +2723,10 @@ impl Tool for FailureProbeTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         Some(ToolResultDisplay {
-            markdown: "**detail body**".to_string(),
-            max_lines: NonZeroU16::new(8),
+            segments: vec![ToolResultSegment {
+                format: TextFormat::Markdown, text: "**detail body**".to_string(),
+                max_lines: NonZeroU16::new(8),
+            }],
             header_suffix: Some("frame suffix".to_string()),
             failure_reason: self.reason.clone(),
         })
@@ -2680,8 +2769,7 @@ impl Tool for ReasonOnlyProbeTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         Some(ToolResultDisplay {
-            markdown: String::new(),
-            max_lines: NonZeroU16::new(8),
+            segments: Vec::new(),
             header_suffix: None,
             failure_reason: Some(self.reason.clone()),
         })
@@ -2970,8 +3058,7 @@ fn reason_only_direct_display_is_retained_sanitized_and_replayed() {
         .finish(ToolPresentationStatus::Failed, Some(&result))
         .expect("reason-only failure seals");
     assert_eq!(finished.summary, "only reason");
-    assert_eq!(finished.result_markdown, None);
-    assert_eq!(finished.result_max_lines, None);
+    assert!(finished.result_segments.is_empty());
     assert_eq!(finished.result_header_suffix, None);
 
     let mut message = DialogMessage::tool_result(&result, 22);
@@ -2982,8 +3069,7 @@ fn reason_only_direct_display_is_retained_sanitized_and_replayed() {
     ];
     let replayed = ToolPresentation::history_results(&session, &messages, &registry);
     let display = replayed.get(&1).expect("reason-only display replayed");
-    assert_eq!(display.markdown, "");
-    assert_eq!(display.max_lines, None);
+    assert!(display.segments.is_empty());
     assert_eq!(display.header_suffix, None);
     assert_eq!(display.failure_reason.as_deref(), Some("only reason"));
     assert_eq!(

@@ -851,8 +851,10 @@ mod tests {
             _hook_rewritten: bool,
         ) -> Option<ToolResultDisplay> {
             Some(ToolResultDisplay {
-                markdown: "useful confirmed body".to_string(),
-                max_lines: None,
+                segments: vec![rcode_protocol::ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown, text: "useful confirmed body".to_string(),
+                    max_lines: None,
+                }],
                 header_suffix: None,
                 failure_reason: Some("provider failure reason".to_string()),
             })

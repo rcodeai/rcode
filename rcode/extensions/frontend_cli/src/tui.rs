@@ -3482,9 +3482,9 @@ struct StreamCursor {
 }
 
 struct ToolResultCache {
-    source: String,
+    source: Vec<rcode_protocol::ToolResultSegment>,
     highlight: bool,
-    rendered: markdown::RenderedBlock,
+    rendered: Vec<markdown::RenderedBlock>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -3495,7 +3495,6 @@ struct ToolLayoutKey {
     show_tool_output: bool,
     show_thinking: bool,
     tool_result_mode: ToolResultMode,
-    result_max_lines: Option<u16>,
     settled: bool,
     rewritten: bool,
     epoch: u64,
@@ -3866,8 +3865,7 @@ fn invalidate_tool_layout(state: &mut ToolExecutionState) {
 fn strip_tool_display_payloads(presentation: &mut ToolPresentation) {
     presentation.content = None;
     presentation.preview = None;
-    presentation.result_markdown = None;
-    presentation.result_max_lines = None;
+    presentation.result_segments.clear();
     presentation.result_header_suffix = None;
 }
 
@@ -3882,43 +3880,65 @@ fn release_trimmed_tool_payloads(state: &mut ToolExecutionState) {
 }
 
 fn refresh_tool_result_cache(state: &mut ToolExecutionState, highlight: bool) -> bool {
-    let source = (state.presentation.mode != ToolPresentationMode::Reference)
-        .then_some(state.presentation.result_markdown.as_deref())
-        .flatten()
-        .filter(|source| !source.trim().is_empty());
-    let Some(source) = source else {
+    let sources: Vec<rcode_protocol::ToolResultSegment> =
+        if state.presentation.mode == ToolPresentationMode::Reference {
+            Vec::new()
+        } else {
+            state
+                .presentation
+                .result_segments
+                .iter()
+                .filter(|segment| !segment.text.trim().is_empty())
+                .cloned()
+                .collect()
+        };
+    if sources.is_empty() {
         let changed = state.result.take().is_some();
         if changed {
             invalidate_tool_layout(state);
         }
         return changed;
-    };
+    }
     if let Some(cache) = &state.result {
-        if cache.highlight == highlight && cache.source == source {
+        if cache.highlight == highlight && cache.source == sources {
             return false;
         }
     }
-    let lines = source.lines().collect::<Vec<_>>();
-    let rendered = markdown::render_block(
-        &lines,
-        LineKind::Text.style(),
-        &markdown::Carry::default(),
-        highlight,
-    );
-    let changed = if rendered.rows.is_empty() {
-        state.result.take().is_some()
-    } else {
-        state.result = Some(ToolResultCache {
-            source: source.to_string(),
-            highlight,
-            rendered,
-        });
-        true
-    };
-    if changed {
-        invalidate_tool_layout(state);
+    let mut pairs = Vec::new();
+    for segment in sources {
+        let rendered = match segment.format {
+            rcode_protocol::TextFormat::Markdown => {
+                let lines = segment.text.lines().collect::<Vec<_>>();
+                markdown::render_block(
+                    &lines,
+                    LineKind::Text.style(),
+                    &markdown::Carry::default(),
+                    highlight,
+                )
+            }
+            rcode_protocol::TextFormat::Plain => {
+                markdown::plain_block(&segment.text, LineKind::Text.style())
+            }
+        };
+        if !rendered.rows.is_empty() {
+            pairs.push((segment, rendered));
+        }
     }
-    changed
+    if pairs.is_empty() {
+        let changed = state.result.take().is_some();
+        if changed {
+            invalidate_tool_layout(state);
+        }
+        return changed;
+    }
+    let (source, rendered): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    state.result = Some(ToolResultCache {
+        source,
+        highlight,
+        rendered,
+    });
+    invalidate_tool_layout(state);
+    true
 }
 
 fn refresh_streams_tool_highlight(streams: &mut TranscriptStreams, highlight: bool) {
@@ -8234,8 +8254,7 @@ impl TuiModel {
             let mut summary = presentation.clone();
             summary.content = None;
             summary.preview = None;
-            summary.result_markdown = None;
-            summary.result_max_lines = None;
+            summary.result_segments.clear();
             summary.result_header_suffix = None;
             if let Some(existing) = rows
                 .iter_mut()
@@ -10694,10 +10713,6 @@ impl TuiModel {
                     show_tool_output: self.show_tool_output,
                     show_thinking: self.show_thinking,
                     tool_result_mode: self.tool_result_mode,
-                    result_max_lines: state
-                        .presentation
-                        .result_max_lines
-                        .map(|value| value.get()),
                     settled: state.presentation.status != ToolPresentationStatus::Running,
                     rewritten: state.presentation.hook_rewritten,
                     epoch: state.layout_epoch,
@@ -10718,30 +10733,35 @@ impl TuiModel {
                         } else {
                             None
                         };
-                        let result = if self.show_tool_output {
-                            state.result.as_ref().map(|cache| &cache.rendered)
-                        } else {
-                            None
-                        };
+                        let bodies: Vec<tool_render::ToolResultSegmentBody<'_>> =
+                            if self.show_tool_output {
+                                state.result.as_ref().map_or_else(Vec::new, |cache| {
+                                    cache
+                                        .rendered
+                                        .iter()
+                                        .zip(cache.source.iter())
+                                        .map(|(rendered, segment)| tool_render::ToolResultSegmentBody {
+                                            max_lines: segment.max_lines.map(|value| value.get()),
+                                            rendered,
+                                        })
+                                        .collect()
+                                })
+                            } else {
+                                Vec::new()
+                            };
                         let failure_reason = (state.presentation.status
                             == ToolPresentationStatus::Failed)
                             .then(|| crate::display::tool_display_summary(&state.presentation))
                             .flatten();
                         let suppress_failure_summary = failure_reason.as_deref().is_some_and(
                             |reason| {
-                                result.is_some_and(|rendered| {
-                                    tool_render::result_body_shows_reason(
-                                        rendered,
-                                        self.tool_result_mode,
-                                        state
-                                            .presentation
-                                            .result_max_lines
-                                            .map(|value| value.get()),
-                                        layout,
-                                        self.highlight,
-                                        reason,
-                                    )
-                                })
+                                tool_render::result_body_shows_reason(
+                                    &bodies,
+                                    self.tool_result_mode,
+                                    layout,
+                                    self.highlight,
+                                    reason,
+                                )
                             },
                         );
                         let summaryless_header = suppress_failure_summary.then(|| {
@@ -10767,12 +10787,8 @@ impl TuiModel {
                             header,
                             preview,
                             tool_render::ToolRenderProjection {
-                                result,
+                                results: &bodies,
                                 result_mode: self.tool_result_mode,
-                                result_max_lines: state
-                                    .presentation
-                                    .result_max_lines
-                                    .map(|value| value.get()),
                                 settled: state.presentation.status
                                     != ToolPresentationStatus::Running,
                                 rewritten: state.presentation.hook_rewritten,
@@ -13479,8 +13495,7 @@ mod tests {
             parent_execution_id: None,
             content: content.map(str::to_string),
             preview: None,
-            result_markdown: None,
-            result_max_lines: None,
+            result_segments: Vec::new(),
             result_header_suffix: None,
             target: None,
             hook_rewritten: false,
@@ -17460,7 +17475,7 @@ mod tests {
 
         presentation.revision = 2;
         presentation.preview = None;
-        presentation.result_markdown = Some("**final result** body".to_string());
+        presentation.result_segments = vec![seg("**final result** body")];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let visible = transcript_text(&model, 80).join("\n");
         assert!(visible.contains("final result body"));
@@ -17480,6 +17495,14 @@ mod tests {
         assert!(hidden_result.contains("⠋ Read file · read · running"));
         assert!(!hidden_result.contains("final result body"));
         assert!(!hidden_result.contains("raw tool output"));
+    }
+
+    fn seg(text: impl Into<String>) -> rcode_protocol::ToolResultSegment {
+        rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown,
+            text: text.into(),
+            max_lines: None,
+        }
     }
 
     fn long_code_result_markdown(lines: usize) -> String {
@@ -17508,8 +17531,11 @@ mod tests {
             ToolPresentationStatus::Running,
             None,
         );
-        presentation.result_markdown = Some(long_code_result_markdown(16));
-        presentation.result_max_lines = std::num::NonZeroU16::new(2);
+        presentation.result_segments = vec![rcode_protocol::ToolResultSegment {
+            format: rcode_protocol::TextFormat::Markdown,
+            text: long_code_result_markdown(16),
+            max_lines: std::num::NonZeroU16::new(2),
+        }];
         presentation.result_header_suffix = Some("16 lines".to_string());
         presentation.hook_rewritten = true;
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
@@ -17558,7 +17584,7 @@ mod tests {
         assert!(model.set_tool_result_mode(ToolResultMode::Brief));
         presentation.revision += 1;
         presentation.status = ToolPresentationStatus::Succeeded;
-        presentation.result_max_lines = std::num::NonZeroU16::new(1);
+        presentation.result_segments[0].max_lines = std::num::NonZeroU16::new(1);
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let narrow_rows = transcript_text(&model, 12);
         for row in &narrow_rows {
@@ -17579,6 +17605,346 @@ mod tests {
         assert!(cap_one_wide.contains("..."), "{cap_one_wide}");
         assert!(!cap_one_wide.contains("line 00"), "{cap_one_wide}");
         assert!(cap_one_wide.contains("16 lines"), "{cap_one_wide}");
+    }
+
+    fn test_backend_frame_lines(model: &mut TuiModel, width: u16, height: u16) -> Vec<String> {
+        let buffer = render_transcript_buffer(model, width, height);
+        (0..buffer.area.height)
+            .map(|y| content_row_text(&buffer, y))
+            .filter(|row| !row.trim().is_empty())
+            .collect()
+    }
+
+    fn fenced_block(lines: &str) -> String {
+        format!("```\n{lines}\n```")
+    }
+
+    fn frame_rows_only(rows: &[String]) -> Vec<String> {
+        let start = rows.iter().position(|row| row.starts_with('┌')).expect("frame top");
+        let end = rows.iter().rposition(|row| row.starts_with('└')).expect("frame bottom");
+        rows[start..=end].to_vec()
+    }
+
+    #[test]
+    fn tool_result_segments_render_distinct_formats_test_backend() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        config.tool_result_mode = ToolResultMode::Full;
+        let session = SessionId::new("segment-formats");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-segment-formats",
+            "call-segment-formats",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        presentation.result_segments = vec![
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Plain,
+                text: "**PLAIN-SEG** # literal\u{1b}[2J".to_string(),
+                max_lines: None,
+            },
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: "**MD-SEG-BOLD** rest".to_string(),
+                max_lines: None,
+            },
+        ];
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let rows = test_backend_frame_lines(&mut model, 100, 40);
+        let joined = rows.join("\n");
+        assert!(joined.contains("**PLAIN-SEG** # literal\\u{1b}[2J"), "{joined}");
+        assert!(joined.contains("MD-SEG-BOLD rest"), "{joined}");
+        assert!(!joined.contains("**MD-SEG-BOLD**"), "{joined}");
+        assert!(!joined.contains('\u{1b}'), "{joined}");
+
+        let buffer = render_transcript_buffer(&mut model, 100, 40);
+        for (token, expected_bold) in [("PLAIN-SEG", false), ("MD-SEG-BOLD", true)] {
+            let mut checked = false;
+            for y in 0..buffer.area.height {
+                let raw = buffer_row_text(&buffer, y);
+                if let Some(pos) = raw.find(token) {
+                    let x = str_display_width(&raw[..pos]) as u16 + (token.len() / 2) as u16;
+                    let cell = buffer.cell((x, y)).expect("segment token cell");
+                    assert_eq!(
+                        cell.modifier.contains(Modifier::BOLD),
+                        expected_bold,
+                        "segment {token} bold style mismatch"
+                    );
+                    checked = true;
+                    break;
+                }
+            }
+            assert!(checked, "token {token} rendered");
+        }
+    }
+
+    #[test]
+    fn tool_result_segment_wire_roundtrip_and_plain_detail_label() {
+        use rcode_protocol::{TextFormat, ToolResultSegment};
+        for (format, wire) in [(TextFormat::Plain, "plain"), (TextFormat::Markdown, "markdown")] {
+            let segment = ToolResultSegment {
+                format,
+                text: "**body**".to_string(),
+                max_lines: None,
+            };
+            let value = serde_json::to_value(&segment).expect("segment serializes");
+            assert_eq!(value["format"], serde_json::Value::String(wire.into()));
+            assert_eq!(value["text"], serde_json::Value::String("**body**".into()));
+            assert!(value.get("markdown").is_none(), "{value}");
+            assert!(value.get("max_lines").is_none(), "{value}");
+            let decoded: ToolResultSegment =
+                serde_json::from_value(value).expect("segment roundtrips");
+            assert_eq!(decoded, segment);
+        }
+        let mut presentation = tool_presentation_snapshot(
+            &SessionId::new("plain-detail-session"),
+            "exec-plain-detail",
+            "call-plain-detail",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        presentation.result_segments = vec![
+            ToolResultSegment {
+                format: TextFormat::Plain,
+                text: "PLAIN-DETAIL-BODY".to_string(),
+                max_lines: None,
+            },
+            ToolResultSegment {
+                format: TextFormat::Markdown,
+                text: "**MD-DETAIL-BODY**".to_string(),
+                max_lines: None,
+            },
+        ];
+        let detail = rcode_protocol::ToolPresentationDetail {
+            presentation,
+            next_offset_chars: None,
+        };
+        let lines = crate::display::tool_detail_lines(&detail).join("\n");
+        assert!(lines.contains("result plain:\nPLAIN-DETAIL-BODY"), "{lines}");
+        assert!(lines.contains("result markdown:\n**MD-DETAIL-BODY**"), "{lines}");
+    }
+
+    #[test]
+    fn multi_segment_test_backend_dividers_and_independent_brief_budgets() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        config.tool_result_mode = ToolResultMode::Brief;
+        let session = SessionId::new("multi-seg-brief");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-multi-seg",
+            "call-multi-seg",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        presentation.result_segments = vec![
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: fenced_block("s0-0\ns0-1\ns0-2\ns0-3\ns0-4\ns0-5"),
+                max_lines: None,
+            },
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: fenced_block("s1-0\ns1-1\ns1-2\ns1-3"),
+                max_lines: std::num::NonZeroU16::new(2),
+            },
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: "seg2-only".to_string(),
+                max_lines: None,
+            },
+        ];
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+
+        let brief = test_backend_frame_lines(&mut model, 100, 60);
+        let frame = frame_rows_only(&brief);
+        assert!(frame[0].starts_with('┌') && frame.last().unwrap().starts_with('└'));
+        let dividers: Vec<usize> = frame
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.starts_with('├'))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(dividers.len(), 2, "{frame:?}");
+        // Top border is excluded: segment 1 keeps default 4 body rows (3 content + marker).
+        assert_eq!(dividers[0] - 1, 4, "{frame:?}");
+        assert!(frame[dividers[0] - 1].contains("toolresult full"), "{frame:?}");
+        assert!(!frame[..dividers[0]].iter().any(|row| row.contains("s0-3")));
+        // Second segment has its own 2-row hint (1 content + marker), unaffected by segment 1 overflow.
+        assert_eq!(dividers[1] - dividers[0] - 1, 2, "{frame:?}");
+        assert!(frame[dividers[0] + 1].contains("s1-0"));
+        assert!(frame[dividers[1] - 1].contains("toolresult full"), "{frame:?}");
+        assert!(!frame.iter().any(|row| row.contains("s1-1")));
+        // Third segment is short, so it renders without an omission marker; no divider after it.
+        assert_eq!(frame.len() - 1 - (dividers[1] + 1), 1, "{frame:?}");
+        assert!(frame[dividers[1] + 1].contains("seg2-only"));
+        assert!(!frame[dividers[1] + 1].contains("toolresult full"));
+        assert!(!frame[0].starts_with('├') && !frame[frame.len() - 1].starts_with('├'));
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Full));
+        let full = test_backend_frame_lines(&mut model, 100, 60);
+        let full_frame = frame_rows_only(&full);
+        assert!(full_frame.iter().filter(|r| r.starts_with('├')).count() == 2);
+        let full_joined = full_frame.join("\n");
+        for needle in ["s0-5", "s1-3", "seg2-only"] {
+            assert!(full_joined.contains(needle), "{full_joined}");
+        }
+        assert!(!full_joined.contains("toolresult full"));
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
+        let hidden = test_backend_frame_lines(&mut model, 100, 60).join("\n");
+        assert!(!hidden.contains('┌'), "{hidden}");
+        assert!(!hidden.contains("s0-0"), "{hidden}");
+
+        // Fewer than two rendered segments produce no divider at all.
+        let mut single_model = TuiModel::new(&config);
+        single_model.focus_session(Some(&session));
+        single_model.set_tool_result_mode(ToolResultMode::Full);
+        let mut single_pres = tool_presentation_snapshot(
+            &session,
+            "exec-single-seg",
+            "call-single-seg",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        single_pres.result_segments = vec![seg("only-body")];
+        assert!(single_model.write_tool_presentation(Some(&session), &single_pres, true));
+        let single = test_backend_frame_lines(&mut single_model, 100, 60);
+        let single_frame = frame_rows_only(&single);
+        assert!(single_frame.iter().all(|row| !row.starts_with('├')));
+        assert!(single_frame.iter().any(|row| row.contains("only-body")));
+    }
+
+    #[test]
+    fn shell_command_and_output_segments_match_live_and_replay_and_never_synthesize() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        config.tool_result_mode = ToolResultMode::Brief;
+        let session = SessionId::new("shell-segments");
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-shell-segments",
+            "call-shell-segments",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        presentation.name = "shell".to_string();
+        presentation.title = "shell".to_string();
+        let segments = vec![
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: "```bash\ncmd-0\ncmd-1\ncmd-2\ncmd-3\ncmd-4\n```".to_string(),
+                max_lines: std::num::NonZeroU16::new(4),
+            },
+            rcode_protocol::ToolResultSegment {
+                format: rcode_protocol::TextFormat::Markdown,
+                text: fenced_block("out-0\nout-1\nout-2\nout-3\nout-4\nout-5\nout-6\nout-7\nout-8\nout-9"),
+                max_lines: std::num::NonZeroU16::new(8),
+            },
+        ];
+        presentation.result_segments = segments.clone();
+
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session));
+        assert!(live.write_tool_presentation(Some(&session), &presentation, true));
+        let live_rows = test_backend_frame_lines(&mut live, 120, 60);
+        let live_frame = frame_rows_only(&live_rows);
+        let live_dividers = live_frame.iter().filter(|r| r.starts_with('├')).count();
+        assert_eq!(live_dividers, 1, "{live_frame:?}");
+        let live_text = live_frame.join("\n");
+        for needle in ["cmd-0", "cmd-2", "out-0", "out-6"] {
+            assert!(live_text.contains(needle), "missing {needle}: {live_text}");
+        }
+        assert!(!live_text.contains("cmd-3"), "command capped at 4 body rows: {live_text}");
+        assert!(!live_text.contains("out-7"), "output capped at 8 body rows: {live_text}");
+
+        // Replay reconstitutes the exact same ordered segments from ToolResultDisplay.
+        let mut tool_message = rcode_protocol::DialogMessage {
+            id: None,
+            role: rcode_protocol::Role::Tool,
+            content: "raw canonical shell output".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-shell-segments".to_string()),
+            timestamp_ms: 2,
+            extra: serde_json::Map::new(),
+        };
+        presentation.write_metadata(&mut tool_message);
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(
+            2,
+            rcode_protocol::ToolResultDisplay {
+                segments: segments.clone(),
+                header_suffix: None,
+                failure_reason: None,
+            },
+        );
+        let root_input = root_anchor(
+            &session,
+            &AgentId::new("tool-agent"),
+            &TurnId::new("tool-turn"),
+            "shell-replay-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "prompt", Some(root_input)),
+                replay_message(rcode_protocol::Role::Assistant, "answer", None),
+                tool_message,
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results,
+        };
+        let mut replayed = TuiModel::new(&config);
+        replayed.focus_session(Some(&session));
+        assert_eq!(replayed.seed_session_replay(&session, replay), vec!["shell-replay-record"]);
+        let replay_frame = frame_rows_only(&test_backend_frame_lines(&mut replayed, 120, 60));
+        assert_eq!(live_frame[1..], replay_frame[1..], "live and replay frames match");
+
+        // Without command provenance only the supplied output segment renders; TUI synthesizes nothing.
+        let mut output_only = presentation.clone();
+        output_only.execution_id = "exec-shell-output-only".to_string();
+        output_only.call_id = "call-shell-output-only".to_string();
+        output_only.result_segments = vec![segments[1].clone()];
+        let mut only_model = TuiModel::new(&config);
+        only_model.focus_session(Some(&session));
+        assert!(only_model.write_tool_presentation(Some(&session), &output_only, true));
+        let only_frame = frame_rows_only(&test_backend_frame_lines(&mut only_model, 120, 60));
+        assert!(only_frame.iter().all(|row| !row.starts_with('├')));
+        assert!(!only_frame.join("\n").contains("cmd-"));
+        assert!(only_frame.join("\n").contains("out-0"));
+
+        // Legacy payloads carrying only removed singular keys yield empty segments and no frame body.
+        let legacy: rcode_protocol::ToolResultDisplay = serde_json::from_value(serde_json::json!({
+            "markdown": "LEGACY-SINGULAR-BODY",
+            "max_lines": 4
+        }))
+        .expect("legacy display deserializes");
+        assert!(legacy.segments.is_empty());
+        let mut legacy_pres = presentation.clone();
+        legacy_pres.revision += 1;
+        legacy_pres.set_result_display(Some(legacy));
+        let mut legacy_model = TuiModel::new(&config);
+        legacy_model.focus_session(Some(&session));
+        assert!(legacy_model.write_tool_presentation(Some(&session), &legacy_pres, true));
+        let legacy_rows = test_backend_frame_lines(&mut legacy_model, 120, 60).join("\n");
+        assert!(!legacy_rows.contains("LEGACY-SINGULAR-BODY"), "{legacy_rows}");
+        assert!(!legacy_rows.contains('┌'), "{legacy_rows}");
     }
 
     #[test]
@@ -17610,7 +17976,7 @@ mod tests {
 
         presentation.revision = 2;
         presentation.status = ToolPresentationStatus::Succeeded;
-        presentation.result_markdown = Some("settled body".to_string());
+        presentation.result_segments = vec![seg("settled body")];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let settled = transcript_text(&model, 80).join("\n");
         assert!(!settled.contains("settled body"), "{settled}");
@@ -17634,7 +18000,7 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             None,
         );
-        presentation.result_markdown = Some(long_code_result_markdown(12));
+        presentation.result_segments = vec![seg(long_code_result_markdown(12))];
         assert!(model.write_tool_presentation(Some(&session_a), &presentation, true));
         let brief = transcript_text(&model, 80).join("\n");
         assert!(brief.contains("line 00"), "{brief}");
@@ -17659,7 +18025,7 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             None,
         );
-        global.result_markdown = Some(long_code_result_markdown(12));
+        global.result_segments = vec![seg(long_code_result_markdown(12))];
         assert!(model.write_tool_presentation(None, &global, true));
         let global_brief = transcript_text(&model, 80).join("\n");
         assert!(global_brief.contains("line 00"), "{global_brief}");
@@ -17708,8 +18074,11 @@ mod tests {
         tool_results.insert(
             2,
             rcode_protocol::ToolResultDisplay {
-                markdown: long_code_result_markdown(16),
-                max_lines: std::num::NonZeroU16::new(2),
+                segments: vec![rcode_protocol::ToolResultSegment {
+                    format: rcode_protocol::TextFormat::Markdown,
+                    text: long_code_result_markdown(16),
+                    max_lines: std::num::NonZeroU16::new(2),
+                }],
                 header_suffix: Some("16 lines".to_string()),
                 failure_reason: None,
             },
@@ -17898,10 +18267,9 @@ mod tests {
             ToolPresentationStatus::Running,
             Some("raw body must stay hidden"),
         );
-        running.result_markdown = Some(
-            "framed result with a long sentence that wraps across narrow widths cleanly"
-                .to_string(),
-        );
+        running.result_segments = vec![seg(
+            "framed result with a long sentence that wraps across narrow widths cleanly",
+        )];
         assert!(model.write_tool_presentation(Some(&session), &running, true));
         assert!(model.lines.iter().all(|line| {
             !line.text.contains("framed result")
@@ -17937,7 +18305,7 @@ mod tests {
             None,
         );
         let mut after = after;
-        after.result_markdown = Some("later tool result".to_string());
+        after.result_segments = vec![seg("later tool result")];
         assert!(model.write_tool_presentation(Some(&session), &after, true));
         let footer_metrics = interval_metrics(
             "root-record",
@@ -17975,7 +18343,7 @@ mod tests {
             .expect("reading anchor on later tool row");
 
         running.revision = 1;
-        running.result_markdown = Some("updated framing result".to_string());
+        running.result_segments = vec![seg("updated framing result")];
         assert!(model.write_tool_presentation(Some(&session), &running, true));
         let (_, _, window, matched, _) =
             model.transcript_visual_projection(layout_80, None, Some(target), None);
@@ -18027,7 +18395,7 @@ mod tests {
             ToolPresentationStatus::Running,
             None,
         );
-        first.result_markdown = Some("first tool body".to_string());
+        first.result_segments = vec![seg("first tool body")];
         assert!(model.write_tool_presentation(Some(&session), &first, true));
         let mut second = tool_presentation_snapshot(
             &session,
@@ -18039,7 +18407,7 @@ mod tests {
             None,
         );
         second.title = "Second tool".to_string();
-        second.result_markdown = Some("second tool body".to_string());
+        second.result_segments = vec![seg("second tool body")];
         assert!(model.write_tool_presentation(Some(&session), &second, true));
         let first_block = model
             .streams
@@ -18069,7 +18437,7 @@ mod tests {
 
         first.revision = 1;
         first.status = ToolPresentationStatus::Succeeded;
-        first.result_markdown = None;
+        first.result_segments.clear();
         assert!(model.write_tool_presentation(Some(&session), &first, true));
         let after_clear = render_transcript_rows(&mut model, 80, 12);
         let header_anchor = transcript_reading::TranscriptAnchor {
@@ -18109,7 +18477,7 @@ mod tests {
             kind: ToolPreviewKind::Tool,
             max_lines: 1,
         });
-        presentation.result_markdown = Some("**trimmed** rendered body".to_string());
+        presentation.result_segments = vec![seg("**trimmed** rendered body")];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let block = model
             .streams
@@ -18150,7 +18518,7 @@ mod tests {
             assert_eq!(state.presentation.status, ToolPresentationStatus::Running);
             assert!(state.presentation.content.is_none());
             assert!(state.presentation.preview.is_none());
-            assert!(state.presentation.result_markdown.is_none());
+            assert!(state.presentation.result_segments.is_empty());
             assert!(state.result.is_none());
             assert!(state.layout.borrow().is_none());
         }
@@ -18165,7 +18533,7 @@ mod tests {
             Some("stale raw body"),
         );
         let mut stale = stale;
-        stale.result_markdown = Some("stale trimmed body".to_string());
+        stale.result_segments = vec![seg("stale trimmed body")];
         assert!(!model.write_tool_presentation(Some(&session), &stale, true));
         {
             let state = model
@@ -18176,7 +18544,7 @@ mod tests {
             assert!(state.trimmed);
             assert_eq!(state.presentation.revision, 4);
             assert!(state.presentation.content.is_none());
-            assert!(state.presentation.result_markdown.is_none());
+            assert!(state.presentation.result_segments.is_empty());
             assert!(state.result.is_none());
         }
         assert!(!transcript_text(&model, 80)
@@ -18192,7 +18560,7 @@ mod tests {
             kind: ToolPreviewKind::Tool,
             max_lines: 1,
         });
-        presentation.result_markdown = Some("rehydrated body".to_string());
+        presentation.result_segments = vec![seg("rehydrated body")];
         assert!(!model.write_tool_presentation(Some(&session), &presentation, true));
         {
             let state = model
@@ -18205,7 +18573,7 @@ mod tests {
             assert_eq!(state.presentation.status, ToolPresentationStatus::Succeeded);
             assert!(state.presentation.content.is_none());
             assert!(state.presentation.preview.is_none());
-            assert!(state.presentation.result_markdown.is_none());
+            assert!(state.presentation.result_segments.is_empty());
             assert!(state.result.is_none());
             assert!(state.layout.borrow().is_none());
         }
@@ -18215,7 +18583,7 @@ mod tests {
         assert!(!projected.iter().any(|row| row.contains("trimmed rendered body")));
 
         presentation.revision = 6;
-        presentation.result_markdown = Some("too late trimmed body".to_string());
+        presentation.result_segments = vec![seg("too late trimmed body")];
         assert!(!model.write_tool_presentation(Some(&session), &presentation, true));
         let state = model
             .streams
@@ -18223,7 +18591,7 @@ mod tests {
             .get("exec-trim")
             .expect("trimmed tool keeps revision identity");
         assert_eq!(state.presentation.revision, 5);
-        assert!(state.presentation.result_markdown.is_none());
+        assert!(state.presentation.result_segments.is_empty());
         assert!(state.result.is_none());
         assert!(!transcript_text(&model, 80)
             .iter()
@@ -18246,7 +18614,7 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             None,
         );
-        first.result_markdown = Some("first cached result".to_string());
+        first.result_segments = vec![seg("first cached result")];
         assert!(model.write_tool_presentation(Some(&session), &first, true));
         let _ = model.transcript_visual_lines(80);
         assert_eq!(model.streams.tool_layout_render_count.get(), 1);
@@ -18313,7 +18681,7 @@ mod tests {
             None,
         );
         presentation.title = "A very long failing tool title ".repeat(8);
-        presentation.result_markdown = Some("failure body".to_string());
+        presentation.result_segments = vec![seg("failure body")];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let projected = transcript_text(&model, 48);
         let header = projected
@@ -18424,7 +18792,7 @@ mod tests {
         let mut live_presentation = replayed.clone();
         live_presentation.revision = 1;
         live_presentation.status = ToolPresentationStatus::Running;
-        live_presentation.result_markdown = Some("**replayed** result body".to_string());
+        live_presentation.result_segments = vec![seg("**replayed** result body")];
         live_presentation.content = Some("raw content hidden in transcript".to_string());
         assert!(live.write_tool_presentation(Some(&session), &live_presentation, true));
         let live_frame = render_transcript_buffer(&mut live, 60, 16);
@@ -18449,10 +18817,10 @@ mod tests {
             .get("execution-replay")
             .and_then(|state| state.result.as_ref())
             .expect("replayed result is cached");
-        assert!(cached.source.contains("result body"));
+        assert!(cached.source.iter().any(|segment| segment.text.contains("result body")));
         let mut terminal_refresh = replayed.clone();
         terminal_refresh.revision = 2;
-        terminal_refresh.result_markdown = Some("**replayed** late body".to_string());
+        terminal_refresh.result_segments = vec![seg("**replayed** late body")];
         assert!(!model.write_tool_presentation(Some(&session), &terminal_refresh, true));
         let after_terminal_refresh = transcript_text(&model, 60).join("\n");
         assert!(after_terminal_refresh.contains("replayed result body"));
@@ -18461,7 +18829,7 @@ mod tests {
         let mut settled = live_presentation.clone();
         settled.revision = 2;
         settled.status = ToolPresentationStatus::Succeeded;
-        settled.result_markdown = Some("**replayed** updated body".to_string());
+        settled.result_segments = vec![seg("**replayed** updated body")];
         assert!(live.write_tool_presentation(Some(&session), &settled, true));
         let cached = live
             .streams
@@ -18469,13 +18837,13 @@ mod tests {
             .get("execution-replay")
             .and_then(|state| state.result.as_ref())
             .expect("updated result is cached");
-        assert!(cached.source.contains("updated body"));
+        assert!(cached.source.iter().any(|segment| segment.text.contains("updated body")));
         let updated = transcript_text(&live, 60).join("\n");
         assert!(updated.contains("updated body"));
         assert!(!updated.contains("replayed result body"));
         let mut late = settled.clone();
         late.revision = 3;
-        late.result_markdown = Some("**replayed** too late".to_string());
+        late.result_segments = vec![seg("**replayed** too late")];
         assert!(!live.write_tool_presentation(Some(&session), &late, true));
         let after_late = transcript_text(&live, 60).join("\n");
         assert!(after_late.contains("updated body"));
@@ -18601,7 +18969,7 @@ mod tests {
         let mut updated = replayed.clone();
         updated.revision = 2;
         updated.status = ToolPresentationStatus::Succeeded;
-        updated.result_markdown = Some("updated live result".to_string());
+        updated.result_segments = vec![seg("updated live result")];
         assert!(model.write_tool_presentation(Some(&session), &updated, true));
         let updated_rows = transcript_text(&model, 80);
         assert_eq!(
@@ -18614,7 +18982,7 @@ mod tests {
         assert!(!updated_rows.join("\n").contains("final live result"));
         let mut late = updated.clone();
         late.revision = 3;
-        late.result_markdown = Some("too late live result".to_string());
+        late.result_segments = vec![seg("too late live result")];
         assert!(!model.write_tool_presentation(Some(&session), &late, true));
         let after_late = transcript_text(&model, 80).join("\n");
         assert!(after_late.contains("updated live result"));
@@ -18847,7 +19215,7 @@ mod tests {
         succeeded.duration_ms = Some(400);
         succeeded.target = Some("notes.txt:10-".to_string());
         succeeded.result_header_suffix = Some("6 lines".to_string());
-        succeeded.result_markdown = Some("```\nbody\n```".to_string());
+        succeeded.result_segments = vec![seg("```\nbody\n```")];
         assert!(model.write_tool_presentation(Some(&session), &succeeded, true));
 
         let buffer = render_transcript_buffer(&mut model, 140, 24);
@@ -18934,7 +19302,7 @@ mod tests {
         presentation.title = "shell".to_string();
         presentation.summary = reason.to_string();
         presentation.duration_ms = Some(333);
-        presentation.result_markdown = Some(format!("```\n{reason}\nretry with --force\n```"));
+        presentation.result_segments = vec![seg(format!("```\n{reason}\nretry with --force\n```"))];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
 
         let visible = transcript_text(&model, 80).join("\n");
@@ -18991,9 +19359,9 @@ mod tests {
             None,
         );
         presentation.summary = reason.to_string();
-        presentation.result_markdown = Some(format!(
+        presentation.result_segments = vec![seg(format!(
             "```\nline 00\nline 01\nline 02\nline 03\n{reason}\n```"
-        ));
+        ))];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
 
         let brief = transcript_text(&model, 80).join("\n");
@@ -19185,7 +19553,7 @@ mod tests {
         inline_child.name = "resume_subagent".to_string();
         inline_child.title = "Resume subagent".to_string();
         inline_child.summary = reason.to_string();
-        inline_child.result_markdown = Some(format!("```\n{reason}\n```"));
+        inline_child.result_segments = vec![seg(format!("```\n{reason}\n```"))];
         assert!(merge_tool_presentation_in(
             &mut model.lines,
             &mut model.streams,
@@ -19217,7 +19585,7 @@ mod tests {
         reference_child.name = "spawn_subagent".to_string();
         reference_child.title = "Launch child".to_string();
         reference_child.summary = reason.to_string();
-        reference_child.result_markdown = Some(format!("```\n{reason}\n```"));
+        reference_child.result_segments = vec![seg(format!("```\n{reason}\n```"))];
         assert!(merge_tool_presentation_in(
             &mut model.lines,
             &mut model.streams,
@@ -20446,7 +20814,7 @@ mod tests {
         let mut live_shared = durable_shared.clone();
         live_shared.revision = 2;
         live_shared.content = Some("raw fresh live content".to_string());
-        live_shared.result_markdown = Some("fresh live result".to_string());
+        live_shared.result_segments = vec![seg("fresh live result")];
         let mut live_only = tool_presentation_snapshot(
             &session_id,
             "execution-live",
@@ -20456,7 +20824,7 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             Some("raw live only content"),
         );
-        live_only.result_markdown = Some("live only result".to_string());
+        live_only.result_segments = vec![seg("live only result")];
         let answer_agent = AgentId::new("first-focus-answer-agent");
         let answer_turn = TurnId::new("first-focus-answer-turn");
         let parked_origin = answer_origin(&session_id, &answer_agent, &answer_turn, scope_id());
@@ -20503,7 +20871,7 @@ mod tests {
         completed_shared.revision = 3;
         completed_shared.status = ToolPresentationStatus::Succeeded;
         completed_shared.content = Some("raw completed live content".to_string());
-        completed_shared.result_markdown = Some("completed live result".to_string());
+        completed_shared.result_segments = vec![seg("completed live result")];
         assert!(model.write_tool_presentation(Some(&session_id), &completed_shared, true));
         let updated = transcript_text(&model, 80);
         assert_eq!(
@@ -20575,7 +20943,7 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             Some("raw parked content stays hidden"),
         );
-        presentation.result_markdown = Some("parked session output".to_string());
+        presentation.result_segments = vec![seg("parked session output")];
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         assert!(model.lines.is_empty());
@@ -30093,6 +30461,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 8000,
+                content: None,
             }),
         );
         let explicit_read = approval_preview_request(
@@ -30105,6 +30474,7 @@ mod tests {
                 start_char: Some(1),
                 end_char: Some(70),
                 default_read_chars: 8000,
+                content: None,
             }),
         );
         let (mut surface, _sender) = approval_test_surface(100, 28);
@@ -30157,6 +30527,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 8000,
+                content: None,
             }
         );
         let mut explicit_high = explicit_read.clone();
@@ -30178,6 +30549,7 @@ mod tests {
                         start_char: None,
                         end_char: None,
                         default_read_chars: 12500,
+                        content: None,
                     }),
                 ),
                 "First 12500 characters",
@@ -30193,6 +30565,7 @@ mod tests {
                         start_char: None,
                         end_char: None,
                         default_read_chars: 0,
+                        content: None,
                     }),
                 ),
                 "Default character cap is disabled",
@@ -30232,6 +30605,181 @@ mod tests {
         assert!(explicit_high_text.contains("Inclusive bounds:"), "{explicit_high_text}");
         assert!(!explicit_high_text.contains("12500"), "{explicit_high_text}");
         assert!(!explicit_high_text.contains("8,000"), "{explicit_high_text}");
+    }
+
+    fn assert_approval_token_bold(surface: &TuiSurface<TestBackend>, token: &str, expected: bool) {
+        let rows = approval_rows(surface);
+        let buffer = surface.terminal.backend().buffer();
+        for (y, row) in rows.iter().enumerate() {
+            if let Some(byte_pos) = row.find(token) {
+                let x = str_display_width(&row[..byte_pos]) as u16 + (token.len() / 2) as u16;
+                let cell = buffer.cell((x, y as u16)).expect("token cell");
+                assert_eq!(
+                    cell.modifier.contains(Modifier::BOLD),
+                    expected,
+                    "unexpected BOLD on {token:?} at ({x}, {y})"
+                );
+                return;
+            }
+        }
+        panic!("missing token {token:?} in approval buffer:\n{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn approval_preview_read_content_formats_in_compact_and_f2() {
+        use rcode_protocol::{ApprovalPreviewContent, FileApprovalPreview, FileOperation, TextFormat};
+        let plain_text = "# PLAIN-H **PLAIN-BOLD**\nctrl\u{1b}[2J\tline".to_string();
+        let plain_request = approval_preview_request(
+            "preview-read-plain-content",
+            "read plain content",
+            approval_real_file_operation(FileOperation::Read, "/work/docs", "notes.rs"),
+            Some(FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: 8000,
+                content: Some(ApprovalPreviewContent {
+                    format: TextFormat::Plain,
+                    text: plain_text,
+                }),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(100, 30);
+        surface.draw().unwrap();
+        surface
+            .set_approvals(std::slice::from_ref(&plain_request))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Read (default selection)"), "{compact}");
+        assert!(compact.contains("# PLAIN-H **PLAIN-BOLD**"), "{compact}");
+        assert!(compact.contains("ctrl\\u{1b}[2J\\u{9}line"), "{compact}");
+        assert!(!compact.contains("First 8,000 characters"), "{compact}");
+        assert!(!compact.contains('\u{1b}') && !compact.contains('\t'), "{compact}");
+        assert_approval_token_bold(&surface, "PLAIN-BOLD", false);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("# PLAIN-H **PLAIN-BOLD**"), "{opened}");
+        assert!(opened.contains("ctrl\\u{1b}[2J\\u{9}line"), "{opened}");
+        assert!(!opened.contains('\u{1b}') && !opened.contains('\t'), "{opened}");
+        surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+
+        let md_request = approval_preview_request(
+            "preview-read-md-content",
+            "read markdown content",
+            approval_real_file_operation(FileOperation::Read, "/work/docs", "notes.md"),
+            Some(FileApprovalPreview::Read {
+                start_line: Some(1),
+                end_line: Some(4),
+                start_char: None,
+                end_char: None,
+                default_read_chars: 0,
+                content: Some(ApprovalPreviewContent {
+                    format: TextFormat::Markdown,
+                    text: "# MD-HEADING\n\n**MD-BOLD** tail [MD-LINK](https://example.invalid)\n\n`C:\\raw\\path`\u{1b}".into(),
+                }),
+            }),
+        );
+        surface
+            .set_approvals(std::slice::from_ref(&md_request))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Read (explicit range)"), "{compact}");
+        assert!(compact.contains("MD-HEADING"), "{compact}");
+        assert!(compact.contains("MD-BOLD tail"), "{compact}");
+        assert!(!compact.contains("**MD-BOLD**"), "{compact}");
+        assert!(!compact.contains("# MD-HEADING"), "{compact}");
+        assert_approval_token_bold(&surface, "MD-BOLD", true);
+        surface
+            .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+            .unwrap();
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("MD-HEADING"), "{opened}");
+        assert!(opened.contains("MD-BOLD tail"), "{opened}");
+        assert!(opened.contains("MD-LINK"), "{opened}");
+        assert!(!opened.contains("**MD-BOLD**"), "{opened}");
+        assert!(opened.contains(r"C:\raw\path"), "{opened}");
+        assert!(!opened.contains("C:\\\\raw") && !opened.contains('\u{1b}'), "{opened}");
+        surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn approval_preview_read_content_narrow_compact_wraps_and_f2_keeps_full() {
+        use rcode_protocol::{ApprovalPreviewContent, FileApprovalPreview, FileOperation, TextFormat};
+        let mut text = String::new();
+        for index in 0..40 {
+            text.push_str(&format!(
+                "wrap-row-{index:02} abcdefghij klmnopqrst uvwxyz0123456789\n"
+            ));
+        }
+        text.push_str("NARROW-FULL-TAIL");
+        let request = approval_preview_request(
+            "preview-read-narrow-content",
+            "read wrapping content",
+            approval_real_file_operation(FileOperation::Read, "/work/docs", "wrap.txt"),
+            Some(FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: 8000,
+                content: Some(ApprovalPreviewContent {
+                    format: TextFormat::Plain,
+                    text,
+                }),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(48, 24);
+        surface.draw().unwrap();
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("… more"), "{compact}");
+        let rows = approval_rows(&surface);
+        let label_row = rows
+            .iter()
+            .position(|row| row.contains("Preview: Read (default selection)"))
+            .expect("compact preview label row");
+        let marker_row = rows
+            .iter()
+            .position(|row| row.contains("… more"))
+            .expect("overflow marker row");
+        let painted_preview_rows = marker_row.saturating_sub(label_row + 1);
+        assert!(painted_preview_rows >= 1, "painted preview body:\n{compact}");
+        assert!(painted_preview_rows <= 8, "painted preview body <= 8: {painted_preview_rows}");
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.detail_viewport <= 8);
+            assert!(approval.detail_viewport + 1 <= 24 / 2, "within half the screen");
+            assert!(approval.overflow && approval.max_scroll > 0);
+        }
+        surface
+            .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+            .unwrap();
+        surface
+            .handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+            .unwrap();
+        let end = approval_frame(&surface);
+        assert!(end.contains("NARROW-FULL-TAIL"), "{end}");
+        surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+            .unwrap();
+        let home = approval_frame(&surface);
+        assert!(home.contains("wrap-row-00"), "{home}");
+        assert!(home.contains("Preview: Read (default selection)"), "{home}");
     }
 
     #[tokio::test]

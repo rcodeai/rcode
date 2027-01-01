@@ -37,6 +37,7 @@ use rcode_protocol::{
     SegmentedCandidate, TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
     ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
     ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference,
+    ToolResultSegment,
     TurnCancelOutcome,
     TurnCompletedEvent,
     TurnCacheUsage, TurnCompletionStatus, TurnId, TurnInjectionStatus, TurnInjectionUpdatedEvent,
@@ -48,8 +49,8 @@ use rcode_protocol::{
     SubagentMessage, SubagentSummary, SubagentView,
 };
 use rcode_protocol::{
-    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileApprovalPreview,
-    FileOperation, ShellOperationKind,
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalPreviewContent,
+    ApprovalUnavailable, FileApprovalPreview, FileOperation, ShellOperationKind, TextFormat,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -4888,6 +4889,272 @@ async fn approval_preview_read_revalidates_live_session_and_owner_each_page() {
 
     scope.request_shutdown();
     finish_run(owner_task).await.expect("owner connection shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-04. Inline and paged `Read` content previews (format + text, never a
+// runtime version token) stay restricted to the live session's approval-subscribing owner across
+// multi-page reads, approval retirement and unsubscribe ownership loss.
+#[tokio::test]
+async fn read_approval_preview_content_inline_paged_owner_only_lifecycle() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut foreign, foreign_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+    let session_id = SessionId::new(&session);
+    let read_operation = || ApprovalOperation::File {
+        action: FileOperation::Read,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("notes.txt"),
+        resolved_path: PathBuf::from("/workspace/notes.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+
+    let inline_preview = FileApprovalPreview::Read {
+        start_line: Some(2),
+        end_line: Some(9),
+        start_char: None,
+        end_char: None,
+        default_read_chars: 12_500,
+        content: Some(ApprovalPreviewContent {
+            format: TextFormat::Markdown,
+            text: "inline-secret **bold** 你好😀\n\"\\".into(),
+        }),
+    };
+    let mut inline_pending = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-inline"),
+        "call-inline".into(),
+        "read inline",
+        read_operation(),
+        inline_preview.clone(),
+    ));
+    assert_pending_once(inline_pending.as_mut());
+
+    let bare_preview = FileApprovalPreview::Read {
+        start_line: None,
+        end_line: None,
+        start_char: None,
+        end_char: None,
+        default_read_chars: 8000,
+        content: None,
+    };
+    let mut bare_pending = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-bare"),
+        "call-bare".into(),
+        "read bare",
+        read_operation(),
+        bare_preview,
+    ));
+    assert_pending_once(bare_pending.as_mut());
+
+    // Ordinary inline reply: small Read previews include content verbatim and omit absent content.
+    let small_list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (small_listed, _) = owner.read_until_response(small_list).await;
+    let small_items = small_listed["result"].as_array().expect("small approval list");
+    assert_eq!(small_items.len(), 2);
+    let inline_item = small_items.iter().find(|item| item["call_id"] == "call-inline").unwrap();
+    assert_eq!(
+        inline_item["preview"],
+        serde_json::to_value(&inline_preview).unwrap()
+    );
+    assert_eq!(
+        inline_item["preview"]["content"],
+        json!({"format": "markdown", "text": "inline-secret **bold** 你好😀\n\"\\"})
+    );
+    assert!(inline_item["preview"].get("version").is_none());
+    assert!(inline_item.get("preview_paged").is_none());
+    let inline_id = inline_item["request_id"].as_str().unwrap().to_owned();
+    let bare_item = small_items.iter().find(|item| item["call_id"] == "call-bare").unwrap();
+    assert_eq!(bare_item["preview"], serde_json::to_value(FileApprovalPreview::Read {
+        start_line: None,
+        end_line: None,
+        start_char: None,
+        end_char: None,
+        default_read_chars: 8000,
+        content: None,
+    }).unwrap());
+    assert!(bare_item["preview"].get("content").is_none());
+
+    let legacy_read: FileApprovalPreview =
+        serde_json::from_value(json!({"kind": "read"})).expect("legacy read preview decodes");
+    assert_eq!(
+        serde_json::to_value(&legacy_read).unwrap(),
+        json!({"kind": "read", "default_read_chars": 8000})
+    );
+
+    // Inline preview pages also reconstruct the exact format/text JSON for the approver.
+    let inline_expected = serde_json::to_string(&inline_preview).unwrap();
+    let mut inline_offset = 0usize;
+    let mut inline_reconstructed = String::new();
+    loop {
+        let id = owner
+            .send_request(
+                "approval.preview.read",
+                json!({"session_id": session, "request_id": inline_id, "offset_chars": inline_offset, "limit": 7}),
+            )
+            .await;
+        let (page, _) = owner.read_until_response(id).await;
+        inline_reconstructed.push_str(page["result"]["content"].as_str().expect("inline page content"));
+        if let Some(next) = page["result"].get("next_offset_chars") {
+            inline_offset = next.as_u64().unwrap() as usize;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(inline_reconstructed, inline_expected);
+
+    // Once the oversized Read preview is also pending the reply exceeds the frame bound, so
+    // approval.list omits previews behind preview_paged while pages stay approver-retrievable.
+    let large_marker = "paged-secret-内容😀";
+    let large_preview = FileApprovalPreview::Read {
+        start_line: Some(1),
+        end_line: None,
+        start_char: None,
+        end_char: None,
+        default_read_chars: 0,
+        content: Some(ApprovalPreviewContent {
+            format: TextFormat::Plain,
+            text: large_marker.repeat(50_000),
+        }),
+    };
+    let large_expected = serde_json::to_string(&large_preview).expect("serialize large read preview");
+    let mut large_pending = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-large"),
+        "call-large".into(),
+        "read large",
+        read_operation(),
+        large_preview,
+    ));
+    assert_pending_once(large_pending.as_mut());
+
+    let full_list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (full_listed, _) = owner.read_until_response(full_list).await;
+    let full_items = full_listed["result"].as_array().expect("paged approval list");
+    assert_eq!(full_items.len(), 3);
+    assert!(!full_listed.to_string().contains(large_marker));
+    for item in full_items {
+        assert!(item.get("preview").is_none());
+        assert_eq!(item["preview_paged"], json!(true));
+    }
+    let large_id = full_items
+        .iter()
+        .find(|item| item["call_id"] == "call-large")
+        .and_then(|item| item["request_id"].as_str())
+        .unwrap()
+        .to_owned();
+
+    // Non-approver connections cannot list or page any of the previews, and errors leak no text.
+    let foreign_list = foreign.send_request("approval.list", json!({"session_id":session})).await;
+    let foreign_list_resp = foreign.read_until_response(foreign_list).await.0;
+    assert!(foreign_list_resp.get("error").is_some());
+    assert!(!foreign_list_resp.to_string().contains(large_marker));
+    for target in [&inline_id, &large_id] {
+        let foreign_read = foreign
+            .send_request(
+                "approval.preview.read",
+                json!({"session_id": session, "request_id": target}),
+            )
+            .await;
+        let foreign_page = foreign.read_until_response(foreign_read).await.0;
+        assert_fixed_error(&foreign_page, -32000, "Operation failed");
+        assert!(!foreign_page.to_string().contains("secret"));
+    }
+
+    let mut offset = 0usize;
+    let mut reconstructed = String::new();
+    loop {
+        let id = owner
+            .send_request(
+                "approval.preview.read",
+                json!({"session_id": session, "request_id": large_id, "offset_chars": offset}),
+            )
+            .await;
+        let (page, _) = owner.read_until_response(id).await;
+        assert!(page.get("error").is_none(), "large preview page failed: {page}");
+        let content = page["result"]["content"].as_str().expect("preview content");
+        reconstructed.push_str(content);
+        if let Some(next) = page["result"].get("next_offset_chars") {
+            offset = next.as_u64().expect("numeric next offset") as usize;
+            assert_eq!(offset, reconstructed.chars().count());
+        } else {
+            break;
+        }
+    }
+    assert_eq!(reconstructed, large_expected);
+    assert_eq!(reconstructed.matches(large_marker).count(), 50_000);
+    let reconstructed_value: Value = serde_json::from_str(&reconstructed).unwrap();
+    assert_eq!(reconstructed_value["content"]["format"], json!("plain"));
+    assert_eq!(
+        reconstructed_value["content"].as_object().unwrap().len(),
+        2,
+        "wire content carries only format and text, never version"
+    );
+    assert!(reconstructed_value.get("version").is_none());
+
+    // Answering retires the request immediately: further pages fail closed and list drops it.
+    let allow_inline = owner
+        .send_request("approval.respond", json!({"request_id": inline_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_inline).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), inline_pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+    let retired_page = owner
+        .send_request(
+            "approval.preview.read",
+            json!({"session_id": session, "request_id": inline_id}),
+        )
+        .await;
+    let retired_resp = owner.read_until_response(retired_page).await.0;
+    assert_fixed_error(&retired_resp, -32000, "Operation failed");
+    assert!(!retired_resp.to_string().contains("inline-secret"));
+
+    // Unsubscribe cancels ownership and denies/suspends preview visibility for remaining items.
+    let unsubscribe = owner.send_request("approval.unsubscribe", json!({"session_id":session})).await;
+    assert_eq!(owner.read_until_response(unsubscribe).await.0["result"], json!({}));
+    for target in [&large_id, &inline_id] {
+        let after_unsub = owner
+            .send_request(
+                "approval.preview.read",
+                json!({"session_id": session, "request_id": target}),
+            )
+            .await;
+        let after_resp = owner.read_until_response(after_unsub).await.0;
+        assert_fixed_error(&after_resp, -32000, "Operation failed");
+        assert!(!after_resp.to_string().contains(large_marker));
+    }
+    let after_list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let after_list_resp = owner.read_until_response(after_list).await.0;
+    assert_fixed_error(&after_list_resp, -32000, "Operation failed");
+    for pending in [&mut large_pending, &mut bare_pending] {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), pending.as_mut()).await.unwrap();
+        assert!(
+            matches!(outcome, ApprovalDecision::Unavailable(_) | ApprovalDecision::Deny(_)),
+            "unsubscribe must close outstanding approvals without exposure: {outcome:?}"
+        );
+    }
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
+    finish_run(foreign_task).await.expect("foreign connection shutdown");
 }
 
 #[tokio::test]
@@ -10260,8 +10527,7 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
             max_lines: 1,
             kind: ToolPreviewKind::Thinking,
         });
-        assert!(projected_presentation.result_markdown.is_none());
-        assert!(projected_presentation.result_max_lines.is_none());
+        assert!(projected_presentation.result_segments.is_empty());
         assert!(projected_presentation.result_header_suffix.is_none());
         assert!(!projected_presentation.hook_rewritten);
     }
@@ -10311,6 +10577,7 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
             "kind": "thinking",
         })
     );
+    assert!(messages[1]["presentation"].get("result_segments").is_none());
     assert!(messages[1]["presentation"]
         .get("result_markdown")
         .is_none());
@@ -10455,9 +10722,11 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     completed.mode = ToolPresentationMode::Collapsible;
     completed.content = Some("child tool output".to_string());
     completed.preview = None;
-    completed.result_markdown =
-        Some("**callback result**\nrow-two\nrow-three".to_string());
-    completed.result_max_lines = NonZeroU16::new(2);
+    completed.result_segments = vec![ToolResultSegment {
+        format: TextFormat::Markdown,
+        text: "**callback result**\nrow-two\nrow-three".to_string(),
+        max_lines: NonZeroU16::new(2),
+    }];
     completed.result_header_suffix = Some("child suffix".to_string());
     completed.hook_rewritten = true;
 
@@ -10509,11 +10778,12 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
             .as_object_mut()
             .expect("presentation is an object");
         object.remove("preview");
-        object.remove("result_markdown");
-        object.remove("result_max_lines");
+        object.remove("result_segments");
         object.remove("result_header_suffix");
         object.remove("hook_rewritten");
         object.remove("target");
+        object.insert("result_markdown".to_string(), json!("legacy singular markdown"));
+        object.insert("result_max_lines".to_string(), json!(2));
     }
     let legacy_view: SubagentView = serde_json::from_value(json!({
         "summary": serde_json::to_value(&legacy_summary).expect("serialize legacy summary"),
@@ -10532,8 +10802,7 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         .as_ref()
         .expect("legacy tool presentation retained");
     assert!(legacy_message_presentation.preview.is_none());
-    assert!(legacy_message_presentation.result_markdown.is_none());
-    assert!(legacy_message_presentation.result_max_lines.is_none());
+    assert!(legacy_message_presentation.result_segments.is_empty());
     assert!(legacy_message_presentation
         .result_header_suffix
         .is_none());
@@ -10575,6 +10844,7 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
             "kind": "thinking",
         })
     );
+    assert!(message_presentation.get("result_segments").is_none());
     assert!(message_presentation.get("result_markdown").is_none());
     assert!(message_presentation.get("result_max_lines").is_none());
     assert!(message_presentation.get("result_header_suffix").is_none());
@@ -10592,10 +10862,13 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         json!("child tool output")
     );
     assert_eq!(
-        settled_message_presentation["result_markdown"],
-        json!("**callback result**\nrow-two\nrow-three")
+        settled_message_presentation["result_segments"],
+        json!([{
+            "format": "markdown",
+            "text": "**callback result**\nrow-two\nrow-three",
+            "max_lines": 2,
+        }])
     );
-    assert_eq!(settled_message_presentation["result_max_lines"], json!(2));
     assert_eq!(
         settled_message_presentation["result_header_suffix"],
         json!("child suffix")
@@ -10614,10 +10887,13 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     let live_completed = &view_response["result"]["live"][2]["data"]["presentation"];
     assert!(live_completed.get("preview").is_none());
     assert_eq!(
-        live_completed["result_markdown"],
-        json!("**callback result**\nrow-two\nrow-three")
+        live_completed["result_segments"],
+        json!([{
+            "format": "markdown",
+            "text": "**callback result**\nrow-two\nrow-three",
+            "max_lines": 2,
+        }])
     );
-    assert_eq!(live_completed["result_max_lines"], json!(2));
     assert_eq!(
         live_completed["result_header_suffix"],
         json!("child suffix")
@@ -10642,10 +10918,9 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     );
     let legacy_presentation_json = &legacy_response["result"]["messages"][0]["presentation"];
     assert!(legacy_presentation_json.get("preview").is_none());
+    assert!(legacy_presentation_json.get("result_segments").is_none());
     assert!(legacy_presentation_json.get("result_markdown").is_none());
-    assert!(legacy_presentation_json
-        .get("result_max_lines")
-        .is_none());
+    assert!(legacy_presentation_json.get("result_max_lines").is_none());
     assert!(legacy_presentation_json
         .get("result_header_suffix")
         .is_none());
@@ -21004,8 +21279,7 @@ fn api_tool_presentation(
         duration_ms: None,
         turn_interval: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         hook_rewritten: false,
         consumed_report_execution_ids: Vec::new(),
@@ -21129,9 +21403,18 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     completed.summary = "succeeded".to_string();
     completed.content = Some("final output".to_string());
     completed.preview = None;
-    completed.result_markdown =
-        Some("**final output**\nrow-two\nrow-three\nrow-four".to_string());
-    completed.result_max_lines = NonZeroU16::new(2);
+    completed.result_segments = vec![
+        ToolResultSegment {
+            format: TextFormat::Markdown,
+            text: "```bash\necho final\n```".to_string(),
+            max_lines: None,
+        },
+        ToolResultSegment {
+            format: TextFormat::Markdown,
+            text: "**final output**\nrow-two\nrow-three\nrow-four".to_string(),
+            max_lines: NonZeroU16::new(2),
+        },
+    ];
     completed.result_header_suffix = Some("rewrite notice".to_string());
     completed.hook_rewritten = true;
     completed.duration_ms = Some(7);
@@ -21348,6 +21631,9 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
         })
     );
     assert!(by_method["tool.presentation.started"]
+        .get("result_segments")
+        .is_none());
+    assert!(by_method["tool.presentation.started"]
         .get("result_markdown")
         .is_none());
     assert!(by_method["tool.presentation.started"]
@@ -21369,6 +21655,9 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
         })
     );
     assert!(by_method["tool.presentation.updated"]
+        .get("result_segments")
+        .is_none());
+    assert!(by_method["tool.presentation.updated"]
         .get("result_markdown")
         .is_none());
     assert!(by_method["tool.presentation.updated"]
@@ -21384,11 +21673,20 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
         .get("preview")
         .is_none());
     assert_eq!(
-        by_method["tool.presentation.completed"]["result_markdown"],
-        json!("**final output**\nrow-two\nrow-three\nrow-four")
+        by_method["tool.presentation.completed"]["result_segments"],
+        serde_json::to_value(&completed.result_segments)
+            .expect("serialize completed segments")
     );
     assert_eq!(
-        by_method["tool.presentation.completed"]["result_max_lines"],
+        by_method["tool.presentation.completed"]["result_segments"][0]["text"],
+        json!("```bash\necho final\n```")
+    );
+    assert_eq!(
+        by_method["tool.presentation.completed"]["result_segments"][0]["format"],
+        json!("markdown")
+    );
+    assert_eq!(
+        by_method["tool.presentation.completed"]["result_segments"][1]["max_lines"],
         json!(2)
     );
     assert_eq!(
@@ -21765,8 +22063,11 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     finished_tool.summary = "succeeded".to_string();
     finished_tool.revision = 3;
     finished_tool.duration_ms = Some(25);
-    finished_tool.result_markdown = Some("**callback result**\nrow-two".to_string());
-    finished_tool.result_max_lines = NonZeroU16::new(1);
+    finished_tool.result_segments = vec![ToolResultSegment {
+        format: TextFormat::Markdown,
+        text: "**callback result**\nrow-two".to_string(),
+        max_lines: NonZeroU16::new(1),
+    }];
     finished_tool.result_header_suffix = Some("done suffix".to_string());
     finished_tool.hook_rewritten = true;
     controller.set_tool_presentations(
@@ -21811,6 +22112,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     );
     assert!(
         items[0].get("preview").is_none()
+            && items[0].get("result_segments").is_none()
             && items[0].get("result_markdown").is_none()
             && items[0].get("result_max_lines").is_none()
             && items[0].get("result_header_suffix").is_none(),
@@ -21826,6 +22128,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert!(
         items[1].get("content").is_none()
             && items[1].get("preview").is_none()
+            && items[1].get("result_segments").is_none()
             && items[1].get("result_markdown").is_none()
             && items[1].get("result_max_lines").is_none()
             && items[1].get("result_header_suffix").is_none()
@@ -21919,6 +22222,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
             "kind": "thinking",
         })
     );
+    assert!(detail["presentation"].get("result_segments").is_none());
     assert!(detail["presentation"].get("result_markdown").is_none());
     assert!(detail["presentation"].get("result_max_lines").is_none());
     assert!(detail["presentation"].get("result_header_suffix").is_none());
@@ -21970,10 +22274,16 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert_eq!(done_detail["content"], json!("done"));
     assert!(done_detail.get("preview").is_none());
     assert_eq!(
-        done_detail["result_markdown"],
+        done_detail["result_segments"],
+        serde_json::to_value(&finished_tool.result_segments)
+            .expect("serialize detail result segments")
+    );
+    assert_eq!(
+        done_detail["result_segments"][0]["text"],
         json!("**callback result**\nrow-two")
     );
-    assert_eq!(done_detail["result_max_lines"], json!(1));
+    assert_eq!(done_detail["result_segments"][0]["format"], json!("markdown"));
+    assert_eq!(done_detail["result_segments"][0]["max_lines"], json!(1));
     assert_eq!(done_detail["result_header_suffix"], json!("done suffix"));
     assert_eq!(done_detail["hook_rewritten"], json!(true));
     assert_eq!(done_view_response["result"]["next_offset_chars"], Value::Null);
@@ -22214,8 +22524,11 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
     report.summary = "succeeded".to_string();
     report.duration_ms = Some(12);
     let intact_markdown = "**report frame**\nrow two\nrow three\nrow four\nrow five\nrow six\nrow seven\nrow eight\nrow nine\nrow ten";
-    report.result_markdown = Some(intact_markdown.to_string());
-    report.result_max_lines = NonZeroU16::new(8);
+    report.result_segments = vec![ToolResultSegment {
+        format: TextFormat::Markdown,
+        text: intact_markdown.to_string(),
+        max_lines: NonZeroU16::new(8),
+    }];
     report.result_header_suffix = Some("rewritten report suffix".to_string());
     report.hook_rewritten = true;
     controller.set_tool_presentations(session_id, Some(vec![report.clone()]));
@@ -22281,6 +22594,9 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
         .get("content")
         .is_none());
     assert!(list_response["result"]["items"][0]
+        .get("result_segments")
+        .is_none());
+    assert!(list_response["result"]["items"][0]
         .get("result_markdown")
         .is_none());
     assert!(list_response["result"]["items"][0]
@@ -22317,12 +22633,8 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
         serde_json::to_value(expected_detail).expect("serialize expected report detail")
     );
     assert_eq!(
-        view_response["result"]["presentation"]["result_markdown"],
-        json!(intact_markdown)
-    );
-    assert_eq!(
-        view_response["result"]["presentation"]["result_max_lines"],
-        json!(8)
+        view_response["result"]["presentation"]["result_segments"],
+        json!([{ "format": "markdown", "text": intact_markdown, "max_lines": 8 }])
     );
     assert_eq!(
         view_response["result"]["presentation"]["result_header_suffix"],
@@ -22354,12 +22666,8 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
         json!("bgtask-report:task-1@exec-origin")
     );
     assert_eq!(
-        child_response["result"]["messages"][0]["presentation"]["result_markdown"],
-        json!(intact_markdown)
-    );
-    assert_eq!(
-        child_response["result"]["messages"][0]["presentation"]["result_max_lines"],
-        json!(8)
+        child_response["result"]["messages"][0]["presentation"]["result_segments"],
+        json!([{ "format": "markdown", "text": intact_markdown, "max_lines": 8 }])
     );
     assert_eq!(
         child_response["result"]["messages"][0]["presentation"]["result_header_suffix"],
@@ -22403,16 +22711,267 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
         serde_json::to_value(&report).expect("serialize expected live report")
     );
     assert_eq!(
-        notification["params"]["result_markdown"],
-        json!(intact_markdown)
+        notification["params"]["result_segments"],
+        json!([{ "format": "markdown", "text": intact_markdown, "max_lines": 8 }])
     );
-    assert_eq!(notification["params"]["result_max_lines"], json!(8));
     assert_eq!(
         notification["params"]["result_header_suffix"],
         json!("rewritten report suffix")
     );
     assert_eq!(notification["params"]["hook_rewritten"], json!(true));
     assert_no_private_presentation_extras(&notification["params"]);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-API-06 / DMN-ACC-22 / PROTO-API-13. Ordered `result_segments` (including shell
+// command-plus-output and output-only fallback shapes and per-segment 65,535-scalar multibyte
+// Markdown) cross live events, detail and child views unchanged as arrays only, while list
+// items stay body-free and never expose legacy or private extra fields.
+#[tokio::test]
+async fn tool_presentation_result_segments_wire_routes_and_bounds() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "segment-array-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+
+    let mut pair = api_tool_presentation(session_id, "exec-segments-pair", "héllo output\nline two");
+    pair.status = ToolPresentationStatus::Succeeded;
+    pair.summary = "succeeded".to_string();
+    pair.result_segments = vec![
+        ToolResultSegment {
+            format: TextFormat::Markdown,
+            text: "```bash\necho héllo\n```".to_string(),
+            max_lines: None,
+        },
+        ToolResultSegment {
+            format: TextFormat::Markdown,
+            text: "héllo output\nline two".to_string(),
+            max_lines: NonZeroU16::new(4),
+        },
+    ];
+    pair.result_header_suffix = Some("pair suffix".to_string());
+    pair.hook_rewritten = true;
+    let expected_pair_segments = json!([
+        { "format": "markdown", "text": "```bash\necho héllo\n```" },
+        { "format": "markdown", "text": "héllo output\nline two", "max_lines": 4 },
+    ]);
+
+    let mut fallback = api_tool_presentation(session_id, "exec-segments-fallback", "output-only fallback");
+    fallback.status = ToolPresentationStatus::Succeeded;
+    fallback.summary = "succeeded".to_string();
+    fallback.result_segments = vec![ToolResultSegment {
+        format: TextFormat::Plain,
+        text: "output-only fallback".to_string(),
+        max_lines: NonZeroU16::new(3),
+    }];
+    let expected_fallback_segments =
+        json!([{ "format": "plain", "text": "output-only fallback", "max_lines": 3 }]);
+
+    let wide_a = "界".repeat(65_535);
+    let wide_b = "é".repeat(65_535);
+    let mut bounded = api_tool_presentation(session_id, "exec-segments-bounded", "bounded");
+    bounded.status = ToolPresentationStatus::Succeeded;
+    bounded.summary = "succeeded".to_string();
+    bounded.result_segments = vec![
+        ToolResultSegment {
+            format: TextFormat::Markdown,
+            text: wide_a.clone(),
+            max_lines: None,
+        },
+        ToolResultSegment {
+            format: TextFormat::Plain,
+            text: wide_b.clone(),
+            max_lines: NonZeroU16::new(8),
+        },
+    ];
+    assert_eq!(bounded.result_segments[0].text.chars().count(), 65_535);
+    assert_eq!(bounded.result_segments[1].text.chars().count(), 65_535);
+
+    controller.set_tool_presentations(
+        session_id,
+        Some(vec![pair.clone(), fallback.clone(), bounded.clone()]),
+    );
+
+    let child_agent_id = "segment-child-agent";
+    let summary = api_subagent_summary(child_agent_id, "segment-child-parent");
+    let mut child_view = api_subagent_view(summary, "inherited");
+    for row in [&pair, &fallback] {
+        child_view.messages.push(SubagentMessage {
+            role: rcode_protocol::Role::Tool,
+            content: String::new(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(row.clone()),
+        });
+    }
+    controller.set_subagent_view(session_id, child_agent_id, Some(child_view));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let (subscribe, subscribe_notifications) = client
+        .subscribe_session_events(session_id, &["tool.presentation.completed"])
+        .await;
+    assert_eq!(
+        subscribe["result"]["events"],
+        json!(["tool.presentation.completed"])
+    );
+    assert!(subscribe_notifications.is_empty());
+
+    let agent_scope = session_scope.fork();
+    bind_root_agent_context(&agent_scope, session_id);
+    for row in [&pair, &fallback, &bounded] {
+        agent_scope
+            .event_bus()
+            .publish(
+                &topics::TOOL_PRESENTATION_COMPLETED,
+                &agent_scope,
+                "segment_wire_test",
+                None,
+                row.clone(),
+            )
+            .await
+            .expect("publish root presentation completion");
+    }
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain presentation events");
+
+    let mut live_params = BTreeMap::new();
+    for _ in 0..3 {
+        let notification = client.read_next_frame().await;
+        assert_eq!(notification["method"], json!("tool.presentation.completed"));
+        let execution_id = notification["params"]["execution_id"]
+            .as_str()
+            .expect("presentation execution_id")
+            .to_string();
+        live_params.insert(execution_id, notification["params"].clone());
+    }
+    for (row, segments) in [
+        (&pair, expected_pair_segments.clone()),
+        (&fallback, expected_fallback_segments.clone()),
+        (
+            &bounded,
+            serde_json::to_value(&bounded.result_segments).expect("serialize bounded segments"),
+        ),
+    ] {
+        let params = &live_params[row.execution_id.as_str()];
+        assert_eq!(params["result_segments"], segments);
+        assert_eq!(
+            params["result_header_suffix"],
+            serde_json::to_value(&row.result_header_suffix).unwrap_or(Value::Null)
+        );
+        assert!(!json_has_key(params, "result_markdown"));
+        assert!(!json_has_key(params, "result_max_lines"));
+        assert!(!json_has_key(params, "markdown"));
+        assert_no_private_presentation_extras(params);
+        assert!(!json_has_key(params, "env"));
+    }
+    assert_eq!(
+        live_params[&bounded.execution_id]["result_segments"][0]["text"],
+        json!(wide_a)
+    );
+    assert_eq!(
+        live_params[&bounded.execution_id]["result_segments"][1]["text"],
+        json!(wide_b)
+    );
+
+    let list_id = client
+        .send_request("session.tools.list", json!({ "session_id": session_id }))
+        .await;
+    let (list_response, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    let items = list_response["result"]["items"]
+        .as_array()
+        .expect("list items");
+    assert_eq!(items.len(), 3);
+    for item in items {
+        for key in [
+            "content",
+            "preview",
+            "result_segments",
+            "result_header_suffix",
+            "result_markdown",
+            "result_max_lines",
+        ] {
+            assert!(item.get(key).is_none(), "list item leaked {key}: {item}");
+        }
+    }
+    assert_no_private_presentation_extras(&list_response["result"]);
+
+    for (row, expected_segments) in [
+        (&pair, expected_pair_segments.clone()),
+        (&fallback, expected_fallback_segments.clone()),
+        (
+            &bounded,
+            serde_json::to_value(&bounded.result_segments).expect("serialize bounded segments"),
+        ),
+    ] {
+        let view_id = client
+            .send_request(
+                "session.tools.view",
+                json!({ "session_id": session_id, "execution_id": row.execution_id }),
+            )
+            .await;
+        let (view_response, notifications) = client.read_until_response(view_id).await;
+        assert!(notifications.is_empty());
+        let detail = &view_response["result"]["presentation"];
+        assert_eq!(detail["result_segments"], expected_segments);
+        assert!(!json_has_key(detail, "result_markdown"));
+        assert!(!json_has_key(detail, "result_max_lines"));
+        assert!(!json_has_key(detail, "markdown"));
+        assert_no_private_presentation_extras(&view_response["result"]);
+    }
+
+    let child_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({ "session_id": session_id, "child_agent_id": child_agent_id }),
+        )
+        .await;
+    let (child_response, notifications) = client.read_until_response(child_id).await;
+    assert!(notifications.is_empty());
+    let child_messages = child_response["result"]["messages"]
+        .as_array()
+        .expect("child view messages");
+    assert_eq!(child_messages.len(), 3);
+    assert_eq!(
+        child_messages[1]["presentation"]["result_segments"],
+        expected_pair_segments
+    );
+    assert_eq!(
+        child_messages[2]["presentation"]["result_segments"],
+        expected_fallback_segments
+    );
+    assert!(!json_has_key(&child_response, "result_markdown"));
+    assert!(!json_has_key(&child_response, "result_max_lines"));
+
+    let mut without_segments = serde_json::to_value(&pair).expect("serialize pair");
+    without_segments
+        .as_object_mut()
+        .expect("presentation object")
+        .remove("result_segments");
+    let decoded: ToolPresentation =
+        serde_json::from_value(without_segments).expect("legacy absence defaults to empty");
+    assert!(decoded.result_segments.is_empty());
+    let reencoded = serde_json::to_value(&decoded).expect("reserialize decoded presentation");
+    assert!(reencoded.get("result_segments").is_none());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");

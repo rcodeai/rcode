@@ -217,7 +217,7 @@ Live previews honor `show_tool_output` and thinking visibility. `kind` classifie
 
 A running child reference's preview uses only one latest visible activity from the exact linked child's authoritative session and execution identity, never guessed history, arguments, or bridge text. It stays live-only and is retired when that execution completes or ownership is lost.
 
-Built-in `shell` calls use `stream`, push a bounded `tool` preview, and render canonical output as literal Markdown code through the callback. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID.
+Built-in `shell` calls use `stream` and push a bounded `tool` preview. Through the callback they render a language-tagged command fence segment (`max_lines: 4`) followed by a bare output fence segment (`max_lines: 8`) when display provenance exists, or only the bare output segment (`max_lines: 8`) otherwise. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID.
 
 Other built-ins use exact display choices: `read` adds only a success file-information suffix that distinguishes partial counts from whole-file data and omits unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
 
@@ -225,33 +225,35 @@ Other built-ins use exact display choices: `read` adds only a success file-infor
 
 `edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
 
-`edit` uses the engine's editable view, not the compact model preview. Its 16 KiB compact-JSON provider extra under `PROTO-API-13` stores only confirmed operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim lines, EOF state), and diagnostics or omission markers; `render_result` generates all markers, ranges, fences, and Markdown.
+`edit` uses the engine's editable view, not the compact model preview. Its compact-JSON provider extra under the generic 512 KiB `submit_extra` budget (`PROTO-API-13`) stores only confirmed operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim lines, EOF state), and diagnostics or omission markers; `render_result` generates all markers, ranges, fences, and Markdown.
 
 `write` and `edit` share a literal-safe `diff` fence with no leading caption or blank row on ordinary success.
 
 `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; remaining built-ins use generic `collapsible`. Display data is bounded provider-extra metadata, excluded from model input, hooks, and canonical output; no formatting is stored.
 
-Only `write`, `edit`, and `shell` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the row budget to the client. Running previews keep separate limits.
+`write` and `edit` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`). `shell` supplies 4-row command and 8-row output hints for its two-segment display, or an 8-row output hint in its output-only fallback; other built-ins leave the row budget to the client. Running previews keep separate limits.
 
 ### Result Markdown frames
 
 A tool may implement the deterministic display-only callback `Tool::render_result(&self, call, result, extra, hook_rewritten) -> Option<ToolResultDisplay>`; its default is `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, with the original assistant call, canonical result, optional accepted provider display object, and the framework's rewrite flag. The flag covers live, replay, and background reports; legacy history defaults it to false. Callback failure or panic never changes execution or re-executes tools.
 
-Nonempty returned Markdown renders directly below its tool inside a four-sided frame spanning the transcript width, with one space inside each vertical border where space permits. The header sits in the top edge: the corner replaces the status glyph, the title aligns with unframed titles after their glyph and space, and one space separates header text from each horizontal rule where width permits. Status colors apply to text only; corners and rules use the neutral frame color.
+Nonempty returned segments render directly below the tool inside a four-sided frame spanning the transcript width, separated from adjacent rendered segments by dividers, with one space inside each vertical border where space permits. The header sits in the top edge: the corner replaces the status glyph, the title aligns with unframed titles after their glyph and space, and one space separates header text from each horizontal rule where width permits. Status colors apply to text only; corners and rules use the neutral frame color.
 
 Do not frame tools without a result. Apply terminal safety and visibility controls, sanitize Markdown and previews, and wrap result bodies within the inset inside the frame (`PROTO-API-13`). Unframed transcript rows preserve the transcript's outer inset. Frames are local paint only: they never alter identity, history, Plain output, or daemon events.
 
-Rendered Markdown is limited to 65536 Unicode scalar values including an explicit `[truncated]` omission marker, identical for live and restored displays. Callback Markdown is never stored; replay resolves the visible provider and recomputes the frame from validated history and saved display metadata without re-executing the tool.
+Each segment carries `format` (`plain` or `markdown`), `text`, and optional `max_lines`; segment objects never emit a legacy `markdown` key. Each `text` is capped independently at 65,535 Unicode scalar values including `[truncated]` and any Markdown fence framing, with no aggregate cap. TUI renders `Markdown` segments through sanitized Markdown and `Plain` segments as inert plain text without markup interpretation. Callback text is never stored; replay resolves the visible provider and recomputes segments through the validated provider callback.
 
 ### Result modes, suffixes, and `/toolresult`
 
 `frontend.cli.tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 4, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch; explicit `/tools` detail stays available.
 
-`brief` counts visual wrapped rows, not source lines or characters; `result_max_lines` is advisory and never a server-side cut. Rendered Markdown keeps the 65536-character cap including `[truncated]`, identical live and restored. Mode changes reproject retained and live results across focused and parked sessions plus child inspectors, with no stale caches.
+`brief` counts visual wrapped rows independently per segment, not source lines or characters; each segment's `max_lines` is advisory and never a server-side cut. Each segment keeps its 65,535-scalar cap including `[truncated]`, with no aggregate cap. Mode changes reproject retained and live results across focused and parked sessions plus child inspectors, with no stale caches.
 
 In TUI builds, `/toolresult [hidden|brief|full]` selects a mode explicitly or cycles hidden → brief → full → hidden; completion and help describe each choice, and invalid arguments change nothing. The choice is temporary for this TUI instance until a newer effective configuration version and is never persisted; Plain CLI and daemon do not use it.
 
-A provider returns `ToolResultDisplay { markdown, max_lines, header_suffix, failure_reason }`; `ToolResultDisplay::markdown(text)` sets only Markdown. `result_max_lines` is an advisory visual-row hint preserved only with Markdown. `result_header_suffix` is terminal-safe single-line plain text of at most 256 Unicode scalar values, kept at the very end of the header, and may stand alone with empty Markdown.
+A provider returns `ToolResultDisplay { segments, header_suffix, failure_reason }`, where `segments` is an ordered `Vec<ToolResultSegment>` of `{ format, text, max_lines? }` blocks. `format` is the snake_case `TextFormat` (`"plain"` or `"markdown"`), each `text` holds at most 65,535 Unicode scalars, and `max_lines` is an optional advisory `NonZeroU16` hint kept only with nonempty `text`.
+
+`ToolPresentation` exposes this array as `result_segments` (omitted when empty, defaulting to empty). There are no singular `markdown`/`max_lines` or `result_markdown`/`result_max_lines` fields; legacy rows without `result_segments` never reconstruct bodies from removed keys. `result_header_suffix` is terminal-safe single-line plain text of at most 256 Unicode scalar values, kept at the very end of the header and allowed with empty `segments`.
 
 `failure_reason` is an optional tool-owned reason honored only for confirmed failures and never rendered as Markdown or the header suffix; affected tools include virtual-aware `read`, `write`, and `edit`.
 
@@ -259,7 +261,7 @@ Clients show a separate rewrite notice once when `hook_rewritten` is true, even 
 
 ### Provider display extra, identity, and replay
 
-`ToolPresentationHandle::submit_extra` accepts one provider display object per invocation, at most 16 KiB as compact JSON. Duplicate, late, or oversized submissions are rejected without replacing accepted data. Submission closes at execution return or cancellation.
+`ToolPresentationHandle::submit_extra` accepts one provider observation object per invocation, at most 512 KiB as compact serialized JSON for every provider, built-in or custom. This storage limit is independent of per-segment Markdown caps. Duplicate, late, or oversized submissions are rejected without replacing accepted data. Submission closes at execution return or cancellation.
 
 Only a confirmed result retains accepted extra; unobserved, malformed, rejected, or unknown outcomes discard it. It is stored as optional `DialogMessage.extra.tool_presentation.provider_extra` alongside the canonical tool result.
 
@@ -307,7 +309,11 @@ Previews are display-only submitted context, never an applied result. For a `rea
 
 A `default_read_chars` of `0` states that the default character cap is disabled and the full default selection is bounded by the output budget, never `First 0 characters`. Explicit bounds list their inclusive ranges and ignore `default_read_chars`; legacy previews omitting the field default to `8000`.
 
-Edit preimage previews identify the full pre-edit read, write previews carry the complete submitted content, and edit previews include the edit mode and complete effective instructions. All preview text is inert, with controls escaped and line breaks preserved. Plain prints the complete preview; TUI shows compact details with visible overflow and the entire text under `F2`.
+Edit preimage previews identify the full pre-edit read, write previews carry the complete submitted content, and edit previews include the edit mode and complete effective instructions. A `read` preview also has optional `content` (`{ format, text }`, with snake_case `format` `"plain"` or `"markdown"`), omitted when absent and on older senders, ordinary disk reads, and unsupported providers. `content` is reviewer-only display text, never authority or a version token.
+
+Only a virtual `Read` hop decided by `Ask` consults its pinned provider's reviewer-only preview hook; the runtime applies the invocation's captured selection and `default_read_chars` to the returned text. When `content` is present, clients render `content.text` as the preview body while keeping the range label. All preview text stays inert, with controls escaped and line breaks preserved.
+
+For `format: Plain`, TUI uses inert plain lines without Markdown or syntax interpretation; for `Markdown`, it uses the sanitized Markdown path. Plain CLI prints the complete escaped body. TUI compact details wrap at actual inner width and clip with an overflow indicator to at most eight painted rows and half the screen, whereas `F2` keeps the complete body in the scrollable fullscreen popup.
 
 Each prompt requires an explicit allow-once or deny choice. Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain handles pending requests sequentially.
 

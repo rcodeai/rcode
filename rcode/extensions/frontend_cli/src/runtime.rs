@@ -2599,8 +2599,7 @@ impl Ui {
         let mut summary = presentation.clone();
         summary.content = None;
         summary.preview = None;
-        summary.result_markdown = None;
-        summary.result_max_lines = None;
+        summary.result_segments.clear();
         summary.result_header_suffix = None;
         if let Some(existing) = self
             .tool_summaries
@@ -11384,8 +11383,7 @@ mod transcript_isolation_tests {
             parent_execution_id: None,
             content: Some(content.to_string()),
             preview: None,
-            result_markdown: None,
-            result_max_lines: None,
+            result_segments: Vec::new(),
             result_header_suffix: None,
             target: None,
             hook_rewritten: false,

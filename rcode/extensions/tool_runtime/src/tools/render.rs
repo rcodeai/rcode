@@ -233,21 +233,20 @@ pub(crate) fn fenced_literal_markdown(text: &str) -> Option<String> {
     Some(fenced_block("", text))
 }
 
-/// Wraps an already-marked diff body in the shared literal-safe `diff` fence. The fence is
-/// longer than any backtick run in the body, so diff content can never close or inject it; the
-/// result has no leading caption or blank row.
-///
-/// Spec: TOOL-API-04, PROTO-API-13
-pub(crate) fn diff_fence(body: &str) -> String {
-    fenced_block(DIFF_LANGUAGE, body)
+/// Wraps an already-marked diff body in a literal-safe `diff` fence bounded to `max_chars`
+/// Unicode scalars on the complete block. When clipping is needed, an explicit omission marker
+/// and the closing fence are pre-budgeted inside the cap.
+pub(crate) fn bounded_diff_fence(body: &str, max_chars: usize) -> String {
+    bounded_fenced_block(DIFF_LANGUAGE, body, max_chars)
 }
 
-/// Formats requested file content as an additions-only fenced diff. Every content line is
+/// Formats requested file content as an additions-only fenced diff bounded to `max_chars`
+/// Unicode scalars including both delimiters and any omission marker. Every content line is
 /// prefixed with `+`; blank lines become a bare `+`, and a trailing newline does not add an
 /// extra empty added line. Empty content has no fenced display.
 ///
 /// Spec: TOOL-API-04, PROTO-API-13
-pub(crate) fn additions_only_diff_markdown(content: &str) -> Option<String> {
+pub(crate) fn additions_only_diff_markdown(content: &str, max_chars: usize) -> Option<String> {
     if content.is_empty() {
         return None;
     }
@@ -260,7 +259,33 @@ pub(crate) fn additions_only_diff_markdown(content: &str) -> Option<String> {
         body.push('+');
         body.push_str(line);
     }
-    Some(diff_fence(&body))
+    Some(bounded_fenced_block(DIFF_LANGUAGE, &body, max_chars))
+}
+
+fn bounded_fenced_block(language: &str, body: &str, max_chars: usize) -> String {
+    let full = fenced_block(language, body);
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    let mut offsets: Vec<usize> = body.char_indices().map(|(index, _)| index).collect();
+    offsets.push(body.len());
+    let assemble = |count: usize| -> String {
+        let prefix = &body[..offsets[count]];
+        let fence = "`".repeat(longest_backtick_run(prefix).saturating_add(1).max(3));
+        format!("{fence}{language}\n{prefix}\n[truncated]\n{fence}")
+    };
+    let fits = |count: usize| -> bool { assemble(count).chars().count() <= max_chars };
+    let mut low = 0;
+    let mut high = offsets.len() - 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    assemble(low)
 }
 
 fn fenced_block(language: &str, body: &str) -> String {
@@ -296,7 +321,7 @@ fn longest_backtick_run(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        additions_only_diff_markdown, compact_path, diff_fence, fenced_literal_markdown,
+        additions_only_diff_markdown, bounded_diff_fence, compact_path, fenced_literal_markdown,
         read_extra_clipped, read_target, READ_FILE_CLIPPED_EXTRA,
     };
     use std::path::MAIN_SEPARATOR;
@@ -593,9 +618,10 @@ mod tests {
 
     #[test]
     fn diff_fence_wraps_marked_body_without_caption_or_blank_row() {
-        assert_eq!(diff_fence(" a\n-b\n+c\n"), "```diff\n a\n-b\n+c\n```");
+        let max = rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS;
+        assert_eq!(bounded_diff_fence(" a\n-b\n+c\n", max), "```diff\n a\n-b\n+c\n```");
         assert_eq!(
-            diff_fence("--- a\n+++ b\n```\n+x\n"),
+            bounded_diff_fence("--- a\n+++ b\n```\n+x\n", max),
             "````diff\n--- a\n+++ b\n```\n+x\n````"
         );
     }
@@ -632,29 +658,58 @@ mod tests {
     #[test]
     fn diff_marks_blank_lines_and_escapes_fences() {
         assert_eq!(
-            additions_only_diff_markdown("a\n\n```b\n").as_deref(),
+            additions_only_diff_markdown("a\n\n```b\n", rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS).as_deref(),
             Some("````diff\n+a\n+\n+```b\n````")
         );
     }
 
     #[test]
     fn diff_handles_trailing_newlines_and_empty_content() {
-        assert_eq!(additions_only_diff_markdown(""), None);
+        assert_eq!(additions_only_diff_markdown("", rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS), None);
         assert_eq!(
-            additions_only_diff_markdown("\n").as_deref(),
+            additions_only_diff_markdown("\n", rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS).as_deref(),
             Some("```diff\n+\n```")
         );
         assert_eq!(
-            additions_only_diff_markdown("a\nb\n").as_deref(),
+            additions_only_diff_markdown("a\nb\n", rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS).as_deref(),
             Some("```diff\n+a\n+b\n```")
         );
         assert_eq!(
-            additions_only_diff_markdown("a\n\n").as_deref(),
+            additions_only_diff_markdown("a\n\n", rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS).as_deref(),
             Some("```diff\n+a\n+\n```")
         );
         assert_eq!(
-            additions_only_diff_markdown("plain").as_deref(),
+            additions_only_diff_markdown("plain", rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS).as_deref(),
             Some("```diff\n+plain\n```")
         );
+    }
+
+    #[test]
+    fn oversized_unicode_diffs_keep_marker_and_closing_fence_within_cap() {
+        let budget = rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS;
+        let suffix = "\n\n[truncated]";
+        let overhead = "```diff\n".chars().count()
+            + "\n```".chars().count()
+            + "+".chars().count()
+            + suffix.chars().count();
+        let stored = "😀".repeat(budget - overhead);
+        let body = format!("+{stored}");
+        let fitted = bounded_diff_fence(&body, budget - suffix.chars().count());
+        assert_eq!(fitted, format!("```diff\n+{stored}\n```"));
+        assert_eq!(format!("{fitted}{suffix}").chars().count(), budget);
+
+        let clipped = bounded_diff_fence(&body, fitted.chars().count() - 1);
+        assert!(clipped.chars().count() <= fitted.chars().count() - 1);
+        assert!(clipped.contains("[truncated]"));
+        assert_eq!(clipped.lines().next(), fitted.lines().next());
+        assert_eq!(clipped.lines().last(), fitted.lines().last());
+
+        let write = additions_only_diff_markdown(&"😀".repeat(70_000), 65_535).expect("write diff");
+        assert!(write.chars().count() <= 65_535);
+        let first = write.lines().next().expect("opening fence");
+        let fence_len = first.bytes().take_while(|b| *b == b'`').count();
+        assert!(fence_len >= 3 && first[fence_len..].starts_with("diff"));
+        assert!(write.contains("[truncated]"));
+        assert_eq!(write.lines().last(), Some("`".repeat(fence_len).as_str()));
     }
 }

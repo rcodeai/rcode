@@ -96,6 +96,7 @@ impl ReadSelection {
             start_char: self.start_char,
             end_char: self.end_char,
             default_read_chars,
+            content: None,
         }
     }
 
@@ -727,6 +728,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 12_000,
+                content: None,
             }
         );
         assert_eq!(
@@ -737,6 +739,7 @@ mod tests {
                 start_char: None,
                 end_char: None,
                 default_read_chars: 0,
+                content: None,
             }
         );
     }

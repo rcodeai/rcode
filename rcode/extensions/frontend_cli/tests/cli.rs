@@ -2292,8 +2292,7 @@ fn tool_presentation_fixture(
         parent_execution_id: None,
         content: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         target: None,
         hook_rewritten: false,
@@ -4284,7 +4283,11 @@ async fn submits_focused_turn_and_isolates_background_events() {
     second_completed.summary = "second result".to_string();
     second_completed.content = Some("second-tool-data".to_string());
     second_completed.preview = None;
-    second_completed.result_markdown = Some("**second-result-markdown**".to_string());
+    second_completed.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**second-result-markdown**".to_string(),
+        max_lines: None,
+    }];
     second_completed.duration_ms = Some(7);
     publish(
         &root_tool_scope,
@@ -4299,7 +4302,11 @@ async fn submits_focused_turn_and_isolates_background_events() {
     first_completed.summary = "first result".to_string();
     first_completed.content = Some("first-tool-data".to_string());
     first_completed.preview = None;
-    first_completed.result_markdown = Some("**first-result-markdown**".to_string());
+    first_completed.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**first-result-markdown**".to_string(),
+        max_lines: None,
+    }];
     first_completed.duration_ms = Some(3);
     publish(
         &root_tool_scope,
@@ -4547,7 +4554,11 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
         max_lines: 2,
         kind: ToolPreviewKind::Status,
     });
-    presentation.result_markdown = Some("**private result markdown**".to_string());
+    presentation.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**private result markdown**".to_string(),
+        max_lines: None,
+    }];
     presentation.duration_ms = Some(9);
     let mut report = tool_presentation_fixture(
         &session_id,
@@ -4723,7 +4734,11 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     completed.summary = "stream complete".to_string();
     completed.content = Some("stream final body".to_string());
     completed.preview = None;
-    completed.result_markdown = Some("**stream result markdown**".to_string());
+    completed.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**stream result markdown**".to_string(),
+        max_lines: None,
+    }];
     completed.duration_ms = Some(12);
     publish(&tool_scope, &topics::TOOL_PRESENTATION_COMPLETED, completed).await;
 
@@ -4740,7 +4755,11 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     failed_collapsible.status = ToolPresentationStatus::Failed;
     failed_collapsible.summary = "write rejected".to_string();
     failed_collapsible.content = Some("collapsible secret body".to_string());
-    failed_collapsible.result_markdown = Some("**failed result markdown**".to_string());
+    failed_collapsible.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**failed result markdown**".to_string(),
+        max_lines: None,
+    }];
     failed_collapsible.duration_ms = Some(4);
     controller.set_tool_presentations(vec![failed_collapsible.clone()]);
     publish(
@@ -6939,7 +6958,11 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
         max_lines: 2,
         kind: ToolPreviewKind::Tool,
     });
-    post_tool.result_markdown = Some("**post-reload-markdown**".to_string());
+    post_tool.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**post-reload-markdown**".to_string(),
+        max_lines: None,
+    }];
     post_tool.duration_ms = Some(5);
     publish(
         &post_tool_scope,

@@ -405,20 +405,45 @@ fn to_display_line(line: &HunkLine<'_, str>, prefix: Option<&str>) -> DisplayLin
 }
 
 fn prefix_for_extra_budget(text: &str, budget: usize) -> (&str, usize) {
+    // Bound only the single oversized stored line prefix so its rendered diff block (line
+    // marker + fence + language tag + closing fence) and `[truncated]` suffix fit the exact
+    // PROTO segment scalar cap. Ordinary 512 KiB extra rows keep natural whole rows.
+    let max_line_scalars = max_stored_line_scalars();
     let mut used = 0usize;
     let mut end = 0usize;
+    let mut scalars = 0usize;
     for character in text.chars() {
+        if scalars >= max_line_scalars {
+            break;
+        }
         let cost = escaped_char_len(character);
         if used.saturating_add(cost) > budget {
             break;
         }
         used += cost;
         end += character.len_utf8();
+        scalars += 1;
         if used == budget {
             break;
         }
     }
     (&text[..end], used)
+}
+
+fn max_stored_line_scalars() -> usize {
+    // Derived dynamically from the exact framing the renderer wraps around the body: opening
+    // fence + tag + newline, closing newline + fence, the added-row `+` prefix and the trailing
+    // `\n\n[truncated]` suffix. Hunk line texts carry no trailing newline, so `fenced_block`
+    // always inserts the closing newline counted in `close`.
+    let open = "```diff\n".chars().count();
+    let close = "\n```".chars().count();
+    let line_marker = "+".chars().count();
+    let suffix = "\n\n[truncated]".chars().count();
+    rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS
+        - open
+        - close
+        - line_marker
+        - suffix
 }
 
 fn escaped_char_len(character: char) -> usize {

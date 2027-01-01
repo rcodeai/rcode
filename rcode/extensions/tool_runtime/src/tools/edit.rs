@@ -9,7 +9,7 @@ mod source;
 mod virtual_edit;
 mod virtual_source;
 
-use super::render::{compact_path, diff_fence};
+use super::render::{bounded_diff_fence, compact_path};
 use self::display::{DisplayFile, DisplayHunk, DisplayLine, decode_extra};
 use crate::config::{self, EditMode as ConfigEditMode};
 use crate::executor::DESCRIPTION_ARGUMENT;
@@ -34,7 +34,8 @@ use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     keys, validate_tool_description, AgentContextState, ParamType, Tool, ToolCallRequest,
     ToolCallResult, ToolDefinition, ToolPresentationHandle, ToolPresentationHints,
-    ToolResultDisplay, VirtualFileInstanceId, VirtualFileVersion, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
+    ToolResultDisplay, ToolResultSegment, VirtualFileInstanceId, VirtualFileVersion, WorkspacePolicy,
+    TOOL_DESCRIPTION_ARGUMENT,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1510,10 +1511,16 @@ impl Tool for EditTool {
         if markdown.is_none() && failure_reason.is_none() {
             return None;
         }
-        let max_lines = markdown.as_ref().and_then(|_| NonZeroU16::new(8));
+        let segments = markdown
+            .into_iter()
+            .map(|markdown| ToolResultSegment {
+                text: markdown,
+                format: rcode_protocol::TextFormat::Markdown,
+                max_lines: NonZeroU16::new(8),
+            })
+            .collect();
         Some(ToolResultDisplay {
-            markdown: markdown.unwrap_or_default(),
-            max_lines,
+            segments,
             header_suffix: None,
             failure_reason,
         })
@@ -1549,28 +1556,38 @@ fn render_edit_display(
     let observation = decode_extra(extra?)?;
     let virtual_envelope =
         observation.virtual_dispatch && crate::virtual_output::is_envelope(&result.output);
-    let mut sections: Vec<String> = Vec::new();
-    if let Some(diff) = render_display_files(&observation.files, hook_rewritten, result.is_error) {
-        sections.push(diff_fence(&diff));
-    }
+    let mut tail_sections: Vec<String> = Vec::new();
     if !observation.warnings.is_empty() {
-        sections.push(fenced_literal_markdown(&format!(
+        tail_sections.push(fenced_literal_markdown(&format!(
             "Warnings:\n{}",
             observation.warnings.join("\n")
         ))?);
     }
     if !observation.rejections.is_empty() {
-        sections.push(fenced_literal_markdown(&format!(
+        tail_sections.push(fenced_literal_markdown(&format!(
             "Rejections:\n{}",
             observation.rejections.join("\n")
         ))?);
     }
     if observation.truncated {
-        sections.push("[truncated]".to_string());
+        tail_sections.push("[truncated]".to_string());
     }
     if result.is_error && !result.output.is_empty() && !virtual_envelope {
-        sections.push(fenced_literal_markdown(&result.output)?);
+        tail_sections.push(fenced_literal_markdown(&result.output)?);
     }
+    let tail_chars: usize = tail_sections.iter().map(|section| section.chars().count()).sum();
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(diff) = render_display_files(&observation.files, hook_rewritten, result.is_error) {
+        let reserved = if tail_sections.is_empty() {
+            0
+        } else {
+            tail_chars + 2
+        };
+        let budget = rcode_protocol::TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS
+            .saturating_sub(reserved);
+        sections.push(bounded_diff_fence(&diff, budget));
+    }
+    sections.extend(tail_sections);
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 

@@ -15,7 +15,7 @@ struct PresentationWrite {
     status: ToolPresentationStatus,
     revision: u64,
     preview: Option<ToolPreview>,
-    result_markdown: Option<String>,
+    result_segments: Vec<rcode_protocol::ToolResultSegment>,
     summary: String,
     mode: ToolPresentationMode,
     duration_ms: Option<u64>,
@@ -87,7 +87,7 @@ impl Surface for PreviewSurface {
                 status: presentation.status,
                 revision: presentation.revision,
                 preview: presentation.preview.clone(),
-                result_markdown: presentation.result_markdown.clone(),
+                result_segments: presentation.result_segments.clone(),
                 summary: presentation.summary.clone(),
                 mode: presentation.mode,
                 duration_ms: presentation.duration_ms,
@@ -189,8 +189,7 @@ fn tool_presentation(
         duration_ms: None,
         turn_interval: None,
         preview: None,
-        result_markdown: None,
-        result_max_lines: None,
+        result_segments: Vec::new(),
         result_header_suffix: None,
         target: None,
         hook_rewritten: false,
@@ -311,7 +310,11 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
         ToolPresentationStatus::Succeeded,
     );
     completed.summary = "root summary".to_string();
-    completed.result_markdown = Some("**framed result**".to_string());
+    completed.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**framed result**".to_string(),
+        max_lines: None,
+    }];
     let child_tool = with_preview(
         tool_presentation(
             &session_id,
@@ -403,7 +406,7 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
                 write.status,
                 write.revision,
                 preview_message(&write.preview).map(str::to_string),
-                write.result_markdown.clone(),
+                write.result_segments.first().map(|s| s.text.clone()),
             ))
             .collect::<Vec<_>>(),
         vec![
@@ -450,7 +453,7 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
     assert_eq!(summary.summary, "root summary");
     assert!(summary.content.is_none());
     assert!(summary.preview.is_none());
-    assert!(summary.result_markdown.is_none());
+    assert!(summary.result_segments.is_empty());
 }
 
 #[tokio::test]
@@ -541,7 +544,11 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         3,
         ToolPresentationStatus::Succeeded,
     );
-    terminal.result_markdown = Some("**done**".to_string());
+    terminal.result_segments = vec![rcode_protocol::ToolResultSegment {
+        format: rcode_protocol::TextFormat::Markdown,
+        text: "**done**".to_string(),
+        max_lines: None,
+    }];
     deliver(
         &mut ui,
         &iteration_scope,
@@ -572,7 +579,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
                 write.revision,
                 write.status,
                 preview_message(&write.preview).map(str::to_string),
-                write.result_markdown.clone(),
+                write.result_segments.first().map(|s| s.text.clone()),
             ))
             .collect::<Vec<_>>(),
         vec![
@@ -604,7 +611,10 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
     assert_eq!(stored.status, ToolPresentationStatus::Succeeded);
     assert_eq!(stored.revision, 3);
     assert!(stored.preview.is_none());
-    assert_eq!(stored.result_markdown.as_deref(), Some("**done**"));
+    assert_eq!(
+        stored.result_segments.first().map(|s| s.text.as_str()),
+        Some("**done**")
+    );
     let summary = ui
         .tool_summaries
         .iter()
@@ -612,7 +622,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         .expect("summary");
     assert!(summary.content.is_none());
     assert!(summary.preview.is_none());
-    assert!(summary.result_markdown.is_none());
+    assert!(summary.result_segments.is_empty());
 }
 
 #[tokio::test]

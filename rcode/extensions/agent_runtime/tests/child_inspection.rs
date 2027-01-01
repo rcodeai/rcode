@@ -875,8 +875,8 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             running_launch.revision >= authoritative_running.revision,
             "refreshed view presentation must not regress the authoritative revision"
         );
-        assert_eq!(
-            running_launch.result_markdown, None,
+        assert!(
+            running_launch.result_segments.is_empty(),
             "no callback result or implicit raw rendering before settlement"
         );
         let running_json =
@@ -914,7 +914,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             authoritative_settled.revision > authoritative_running.revision,
             "settlement must advance the authoritative revision"
         );
-        assert_eq!(authoritative_settled.result_markdown, None);
+        assert!(authoritative_settled.result_segments.is_empty());
         let live_started = live_a
             .live
             .iter()
@@ -934,7 +934,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             "settled grandchild preview must not remain stale: {:?}",
             live_started.preview
         );
-        assert_eq!(live_started.result_markdown, None);
+        assert!(live_started.result_segments.is_empty());
         let live_json =
             serde_json::to_string(&live_a).expect("serialize live A child view");
         assert!(
@@ -946,7 +946,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             "live parent child view retained a stale nested preview: {live_json}"
         );
         assert!(
-            !live_json.contains("\"preview\"") && !live_json.contains("\"result_markdown\""),
+            !live_json.contains("\"preview\"") && !live_json.contains("\"result_segments\""),
             "cleared display fields must be omitted from live child view: {live_json}"
         );
         assert!(
@@ -981,7 +981,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
         );
         assert_eq!(live_presentation.content, None);
         assert_eq!(live_presentation.preview, None);
-        assert_eq!(live_presentation.result_markdown, None);
+        assert!(live_presentation.result_segments.is_empty());
         assert_eq!(
             live_presentation.references,
             vec![ToolReference::Subagent {
@@ -1013,7 +1013,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             "settled parent child view retained a stale nested preview: {settled_json}"
         );
         assert!(
-            !settled_json.contains("\"preview\"") && !settled_json.contains("\"result_markdown\""),
+            !settled_json.contains("\"preview\"") && !settled_json.contains("\"result_segments\""),
             "settled child view must omit cleared display fields: {settled_json}"
         );
         assert!(
@@ -1054,7 +1054,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
         );
         assert_eq!(settled_presentation.content, None);
         assert_eq!(settled_presentation.preview, None);
-        assert_eq!(settled_presentation.result_markdown, None);
+        assert!(settled_presentation.result_segments.is_empty());
         assert_eq!(
             settled_presentation.references,
             vec![ToolReference::Subagent {

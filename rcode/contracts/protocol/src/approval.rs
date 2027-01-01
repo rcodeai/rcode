@@ -100,6 +100,53 @@ impl ApprovalOperation {
     }
 }
 
+/// Shared text rendering format for display-only tool segments and approval preview content.
+///
+/// Spec: PROTO-API-04, PROTO-API-13
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextFormat {
+    Plain,
+    Markdown,
+}
+
+/// Optional reviewer-only formatted content attached to a `Read` approval preview.
+///
+/// Display-only; never carries a version token, authority or committed-result claim.
+///
+/// Spec: PROTO-API-04
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPreviewContent {
+    pub format: TextFormat,
+    pub text: String,
+}
+
+impl std::fmt::Debug for ApprovalPreviewContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalPreviewContent")
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Process-local preview result returned by `VirtualFileProvider::read_approval_preview`.
+///
+/// Never serialized into the broker request or wire preview: `version` stays private to
+/// tool runtime solely for post-approval stale comparison and is never a read grant.
+///
+/// Spec: PROTO-API-04
+#[derive(Clone, PartialEq, Eq)]
+pub struct VirtualReadApprovalPreview {
+    pub content: ApprovalPreviewContent,
+    pub version: Option<crate::VirtualFileVersion>,
+}
+
+impl std::fmt::Debug for VirtualReadApprovalPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualReadApprovalPreview").finish_non_exhaustive()
+    }
+}
+
 /// Display-only file preview attached to one live approval request (`PROTO-API-04`).
 ///
 /// The preview shows proposed or observed file content to authorized reviewers without replacing
@@ -123,6 +170,8 @@ pub enum FileApprovalPreview {
         end_char: Option<u64>,
         #[serde(default = "default_preview_read_chars")]
         default_read_chars: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<ApprovalPreviewContent>,
     },
     /// Full internal read for an edit preimage.
     EditPreimage,
