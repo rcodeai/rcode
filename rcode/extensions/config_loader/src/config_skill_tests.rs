@@ -72,7 +72,7 @@ async fn config_skill_is_discoverable_without_user_configuration_and_loads_lazil
         .expect("config_loader initializes the canonical root SkillRegistry");
     let catalog = registry.catalog(scope, None).expect("catalog");
     assert_eq!(
-        catalog.configured_byte_budget,
+        catalog.configured_char_budget,
         usize::MAX,
         "built-in skill must not narrow the catalog budget"
     );
