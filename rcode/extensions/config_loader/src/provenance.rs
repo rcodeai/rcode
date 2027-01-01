@@ -1570,13 +1570,7 @@ fn paths_intersect(left: &[String], right: &[String]) -> bool {
 }
 
 fn combine_flags(target: &mut SourceFlags, source: SourceFlags) {
-    target.built_in_default |= source.built_in_default;
-    target.preset_default |= source.preset_default;
-    target.file |= source.file;
-    target.preset_override |= source.preset_override;
-    target.environment_override |= source.environment_override;
-    target.extension_override |= source.extension_override;
-    target.temporary_overlay |= source.temporary_overlay;
+    *target = target.union(source);
 }
 
 fn has_any_flag(flags: SourceFlags) -> bool {
@@ -1587,6 +1581,10 @@ fn has_any_flag(flags: SourceFlags) -> bool {
         || flags.environment_override
         || flags.extension_override
         || flags.temporary_overlay
+        || flags.project_shared_file
+        || flags.project_shared_extension
+        || flags.project_local_file
+        || flags.project_local_extension
 }
 
 fn apply_environment_source_tree(
@@ -1926,14 +1924,14 @@ fn selection_intersects_descendant(
 mod tests {
     use super::{
         AcceptedProof, CandidateProvenance, LoaderCore, Lookup, RetainedLineage,
-        SnapshotParticipation, SnapshotProof, SourceLayer, SourceNode,
+        SnapshotParticipation, SnapshotProof, SourceLayer, SourceNode, combine_flags, has_any_flag,
     };
     use rcode_config_contract::{
         ApplyTiming, AuxiliaryInput, BindingRegistry, DisclosurePolicy, FactDeclaration, FactKey,
         FieldAbsent, FieldDeclaration, FieldKey, FieldNull, MemberSelection, OwnerDeclaration,
         PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey,
         PresentationMetadata, ProtectedPath, ProtectedPathSegment, RestartDeclaration,
-        SectionAbsent, SectionNull, UnknownFields,
+        SectionAbsent, SectionNull, SourceFlags, UnknownFields,
     };
     use rcode_core::{
         ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigSnapshot, ConfigStore,
@@ -2215,6 +2213,50 @@ mod tests {
         provenance.source_for_segments(
             &path.iter().map(|part| (*part).to_string()).collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn workspace_provenance_flags_stay_distinct_and_union_all_layers() {
+        for project_flags in [
+            SourceFlags { project_shared_file: true, ..SourceFlags::default() },
+            SourceFlags { project_shared_extension: true, ..SourceFlags::default() },
+            SourceFlags { project_local_file: true, ..SourceFlags::default() },
+            SourceFlags { project_local_extension: true, ..SourceFlags::default() },
+        ] {
+            assert!(has_any_flag(project_flags));
+            assert!(!project_flags.file && !project_flags.extension_override);
+            assert_eq!(
+                project_flags.effective_origin(),
+                rcode_config_contract::EffectiveOrigin::Workspace,
+            );
+        }
+
+        let mut combined = SourceFlags {
+            built_in_default: true,
+            project_shared_file: true,
+            ..SourceFlags::default()
+        };
+        combine_flags(
+            &mut combined,
+            SourceFlags {
+                project_shared_extension: true,
+                project_local_file: true,
+                project_local_extension: true,
+                file: true,
+                ..SourceFlags::default()
+            },
+        );
+        assert!(combined.built_in_default
+            && combined.project_shared_file
+            && combined.project_shared_extension
+            && combined.project_local_file
+            && combined.project_local_extension
+            && combined.file);
+        assert!(!combined.extension_override);
+        assert_eq!(
+            combined.effective_origin(),
+            rcode_config_contract::EffectiveOrigin::Mixed,
+        );
     }
 
     #[test]

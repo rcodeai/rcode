@@ -167,10 +167,7 @@ fn present(payload: &mut ConfigPresentationPayload, owner: &OwnerRegistration) -
     let mut source = SourceFlags::default();
     for field in payload.request().metadata.field_closure() {
         let Disclosure::Known(flags) = payload.evidence().source(field) else { return Ok(()); };
-        source.built_in_default |= flags.built_in_default; source.preset_default |= flags.preset_default;
-        source.file |= flags.file; source.preset_override |= flags.preset_override;
-        source.environment_override |= flags.environment_override; source.extension_override |= flags.extension_override;
-        source.temporary_overlay |= flags.temporary_overlay;
+        source = source.union(flags);
     }
     payload.push(owner, PresentationRow::new(PRESENTATION, Disclosure::Known(Some(default)), Disclosure::Known(value), Disclosure::Known(ApplyTiming::NextUse), Disclosure::Known(source)))
 }

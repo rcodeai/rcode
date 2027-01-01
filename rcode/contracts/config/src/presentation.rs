@@ -315,6 +315,14 @@ pub enum MemberValue<'a> {
     Array(Vec<MemberValue<'a>>),
 }
 
+/// Effective layer category supplying a proven configuration value (`CQC-API-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectiveOrigin {
+    Global,
+    Workspace,
+    Mixed,
+}
+
 /// Whether safe source layers contributed to a complete presentation closure (`CQC-API-02`, `CQC-ACC-08`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceFlags {
@@ -325,6 +333,48 @@ pub struct SourceFlags {
     pub environment_override: bool,
     pub extension_override: bool,
     pub temporary_overlay: bool,
+    pub project_shared_file: bool,
+    pub project_shared_extension: bool,
+    pub project_local_file: bool,
+    pub project_local_extension: bool,
+}
+
+impl SourceFlags {
+    /// Classifies proven effective flags without treating built-in defaults as global configuration.
+    pub fn effective_origin(self) -> EffectiveOrigin {
+        let workspace = self.project_shared_file
+            || self.project_shared_extension
+            || self.project_local_file
+            || self.project_local_extension;
+        let global = self.preset_default
+            || self.file
+            || self.preset_override
+            || self.environment_override
+            || self.extension_override
+            || self.temporary_overlay;
+        match (workspace, global) {
+            (true, true) => EffectiveOrigin::Mixed,
+            (true, false) => EffectiveOrigin::Workspace,
+            (false, _) => EffectiveOrigin::Global,
+        }
+    }
+
+    /// Merges proven source contributions from multiple fields without losing any layer category.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            built_in_default: self.built_in_default || other.built_in_default,
+            preset_default: self.preset_default || other.preset_default,
+            file: self.file || other.file,
+            preset_override: self.preset_override || other.preset_override,
+            environment_override: self.environment_override || other.environment_override,
+            extension_override: self.extension_override || other.extension_override,
+            temporary_overlay: self.temporary_overlay || other.temporary_overlay,
+            project_shared_file: self.project_shared_file || other.project_shared_file,
+            project_shared_extension: self.project_shared_extension || other.project_shared_extension,
+            project_local_file: self.project_local_file || other.project_local_file,
+            project_local_extension: self.project_local_extension || other.project_local_extension,
+        }
+    }
 }
 
 /// A fail-closed value disclosure (`CQC-API-02`, `CQC-ACC-08`).
@@ -346,6 +396,7 @@ pub struct PresentationRow {
     pub origin: Disclosure<Option<SafeDisplayValue>>,
     pub origin_source: Disclosure<SourceFlags>,
     pub source: Disclosure<SourceFlags>,
+    pub effective_origin: Disclosure<EffectiveOrigin>,
 }
 
 impl PresentationRow {
@@ -368,6 +419,7 @@ impl PresentationRow {
             origin: Disclosure::Withheld,
             origin_source: Disclosure::Withheld,
             source,
+            effective_origin: effective_origin_for_source(source),
         }
     }
 
@@ -383,7 +435,15 @@ impl PresentationRow {
             origin: Disclosure::Withheld,
             origin_source: Disclosure::Withheld,
             source: Disclosure::Withheld,
+            effective_origin: Disclosure::Withheld,
         }
+    }
+}
+
+fn effective_origin_for_source(source: Disclosure<SourceFlags>) -> Disclosure<EffectiveOrigin> {
+    match source {
+        Disclosure::Known(source) => Disclosure::Known(source.effective_origin()),
+        Disclosure::Withheld => Disclosure::Withheld,
     }
 }
 
@@ -536,13 +596,7 @@ impl EvidenceSet {
             let Disclosure::Known(source) = self.source_path(path) else {
                 return Disclosure::Withheld;
             };
-            combined.built_in_default |= source.built_in_default;
-            combined.preset_default |= source.preset_default;
-            combined.file |= source.file;
-            combined.preset_override |= source.preset_override;
-            combined.environment_override |= source.environment_override;
-            combined.extension_override |= source.extension_override;
-            combined.temporary_overlay |= source.temporary_overlay;
+            combined = combined.union(source);
         }
         Disclosure::Known(combined)
     }
@@ -1058,7 +1112,8 @@ impl ConfigPresentationPayload {
     }
 
     /// Adds a row only for the proven owner and selected key; errors clear partial output (`CQC-ACC-09`).
-    pub fn push(&mut self, owner: &OwnerRegistration, row: PresentationRow) -> CoreResult<()> {
+    pub fn push(&mut self, owner: &OwnerRegistration, mut row: PresentationRow) -> CoreResult<()> {
+        row.effective_origin = effective_origin_for_source(row.source);
         if let Err(error) = self.graph.verify_presentation_owner(owner, &row.key) {
             self.discard();
             return Err(error);
@@ -1694,6 +1749,85 @@ mod tests {
             Disclosure::Known(ApplyTiming::Immediate),
             Disclosure::Known(SourceFlags::default()),
         )
+    }
+
+    #[test]
+    fn sourced_effective_origin_uses_only_proven_effective_flags() {
+        let key = PresentationKey::new("sourced_test.value", FieldPath::new(&["test", "value"]));
+        let project = SourceFlags { project_shared_file: true, ..SourceFlags::default() };
+        let local_project = SourceFlags { project_local_extension: true, ..SourceFlags::default() };
+        let cases = [
+            (SourceFlags::default(), EffectiveOrigin::Global),
+            (SourceFlags { built_in_default: true, ..SourceFlags::default() }, EffectiveOrigin::Global),
+            (SourceFlags { file: true, ..SourceFlags::default() }, EffectiveOrigin::Global),
+            (SourceFlags { preset_default: true, ..SourceFlags::default() }, EffectiveOrigin::Global),
+            (SourceFlags { temporary_overlay: true, ..SourceFlags::default() }, EffectiveOrigin::Global),
+            (project, EffectiveOrigin::Workspace),
+            (local_project, EffectiveOrigin::Workspace),
+            (SourceFlags { project_shared_extension: true, file: true, ..SourceFlags::default() }, EffectiveOrigin::Mixed),
+            (SourceFlags { project_local_file: true, preset_default: true, ..SourceFlags::default() }, EffectiveOrigin::Mixed),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(source.effective_origin(), expected);
+            let row = PresentationRow::new(
+                key,
+                Disclosure::Known(None),
+                Disclosure::Known(SafeDisplayValue::string("value")),
+                Disclosure::Known(ApplyTiming::Immediate),
+                Disclosure::Known(source),
+            );
+            assert_eq!(row.effective_origin, Disclosure::Known(expected));
+        }
+
+        let mut auxiliary_only = PresentationRow::new(
+            key,
+            Disclosure::Known(None),
+            Disclosure::Known(SafeDisplayValue::string("value")),
+            Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(SourceFlags { built_in_default: true, ..SourceFlags::default() }),
+        );
+        auxiliary_only.origin_source = Disclosure::Known(project);
+        auxiliary_only.origin = Disclosure::Known(Some(SafeDisplayValue::string("lower")));
+        assert_eq!(auxiliary_only.effective_origin, Disclosure::Known(EffectiveOrigin::Global));
+
+        let withheld = PresentationRow::default_only(key, None);
+        assert_eq!(withheld.source, Disclosure::Withheld);
+        assert_eq!(withheld.effective_origin, Disclosure::Withheld);
+
+        let union = SourceFlags {
+            built_in_default: true,
+            file: true,
+            project_shared_file: true,
+            ..SourceFlags::default()
+        }
+        .union(SourceFlags {
+            preset_default: true,
+            extension_override: true,
+            temporary_overlay: true,
+            project_shared_extension: true,
+            project_local_file: true,
+            project_local_extension: true,
+            preset_override: true,
+            environment_override: true,
+            ..SourceFlags::default()
+        });
+        assert_eq!(
+            union,
+            SourceFlags {
+                built_in_default: true,
+                preset_default: true,
+                file: true,
+                preset_override: true,
+                environment_override: true,
+                extension_override: true,
+                temporary_overlay: true,
+                project_shared_file: true,
+                project_shared_extension: true,
+                project_local_file: true,
+                project_local_extension: true,
+            }
+        );
+        assert_eq!(union.effective_origin(), EffectiveOrigin::Mixed);
     }
 
     use rcode_core::{ConfigDocument, ConfigStore};

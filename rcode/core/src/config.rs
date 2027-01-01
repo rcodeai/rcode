@@ -48,6 +48,11 @@ impl ConfigSnapshot {
         Self { version, updated_at_ms: now_ms(), document }
     }
     pub fn version(&self) -> u64 { self.version }
+    /// Constructs a detached immutable snapshot from an already-merged raw document
+    /// without creating, registering or mutating any `ConfigStore` (`CORE-API-07`).
+    pub fn detached(document: ConfigDocument, version: u64, updated_at_ms: u64) -> Arc<ConfigSnapshot> {
+        Arc::new(Self { version, updated_at_ms, document })
+    }
     pub fn document(&self) -> &ConfigDocument { &self.document }
     pub fn section<T: DeserializeOwned>(&self, namespace: &str) -> CoreResult<Option<T>> {
         self.document.get(namespace).map(|value| {
@@ -603,4 +608,29 @@ fn changed_sections(current: &ConfigDocument, candidate: &ConfigDocument) -> Vec
     changed.sort();
     changed.dedup();
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sourced_detached_snapshot_uses_caller_values_and_hides_document() {
+        let mut document = ConfigDocument::new();
+        document.insert("secret_token".to_string(), serde_json::json!("raw-secret-value"));
+        document.insert("port".to_string(), serde_json::json!(8080));
+
+        let snapshot = ConfigSnapshot::detached(document.clone(), 42, 123_456);
+        assert_eq!(snapshot.version(), 42);
+        assert_eq!(snapshot.version, 42);
+        assert_eq!(snapshot.updated_at_ms, 123_456);
+        assert_eq!(snapshot.document(), &document);
+        assert_eq!(snapshot.raw_section("port"), Some(&serde_json::json!(8080)));
+        assert_eq!(snapshot.section::<u16>("port").unwrap(), Some(8080));
+        assert!(Arc::ptr_eq(&snapshot, &snapshot.clone()));
+
+        let debug = format!("{snapshot:?}");
+        assert!(debug.contains("42") && debug.contains("123456"));
+        assert!(!debug.contains("raw-secret-value") && !debug.contains("secret_token"));
+    }
 }

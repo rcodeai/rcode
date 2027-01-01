@@ -438,13 +438,7 @@ fn complete_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<Sour
         let Disclosure::Known(source) = payload.evidence().source(field) else {
             return Disclosure::Withheld;
         };
-        combined.built_in_default |= source.built_in_default;
-        combined.preset_default |= source.preset_default;
-        combined.file |= source.file;
-        combined.preset_override |= source.preset_override;
-        combined.environment_override |= source.environment_override;
-        combined.extension_override |= source.extension_override;
-        combined.temporary_overlay |= source.temporary_overlay;
+        combined = combined.union(source);
     }
     Disclosure::Known(combined)
 }

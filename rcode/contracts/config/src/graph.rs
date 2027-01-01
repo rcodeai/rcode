@@ -135,6 +135,14 @@ impl fmt::Debug for RestartDeclaration {
     }
 }
 
+/// Static declaration scope governing whether project layers may supply a field (`CQC-API-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldScope {
+    #[default]
+    Global,
+    Workspace,
+}
+
 /// Metadata for one field's exact owner-declared semantics (`CQC-API-01`).
 #[derive(Clone, Debug)]
 pub struct FieldDeclaration {
@@ -148,6 +156,7 @@ pub struct FieldDeclaration {
     pub restart: Option<RestartDeclaration>,
     pub disclosure: DisclosurePolicy,
     pub persistence_sensitivity: PersistenceSensitivity,
+    scope: FieldScope,
     protected_name: bool,
     protected_subtree: bool,
 }
@@ -177,9 +186,21 @@ impl FieldDeclaration {
             restart,
             disclosure,
             persistence_sensitivity,
+            scope: FieldScope::Global,
             protected_name: false,
             protected_subtree: false,
         }
+    }
+
+    /// Opts this exact declared field (and its value subtree) into workspace project layers.
+    pub fn with_scope(mut self, scope: FieldScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Returns the static owner-declared field scope.
+    pub fn scope(&self) -> FieldScope {
+        self.scope
     }
 
     /// Marks the exact declared field name as public but protected (`CQC-API-02`).
@@ -864,6 +885,17 @@ impl BindingRegistry {
     ) -> Result<Option<PersistenceSensitivity>, BindingGraphError> {
         let graph = self.verify()?;
         Ok(graph.persistence_sensitivity(path))
+    }
+
+    /// Returns static declaration scope only for an exact declared field path (`CQC-API-01`).
+    pub fn field_scope(&self, path: &ConfigPath) -> Option<FieldScope> {
+        let state = lock_recover(&self.inner.state);
+        state
+            .owners
+            .iter()
+            .flat_map(|owner| owner.declaration.fields.iter())
+            .find(|field| field.path.matches_core_path(path))
+            .map(FieldDeclaration::scope)
     }
 }
 
@@ -2324,6 +2356,47 @@ mod tests {
             disclosure,
             PersistenceSensitivity::Ordinary,
         )
+    }
+
+    #[test]
+    fn sourced_field_scope_defaults_and_exact_query() {
+        let global = declared_field(
+            FieldKey::new("global_value"),
+            FieldPath::new(&["test", "global_value"]),
+            FactId::new("test.global_value"),
+            DisclosurePolicy::OwnerSafeProjection,
+        );
+        assert_eq!(global.scope(), FieldScope::Global);
+        assert_eq!(FieldScope::default(), FieldScope::Global);
+
+        let workspace = declared_field(
+            FieldKey::new("workspace_value"),
+            FieldPath::new(&["test", "workspace", "value"]),
+            FactId::new("test.workspace_value"),
+            DisclosurePolicy::OwnerSafeProjection,
+        )
+        .with_scope(FieldScope::Workspace);
+        assert_eq!(workspace.scope(), FieldScope::Workspace);
+        assert_eq!(workspace.clone().with_scope(FieldScope::Global).scope(), FieldScope::Global);
+
+        let registry = BindingRegistry::new();
+        registry.register_owner(owner("first", "test", vec![global, workspace]));
+        assert_eq!(
+            registry.field_scope(&ConfigPath::new(["test", "global_value"]).unwrap()),
+            Some(FieldScope::Global)
+        );
+        assert_eq!(
+            registry.field_scope(&ConfigPath::new(["test", "workspace", "value"]).unwrap()),
+            Some(FieldScope::Workspace)
+        );
+        for segments in [
+            &["test"][..],
+            &["test", "workspace"][..],
+            &["test", "workspace", "value", "child"][..],
+            &["test", "unregistered"][..],
+        ] {
+            assert_eq!(registry.field_scope(&ConfigPath::new(segments.iter().copied()).unwrap()), None);
+        }
     }
 
     fn never_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {

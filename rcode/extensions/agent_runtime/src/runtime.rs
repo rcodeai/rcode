@@ -19,6 +19,7 @@ use crate::memory::InMemorySessionStore;
 use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
 use async_trait::async_trait;
+use rcode_config_contract::{SourcedConfigReader, WorkspaceProjectionLease};
 use rcode_core::{ConfigSnapshot, CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
 use futures_util::FutureExt;
 use rcode_protocol::topics;
@@ -543,6 +544,8 @@ pub(crate) struct SessionHandle {
     pub(crate) routes: tokio::sync::Mutex<crate::route_state::RouteState>,
     /// Memory-only per-agent diagnostics of the last actual provider invocation (`PROTO-API-14`).
     pub(crate) dispatch_traces: crate::dispatch_trace::DispatchTraces,
+    /// Workspace projection lease held for this live incarnation and released once on close.
+    pub(crate) workspace_lease: Mutex<Option<WorkspaceProjectionLease>>,
 }
 
 impl SessionHandle {
@@ -3007,6 +3010,7 @@ impl RuntimeCore {
             balance.session_closed(&handle.session_id, handle.scope.id());
         }
         self.close_session_approvals(&handle.session_id);
+        Self::release_workspace_lease(handle);
         self.publish_live_session_count_updated().await;
         true
     }
@@ -3138,6 +3142,7 @@ impl RuntimeCore {
             }
             self.publish_live_session_count_updated().await;
             let settled = self.settle_closed_session(&handle).await;
+            Self::release_workspace_lease(&handle);
             self.active_turn_intervals.retire_session(session_id);
             self.publish_session_closed(
                 &handle,
@@ -3855,6 +3860,7 @@ impl RuntimeCore {
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
             dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
+            workspace_lease: Mutex::new(None),
         });
 
         (handle, queue_rx)
@@ -3900,6 +3906,7 @@ impl RuntimeCore {
             }
         }
         let directory = canonical_session_directory(directory)?;
+        let workspace_lease = self.acquire_workspace_lease(Some(&directory)).await;
 
         let mut meta = SessionMeta {
             session_id: session_id.clone(),
@@ -3934,7 +3941,9 @@ impl RuntimeCore {
                 expanded_fallbacks = true;
             }
         }
-        let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?
+        let capture_snapshot =
+            Self::workspace_capture_snapshot(workspace_lease.as_ref(), &snapshot);
+        let init = SessionSettingsInit::new(&self.config_bindings, capture_snapshot)?
             .with_role(role.as_deref());
         init.initialize(&mut meta)?;
         if primary_alias || expanded_fallbacks {
@@ -3953,6 +3962,7 @@ impl RuntimeCore {
         store.create_session(meta.clone()).await?;
         let (handle, queue_rx) =
             self.build_live_handle(meta.clone(), store, &config, selected.as_ref());
+        *lock_or_recover(&handle.workspace_lease) = workspace_lease;
 
         // Spec: AGT-API-03, WTR-API-01: compute the creation trust summary once for this
         // genuinely fresh session, inline only, after its Session Scope and settings exist but
@@ -3988,6 +3998,7 @@ impl RuntimeCore {
                 let removed = lock_or_recover(&self.sessions).remove(&session_id).is_some();
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
                 handle.scope.cancel();
+                Self::release_workspace_lease(&handle);
                 if removed {
                     if let Some(balance) = self.root.service::<dyn rcode_protocol::BalanceService>() {
                         balance.session_closed(&session_id, handle.scope.id());
@@ -4018,6 +4029,35 @@ impl RuntimeCore {
         }
     }
 
+    /// Acquires one workspace projection lease for the exact canonical persisted directory
+    /// before settings capture (`AGT-API-03`, `CQC-API-05`).
+    async fn acquire_workspace_lease(
+        &self,
+        directory: Option<&std::path::Path>,
+    ) -> Option<WorkspaceProjectionLease> {
+        let directory = directory?;
+        let reader = self.root.service::<dyn SourcedConfigReader>()?;
+        reader.acquire_workspace(directory).await
+    }
+
+    /// Selects the lease's published projection snapshot when available, else the root snapshot.
+    fn workspace_capture_snapshot(
+        lease: Option<&WorkspaceProjectionLease>,
+        root: &Arc<ConfigSnapshot>,
+    ) -> Arc<ConfigSnapshot> {
+        lease
+            .and_then(WorkspaceProjectionLease::read)
+            .map(|read| Arc::clone(read.snapshot()))
+            .unwrap_or_else(|| Arc::clone(root))
+    }
+
+    /// Releases the handle's held projection lease at most once.
+    fn release_workspace_lease(handle: &SessionHandle) {
+        if let Some(lease) = lock_or_recover(&handle.workspace_lease).take() {
+            lease.release();
+        }
+    }
+
     /// Admits an already-stored session without re-creating it or publishing `session.created`
     /// (`AGT-API-03`, `AGT-ACC-08`).
     async fn attach_session_inner(
@@ -4031,9 +4071,14 @@ impl RuntimeCore {
 
         let snapshot = self.root.config();
         let config = self.read_config_snapshot(&snapshot)?;
-        let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?;
         let store = self.resolve_store();
         let mut meta = store.load_session(session_id).await?;
+        // Acquire after load_session yields the persisted canonical directory and before any
+        // missing-settings/model initialization (`AGT-API-03`, `CQC-API-05`).
+        let workspace_lease = self.acquire_workspace_lease(meta.directory.as_deref()).await;
+        let capture_snapshot =
+            Self::workspace_capture_snapshot(workspace_lease.as_ref(), &snapshot);
+        let init = SessionSettingsInit::new(&self.config_bindings, capture_snapshot)?;
         // Spec: AGT-API-03, PROTO-API-01, PROTO-API-06
         init.validate_models(&meta)?;
         let existing = init.validate_stored_settings(&meta)?;
@@ -4125,6 +4170,7 @@ impl RuntimeCore {
             if let Some(existing) = sessions.get(session_id) {
                 return Ok((Arc::clone(existing), false));
             }
+            *lock_or_recover(&handle.workspace_lease) = workspace_lease;
             self.spawn_worker(&handle, queue_rx);
             sessions.insert(session_id.clone(), Arc::clone(&handle));
             self.register_agent_mailbox(session_id, &handle.agent_id, &handle.root_mailbox);

@@ -810,6 +810,7 @@ mod tests {
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
             dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
+            workspace_lease: Mutex::new(None),
         });
         WakeFixture {
             runtime,

@@ -1,7 +1,8 @@
 use crate::completion::display_path;
 use rcode_config_contract::{
     parse_editor_path, parse_editor_show_path, BindingRegistry, ConfigEditor, Disclosure,
-    DisplayRole, EditorError, EditorStatus, Inspection, InspectionUnavailable, NestedMemberInspection,
+    DisplayRole, EditorError, EditorStatus, EffectiveOrigin, Inspection, InspectionUnavailable,
+    NestedMemberInspection,
     PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
     PresentationRow, PresentationView, ProtectedEntry, ProtectedPathSegment, SafeDisplayValue,
     SaveWarning,
@@ -805,6 +806,10 @@ fn single_contributing_layer(flags: SourceFlags) -> bool {
         flags.environment_override,
         flags.extension_override,
         flags.temporary_overlay,
+        flags.project_shared_file,
+        flags.project_shared_extension,
+        flags.project_local_file,
+        flags.project_local_extension,
     ]
     .into_iter()
     .filter(|present| *present)
@@ -1362,6 +1367,10 @@ fn source_flags_text(source: SourceFlags) -> String {
         (source.environment_override, "environment override"),
         (source.extension_override, "extension override"),
         (source.temporary_overlay, "temporary overlay"),
+        (source.project_shared_file, "project-shared-file"),
+        (source.project_shared_extension, "project-shared-extension"),
+        (source.project_local_file, "project-local-file"),
+        (source.project_local_extension, "project-local-extension"),
     ];
     let mut value = String::new();
     for (present, label) in flags {
@@ -1460,7 +1469,51 @@ mod tests {
                 built_in_default: true,
                 ..SourceFlags::default()
             }),
+            effective_origin: Disclosure::Known(EffectiveOrigin::Global),
         }
+    }
+
+    #[test]
+    fn workspace_project_layer_labels_and_single_layer_detection() {
+        let mixed_projects = SourceFlags {
+            project_shared_file: true,
+            project_local_extension: true,
+            ..SourceFlags::default()
+        };
+        assert!(!single_contributing_layer(mixed_projects));
+        assert_eq!(
+            source_flags_text(mixed_projects),
+            "project-shared-file, project-local-extension"
+        );
+        for (flags, label) in [
+            (
+                SourceFlags { project_shared_file: true, ..SourceFlags::default() },
+                "project-shared-file",
+            ),
+            (
+                SourceFlags { project_shared_extension: true, ..SourceFlags::default() },
+                "project-shared-extension",
+            ),
+            (
+                SourceFlags { project_local_file: true, ..SourceFlags::default() },
+                "project-local-file",
+            ),
+            (
+                SourceFlags { project_local_extension: true, ..SourceFlags::default() },
+                "project-local-extension",
+            ),
+        ] {
+            assert!(single_contributing_layer(flags));
+            assert_eq!(source_flags_text(flags), label);
+        }
+        assert_eq!(
+            source_flags_text(SourceFlags {
+                file: true,
+                project_shared_file: true,
+                ..SourceFlags::default()
+            }),
+            "file, project-shared-file"
+        );
     }
 
     #[test]

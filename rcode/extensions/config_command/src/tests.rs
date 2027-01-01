@@ -1076,6 +1076,12 @@ fn filter_row(
         origin,
         origin_source: Disclosure::Withheld,
         source,
+        effective_origin: match source {
+            Disclosure::Known(flags) => {
+                Disclosure::Known(flags.effective_origin())
+            }
+            Disclosure::Withheld => Disclosure::Withheld,
+        },
     }
 }
 

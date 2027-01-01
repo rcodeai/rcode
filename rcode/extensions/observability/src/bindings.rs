@@ -766,13 +766,7 @@ fn merged_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<Source
         let Disclosure::Known(source) = payload.evidence().source(field) else {
             return Disclosure::Withheld;
         };
-        merged.built_in_default |= source.built_in_default;
-        merged.preset_default |= source.preset_default;
-        merged.file |= source.file;
-        merged.preset_override |= source.preset_override;
-        merged.environment_override |= source.environment_override;
-        merged.extension_override |= source.extension_override;
-        merged.temporary_overlay |= source.temporary_overlay;
+        merged = merged.union(source);
     }
     Disclosure::Known(merged)
 }
