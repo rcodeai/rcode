@@ -6,12 +6,11 @@
 //! parallel subagents isolated, while `fork_messages` takes point-in-time snapshots that
 //! diverge from the parent afterwards (`STR-API-03`, `STR-EXC-04`).
 //!
-//! Every session operation is lease-bound (`STR-API-05`): the JSONL backend serializes
-//! cooperating processes with a kernel advisory lock on a stable never-unlinked sibling
-//! `<session_id>.lock` file and keeps no writer across a lease boundary, while the memory
-//! backend uses an equivalent process-local exclusive handle. Standalone `create_session`,
-//! `load_session`, `update_session_metadata`, and `delete_session` acquire and release the same
-//! lease internally; `list_sessions` is the only passive lease-free read.
+//! Every session operation is lease-bound (`STR-API-05`): both JSONL and memory backends use
+//! process-local exclusive handles without session lock files or OS file locks, and JSONL
+//! keeps no writer across a lease boundary. Standalone `create_session`, `load_session`,
+//! `update_session_metadata`, and `delete_session` acquire and release the same lease
+//! internally; `list_sessions` is the only passive lease-free read.
 //!
 //! `SessionMeta` (`tags`, `metadata`, `extra`) and `DialogMessage::extra` round-trip losslessly
 //! through both backends (`PROTO-API-01`, `DIR-INV-04`). Terminal turn metrics are kept in an

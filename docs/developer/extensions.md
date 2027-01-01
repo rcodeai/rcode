@@ -25,7 +25,9 @@ A composition includes only its declared extensions; there is no global lifecycl
 
 `rcode-data-store` provides the root `DataStore` service over the bootstrap-selected `DataRoot` (`--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`). It owns fixed `<DataRoot>/shared` and `<DataRoot>/local` subtrees for extension directories and global small JSON data with revisions and atomic replacement. There is no `[data_store]` configuration section, and removed `shared_dir`/`local_dir` keys are rejected.
 
-Extensions read the root `Arc<DataRoot>` service and use `DataStore::data_root()` or `DataStore::extension_dir(DataScope, extension)` rather than assuming a layout. Global namespaces use typed `DataMap<T>` or raw `get`/`contains`/`keys`/`set`/`remove`/`clear`.
+A custom host that resolves or uses a `DataRoot` must acquire exclusive lifetime ownership through `rcode_data_store::bootstrap_data_root` (or `DataRootOwnership::acquire` for an already-injected root) before `Engine::init` and any root-backed I/O. Hold the non-`Clone` guard outside the Tokio runtime until after shutdown, all root I/O, and runtime worker joins. Extensions never acquire or release this root lock and never create fallback or namespace locks (`PROTO-API-15`).
+
+Extensions read the root `Arc<DataRoot>` service and use `DataStore::data_root()` or `DataStore::extension_dir(DataScope, extension)` rather than assuming a layout. Global namespaces use typed `DataMap<T>` or raw `get`/`contains`/`keys`/`set`/`remove`/`clear` with in-process serialization and CAS, never cross-process file locks.
 
 Session small data is owned exclusively by `rcode-session-store` under the session lease. DataStore delegates it through `current_session_data` and `open_session_data` and never stores session data beneath the data root. Extensions must use these provided services rather than writing session data globally.
 

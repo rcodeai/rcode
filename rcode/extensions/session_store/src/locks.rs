@@ -3,9 +3,9 @@
 //!
 //! Per-`(SessionId, AgentId)` write locks are handed out from a weak table so concurrently
 //! active contexts stay contention-free without leaking one lock per historical context.
-//! The JSONL session gate is additionally keyed by the resolved sibling lock path and shared
-//! by every store instance in the process, so cooperating instances can never invert the
-//! kernel-lock → gate → context-lock order (`STR-API-05`).
+//! The JSONL session gate is keyed by the resolved session root and shared by every store
+//! instance in the process, giving process-local exclusion with gate → context-lock order
+//! and no lock file or OS file lock (`STR-API-05`).
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -45,12 +45,11 @@ impl<K: Eq + Hash + Clone> KeyedLocks<K> {
     }
 }
 
-/// Process-wide in-process gate for one resolved JSONL lease lock file.
+/// Process-wide in-process gate for one resolved JSONL session root.
 ///
-/// The kernel lock is still the cross-process authority; this gate only orders store
-/// instances in the same process after each has acquired the kernel lock, keeping the
-/// required `kernel lock → session gate → context locks` order (`STR-API-05`).
-pub(crate) fn shared_session_gate(lock_path: PathBuf) -> Arc<AsyncMutex<()>> {
+/// Store instances in the same process serialize through this gate in
+/// `session gate → context locks` order without any OS file lock (`STR-API-05`).
+pub(crate) fn shared_session_gate(session_root: PathBuf) -> Arc<AsyncMutex<()>> {
     static GATES: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(KeyedLocks::new);
-    GATES.lock(&lock_path)
+    GATES.lock(&session_root)
 }

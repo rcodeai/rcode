@@ -24,6 +24,10 @@ When neither a root nor a home is available, `DataRoot::resolve` yields no root.
 
 The data root is restart-only, with no live relocation or working-directory fallback. Changing the root selects a new location; nothing is moved, copied, migrated, or deleted from an older location. No migration, replay, or compatibility layer exists for older directories.
 
+One physical `DataRoot` has at most one rcode host owner at a time; concurrent multi-process sharing is unsupported. Before `Engine::init` or any config, template, Vault, session, or DataStore root I/O, the composition host acquires exclusive lifetime ownership through `rcode_data_store::bootstrap_data_root` (or `DataRootOwnership::acquire` for an injected root). It retains the non-`Clone` guard until after shutdown, all root I/O, and worker-thread joins. The guard locks `<canonical_root>/.rcode-data-root.lock` without truncating or unlinking it (`PROTO-API-15`, `DST-API-05`).
+
+Extensions never acquire or release the root lock and have no fallback locks. Rootless `minimal` or Memory-only compositions with no resolved `DataRoot` acquire no lock. Explicit external targets such as an outside `session_store.data_dir`, Vault paths, or `config_loader.path` remain allowed, but the root lock covers only the physical `DataRoot`: concurrent sharing of one external target across processes or distinct `DataRoot` owners is unsupported.
+
 ```sh
 # Bootstrap option (after -- for cargo rcode-preset)
 cargo rcode-preset run chatbot -- --data-dir /path/to/rcode-data
@@ -38,13 +42,12 @@ RCODE_DATA_DIR=/path/to/rcode-data cargo rcode-preset run daemon
 
 ```text
 <DataRoot>/
+├── .rcode-data-root.lock
 ├── shared/
 │   ├── data_store/namespaces/<encoded_namespace>.json
-│   ├── data_store/namespaces/<encoded_namespace>.lock
 │   └── extensions/<encoded_extension_id>/
 └── local/
     ├── data_store/namespaces/<encoded_namespace>.json
-    ├── data_store/namespaces/<encoded_namespace>.lock
     └── extensions/<encoded_extension_id>/
 ```
 
@@ -58,7 +61,7 @@ Store-owned leaf names use an injective portable encoding of validated identifie
 
 ## Global data
 
-Extensions use the DataStore for bounded JSON values in shared or local namespaces. Reads see one complete committed snapshot; writes use revision checks and cross-process locking for atomic, durable replacement.
+Extensions use the DataStore for bounded JSON values in shared or local namespaces. Reads see one complete committed snapshot; writes use revision checks and atomic, durable replacement. Same-namespace operations serialize through in-process gates within the process holding `DataRoot` ownership. DataStore never creates namespace lock files or acquires cross-process file locks; cross-process exclusion comes solely from the host-held lifetime root lock.
 
 A `DataNamespace` has 1–8 dot-separated lowercase segments matching `[a-z0-9][a-z0-9_-]*`, each at most 64 bytes and at most 128 bytes total. Limits are 512 UTF-8 bytes per key, 1 MiB per compact JSON value, 8,192 keys per namespace, and 16 MiB per encoded snapshot.
 

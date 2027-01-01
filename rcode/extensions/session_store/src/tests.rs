@@ -3292,6 +3292,28 @@ async fn str_acc_nonblocking_memory_lease_reports_busy_and_releases() {
 }
 
 #[tokio::test]
+async fn str_acc_nonblocking_jsonl_lease_reports_busy_and_creates_no_lock_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let session = SessionId::new("jsonl-try-lease");
+    store.create_session(rich_meta(&session, 1)).await.unwrap();
+    let held = store.lease_session(&session).await.unwrap();
+    assert!(matches!(
+        store.try_lease_session(&session).await,
+        Err(CoreError::External { extension, message })
+            if extension == "session_store" && message == "session is busy"
+    ));
+    assert!(store
+        .try_lease_session(&SessionId::new("jsonl-try-missing"))
+        .await
+        .is_err());
+    assert!(!temp.path().join("sessions/jsonl-try-lease.lock").exists());
+    held.release().await.unwrap();
+    let next = store.try_lease_session(&session).await.unwrap();
+    next.release().await.unwrap();
+}
+
+#[tokio::test]
 async fn str_acc_session_data_isolated_conditional_and_deleted() {
     use rcode_protocol::{DataApplied, DataExpectation, DataMutationOutcome, DataNamespace, SessionDataOwner};
     let store = Arc::new(MemorySessionStore::new());
@@ -4532,8 +4554,8 @@ async fn jsonl_default_layout_uses_registered_data_root_service() {
     assert!(
         tokio::fs::metadata(sessions_root.join(format!("{}.lock", session.0)))
             .await
-            .is_ok(),
-        "lease lock must remain a sibling of the session directory"
+            .is_err(),
+        "no lease lock file is created beside the session directory"
     );
     assert!(
         !unused_home.join(".rcode").exists(),
@@ -4582,8 +4604,8 @@ async fn explicit_data_dir_takes_precedence_over_registered_data_root() {
         "explicit data_dir layout must be preserved"
     );
     assert!(
-        tokio::fs::metadata(sessions_root.join(format!("{}.lock", session.0))).await.is_ok(),
-        "explicit layout keeps its sibling lock file"
+        tokio::fs::metadata(sessions_root.join(format!("{}.lock", session.0))).await.is_err(),
+        "explicit layout creates no sibling lock file"
     );
     assert!(
         !root_path.join("local").exists(),
@@ -5238,11 +5260,8 @@ async fn path_traversal_ids_are_rejected_with_config_errors() {
     names.sort();
     assert_eq!(
         names,
-        vec![
-            std::ffi::OsString::from("safe-session"),
-            std::ffi::OsString::from("safe-session.lock"),
-        ],
-        "only the safe session directory and its stable sibling lock file may exist"
+        vec![std::ffi::OsString::from("safe-session")],
+        "only the safe session directory may exist and no lock file is created"
     );
 }
 
@@ -6825,10 +6844,10 @@ async fn jsonl_two_instances_serialize_same_session_and_parallelize_distinct() {
 }
 
 /// Concurrent `delete_session` calls wait for the held lease, then report one deletion and one
-/// absence while leaving the stable sibling lock file at the same path and inode (`STR-ACC-08`,
+/// absence; a pre-existing sibling lock file is never modified or removed (`STR-ACC-08`,
 /// `STR-EXC-05`).
 #[tokio::test]
-async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
+async fn jsonl_delete_waits_for_lease_and_preserves_legacy_lock_file() {
     let temp = tempfile::tempdir().expect("temp dir");
     let config = jsonl_config(temp.path());
     let first = setup(config.clone()).await;
@@ -6840,8 +6859,13 @@ async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
     let sessions_root = temp.path().join("sessions");
     let lock_path = sessions_root.join("stable-lock.lock");
     let session_root = sessions_root.join("stable-lock");
-    assert!(tokio::fs::metadata(&lock_path).await.is_ok(), "lease lock file must exist");
-    std::fs::write(&lock_path, b"stable-marker").expect("seed lock file bytes");
+    std::fs::write(&lock_path, b"stable-marker").expect("seed legacy lock file bytes");
+    let legacy_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open legacy lock file");
+    legacy_file.try_lock().expect("hold OS lock on legacy lock file");
     #[cfg(unix)]
     let original_inode = file_inode(&lock_path);
 
@@ -6869,7 +6893,7 @@ async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
     );
 
     assert!(!session_root.exists(), "delete must remove the session directory");
-    assert!(lock_path.exists(), "delete must never unlink the sibling lock file");
+    assert!(lock_path.exists(), "delete must not unlink a pre-existing lock file");
     assert!(
         first.store.list_sessions().await.expect("list after delete").is_empty(),
         "the surviving lock file must never be listed as a session"
@@ -6881,6 +6905,7 @@ async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
     );
     #[cfg(unix)]
     assert_eq!(file_inode(&lock_path), original_inode, "lock file inode must stay stable");
+    drop(legacy_file);
 
     assert_external_identity(
         must_complete(second.store.lease_session(&session)).await,
@@ -6894,13 +6919,12 @@ async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
         .expect("recreate session");
     let reused = must_complete(second.store.lease_session(&session))
         .await
-        .expect("re-created session reuses the lock safely");
+        .expect("re-created session uses process-local gate safely");
     reused
         .append_message(&agent, DialogMessage::user("after-recreate", 4))
         .await
         .expect("append after recreate");
     must_complete(reused.release()).await.expect("release reused lease");
-    assert!(lock_path.exists());
     assert_eq!(
         std::fs::read(&lock_path).expect("lock file bytes"),
         b"stable-marker".as_slice()
@@ -6912,6 +6936,12 @@ async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
         1,
         "history was reset by delete and then re-created"
     );
+
+    let fresh = SessionId::new("fresh-no-lock");
+    second.store.create_session(rich_meta(&fresh, 5)).await.expect("create fresh");
+    let fresh_lease = second.store.lease_session(&fresh).await.expect("lease fresh");
+    must_complete(fresh_lease.release()).await.expect("release fresh");
+    assert!(!sessions_root.join("fresh-no-lock.lock").exists(), "no lock file is created");
 }
 
 /// A rename performed while no lease is held is never orphaned by a writer cached from an
@@ -7116,7 +7146,7 @@ async fn jsonl_subagents_share_one_lease_and_append_in_parallel() {
     }
 }
 
-/// `list_sessions` is the passive lease-free read and ignores sibling `*.lock` files
+/// `list_sessions` is the passive lease-free read and ignores pre-existing `*.lock` files
 /// (`STR-API-05`).
 #[tokio::test]
 async fn jsonl_list_sessions_is_passive_while_a_lease_is_held() {
@@ -7126,16 +7156,16 @@ async fn jsonl_list_sessions_is_passive_while_a_lease_is_held() {
     let second = setup(config).await;
     let session = SessionId::new("passive-list");
     first.store.create_session(rich_meta(&session, 1)).await.expect("create");
-    assert!(tokio::fs::metadata(temp.path().join("sessions").join("passive-list.lock"))
-        .await
-        .is_ok());
+    let legacy_lock = temp.path().join("sessions").join("passive-list.lock");
+    std::fs::write(&legacy_lock, b"legacy").expect("seed legacy lock file");
 
     let lease = must_complete(first.store.lease_session(&session)).await.expect("lease");
     let listed = must_complete(first.store.list_sessions()).await.expect("passive list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].session_id, session);
     let listed = must_complete(second.store.list_sessions()).await.expect("second passive list");
-    assert_eq!(listed.len(), 1, "lock files must never appear as sessions");
+    assert_eq!(listed.len(), 1, "legacy lock files never appear as sessions");
+    assert_eq!(std::fs::read(&legacy_lock).expect("legacy bytes"), b"legacy");
     must_complete(lease.release()).await.expect("release");
 }
 
@@ -7337,32 +7367,9 @@ fn attach_test_list_gate(store: &mut Arc<JsonlSessionStore>, gate: &Arc<ListingG
         .install_test_list_gate(Arc::clone(gate));
 }
 
-/// Stable sibling lock path used by the explicit-`data_dir` JSONL layout.
-fn session_lock_path(data_dir: &Path, session: &SessionId) -> PathBuf {
-    data_dir.join("sessions").join(format!("{}.lock", session.0))
-}
-
-fn open_lock_file(path: &Path) -> std::fs::File {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("open session lock file")
-}
-
-/// Synchronously proves the kernel lease is still owned; `try_lock` never sleeps or yields.
-fn assert_kernel_lock_held(path: &Path) {
-    assert!(
-        open_lock_file(path).try_lock().is_err(),
-        "kernel lease must stay locked while the blocking transaction is in flight"
-    );
-}
-
-/// Synchronously proves the kernel lease was released before the observed future returned.
-fn assert_kernel_lock_released(path: &Path) {
-    open_lock_file(path)
-        .try_lock()
-        .expect("kernel lease must be unlocked before release returns");
+/// Session-root gate key used by the explicit-`data_dir` JSONL layout.
+fn session_gate_key(data_dir: &Path, session: &SessionId) -> PathBuf {
+    data_dir.join("sessions").join(&session.0)
 }
 
 /// Synchronously proves the process-local session gate is still retained by the lease hold.
@@ -7395,7 +7402,7 @@ where
     }
 }
 
-/// Cancelling the caller future of an append must not release the kernel lock or the
+/// Cancelling the caller future of an append must not release the
 /// process-local gate while the blocking write transaction is still in flight
 /// (`STR-ACC-09`). The second store can acquire only after the OS work truly finishes, and
 /// the held record is complete when it does.
@@ -7579,11 +7586,10 @@ async fn jsonl_second_release_waits_after_cancelled_release() {
 }
 
 /// A completed explicit release must have dropped the sole lease-hold before returning: on
-/// the same poll, with no yield or sleep, a fresh fd can take the kernel lock and the
-/// process-local gate is free even though the blocking write has only just finished
-/// (`STR-ACC-09`).
+/// the same poll, with no yield or sleep, the process-local gate is free even though the
+/// blocking write has only just finished (`STR-ACC-09`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_release_drops_gate_and_lock_before_returning() {
+async fn jsonl_release_drops_gate_before_returning() {
     let temp = tempfile::tempdir().expect("temp dir");
     let session = SessionId::new("release-drops-gate");
     let agent = AgentId::new("main");
@@ -7608,9 +7614,8 @@ async fn jsonl_release_drops_gate_and_lock_before_returning() {
     gate.release();
     must_complete(release).await.expect("release after the blocking write");
 
-    let lock_path = session_lock_path(temp.path(), &session);
-    assert_kernel_lock_released(&lock_path);
-    assert_session_gate_released(&lock_path);
+    let gate_key = session_gate_key(temp.path(), &session);
+    assert_session_gate_released(&gate_key);
 
     must_complete(append).await.expect("append task").expect("append result");
     let history = {
@@ -7663,9 +7668,8 @@ async fn jsonl_concurrent_release_waits_for_unlock_and_rejects_racing_ops_immedi
     must_complete(release_two).await.expect("second concurrent release completed");
     must_complete(lease.release()).await.expect("release remains idempotent");
 
-    let lock_path = session_lock_path(temp.path(), &session);
-    assert_kernel_lock_released(&lock_path);
-    assert_session_gate_released(&lock_path);
+    let gate_key = session_gate_key(temp.path(), &session);
+    assert_session_gate_released(&gate_key);
     must_complete(append).await.expect("append task").expect("append result");
 }
 
@@ -7694,9 +7698,8 @@ async fn jsonl_cancelled_create_holds_lease_until_atomic_meta_rename_finishes() 
         .expect_err("create task must be cancelled while the gate is held");
     assert!(cancelled.is_cancelled(), "create task must report cancellation");
 
-    let lock_path = session_lock_path(temp.path(), &session);
-    assert_kernel_lock_held(&lock_path);
-    assert_session_gate_held(&lock_path);
+    let gate_key = session_gate_key(temp.path(), &session);
+    assert_session_gate_held(&gate_key);
 
     let mut load = Box::pin(second.load_session(&session));
     assert_pending(&mut load, "load during the cancelled create").await;
@@ -7705,8 +7708,7 @@ async fn jsonl_cancelled_create_holds_lease_until_atomic_meta_rename_finishes() 
     let meta = must_complete(load).await.expect("load after the cancelled create");
     assert_eq!(meta, expected);
 
-    assert_kernel_lock_released(&lock_path);
-    assert_session_gate_released(&lock_path);
+    assert_session_gate_released(&gate_key);
 
     let session_dir = temp.path().join("sessions").join(session.0.as_str());
     let leftovers: Vec<_> = std::fs::read_dir(&session_dir)
@@ -7820,8 +7822,8 @@ async fn jsonl_cancelled_delete_holds_lease_until_blocking_removal_finishes() {
     );
     assert!(!session_root.exists(), "the cancelled delete must still complete its removal");
     assert!(
-        temp.path().join("sessions").join("cancelled-delete.lock").exists(),
-        "delete must never unlink the stable sibling lock file"
+        !temp.path().join("sessions").join("cancelled-delete.lock").exists(),
+        "delete never creates a sibling lock file"
     );
 }
 
@@ -8791,7 +8793,7 @@ async fn jsonl_session_identity_fences_all_lease_entry_paths() {
         store
             .create_session(rich_meta(&case_variant, 3))
             .await
-            .expect("fresh case-distinct session is not blocked by its retained lock file");
+            .expect("fresh case-distinct session is not blocked by another session");
         assert_eq!(
             store
                 .load_session(&case_variant)

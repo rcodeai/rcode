@@ -57,4 +57,4 @@ No `Extension`, discovery metadata, provider policy, key generation, filesystem,
 |ID|Choice|Rejected alternatives|Rationale|
 |:---|:---|:---|:---|
 |`VLT-DEC-01`|Object-safe asynchronous KV capability|Direct implementation dependency; public raw database|Preserves optional composition and keeps key custody with the storage owner.|
-|`VLT-DEC-02`|Atomic insert-if-absent with caller-owned candidate|Read followed by unconditional put|Concurrent initializers cannot overwrite the identity another process has started using.|
+|`VLT-DEC-02`|Atomic insert-if-absent with caller-owned candidate|Read followed by unconditional put|Concurrent in-process initializers cannot overwrite the identity another caller has committed or is provisioning.|

@@ -15,9 +15,11 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 
 <ConfigSectionTable section="session_store" />
 
-For JSONL, the default session directory is `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root `~/.rcode`), with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, a private-results collection, and an `agents/` directory with one history file per agent. The lease lock lives at `<DataRoot>/local/sessions/<id>.lock` by default.
+For JSONL, the default session directory is `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root `~/.rcode`), with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, a private-results collection, and an `agents/` directory with one history file per agent.
 
-Bootstrap resolves the root before configuration sources; omitted `data_dir` follows that immutable root. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory, and the lease lock lives at `<data_dir>/sessions/<id>.lock`.
+Bootstrap resolves the root before configuration sources; omitted `data_dir` follows that immutable root. With an explicit `data_dir`, those files sit directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory.
+
+Session leases exclude other holders of the same session inside the owning process without blocking distinct sessions. JSONL creates no per-session OS lock and no sibling `<id>.lock` file; namespace operations likewise use no namespace lock files. Cross-process session or namespace sharing is unsupported: default root-derived storage relies on the host-held `DataRoot` lifetime lock, and an outside `data_dir` is not protected by that lock. In-process synchronization, CAS checks, journal integrity, and recovery rules are unchanged.
 
 Both official backends preserve complete per-agent histories and report no removals through the append receipt; no count-based pruning or compaction rewrites stored messages. A custom `SessionStore` implementation that removes history messages must report its exact removals through that receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
 

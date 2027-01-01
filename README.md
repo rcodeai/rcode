@@ -139,6 +139,8 @@ Image inputs accept single-frame PNG, JPEG, and WebP. The runtime detects the ac
 
 Chatbot and daemon include `rcode-data-store`, which provides the root `DataStore` service over one bootstrap-selected `DataRoot`. Its fixed shared and local subtrees hold extension directories and global namespaced small data. There is no `[data_store]` TOML section; removed `shared_dir` and `local_dir` keys are rejected as unknown settings.
 
+One physical `DataRoot` supports only one rcode host owner at a time. The composition host must acquire exclusive lifetime root ownership before configuration or storage access and hold it until shutdown and all root I/O finish; concurrent multi-process sharing is unsupported. Custom external paths remain allowed, but sharing an external writable target across roots or processes is not protected by another root's lock.
+
 Precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`. Session data lives exclusively in the session store, with JSONL session namespaces appended to `session_data.jsonl`. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).
 
 ## Presets

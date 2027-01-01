@@ -20,7 +20,7 @@ The session-data root can be changed with `session_store.data_dir`, which also r
 
 ## Startup and initialization
 
-Bootstrap resolves and registers the immutable `DataRoot` before configuration sources are prepared. The chatbot and daemon presets then load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root; Unix home uses `$HOME`, Windows uses `%USERPROFILE%`).
+Bootstrap resolves and registers the immutable `DataRoot` before configuration sources are prepared, and the host acquires exclusive lifetime ownership of that physical root before config or template access and holds its non-`Clone` guard past shutdown, all root I/O, and worker-thread joins. The chatbot and daemon presets then load the selected TOML file and current environment overrides. The default file is `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root) when no explicit selector is set.
 
 If it is missing, startup creates its parent directories and writes a comment-only starter without overwriting an existing file. If no data root or home is available, or creation fails, they log a warning and continue without a configuration file, using preset/built-in defaults.
 

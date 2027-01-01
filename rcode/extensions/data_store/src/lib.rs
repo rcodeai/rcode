@@ -11,10 +11,13 @@
 #![forbid(unsafe_code)]
 
 mod home;
+mod ownership;
 mod session;
 mod storage;
 #[cfg(test)]
 mod tests;
+
+pub use ownership::{bootstrap_data_root, DataRootOwnership};
 
 use crate::home::HomeReader;
 use crate::storage::{ActiveDataStore, CommitHooks};

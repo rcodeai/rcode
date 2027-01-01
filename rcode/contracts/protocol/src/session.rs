@@ -767,9 +767,9 @@ pub trait SessionStore: Send + Sync {
     /// metadata or history (`PROTO-API-06`).
     async fn create_session(&self, meta: SessionMeta) -> CoreResult<()>;
     /// Passive list of committed session metadata in the backend's namespace, sorted ascending by
-    /// `SessionId`. It reflects storage, not liveness, acquires no session lease, and for a shared
-    /// backend includes sessions created by any cooperating process. It is a non-atomic snapshot:
-    /// an entry whose session is deleted by a cooperating process before its metadata is read is
+    /// `SessionId`. It reflects storage, not liveness, acquires no session lease, and includes only
+    /// sessions within the single owning process's backend namespace. It is a non-atomic snapshot:
+    /// an entry deleted by a concurrent in-process operation before its metadata is read is
     /// skipped rather than failing the listing, an absent namespace root yields an empty list, and
     /// any other failure is returned as the listing error (`PROTO-API-06`).
     async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>>;
@@ -835,9 +835,10 @@ pub trait SessionStore: Send + Sync {
     /// Deletes stored metadata and history under one internally acquired session lease.
     /// Returns whether this call actually removed the session or found it absent.
     async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome>;
-    /// Acquires the exclusive per-session lease over the backend's namespace and returns a handle
-    /// bound to it. For a shared backend this waits while another holder (including another
-    /// process) owns the lease; dropping the acquisition future is cancellation-safe, and dropping
+    /// Acquires the exclusive in-process per-session lease over the owning process's backend
+    /// namespace and returns a handle bound to it. It waits while another holder in this process
+    /// owns the lease; cross-process sharing of one session namespace is unsupported
+    /// (`PROTO-INV-04`). Dropping the acquisition future is cancellation-safe, and dropping
     /// the last handle releases the lease without awaiting I/O (residual writer state is
     /// discarded, never flushed in `Drop`).
     async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>>;
@@ -882,10 +883,10 @@ fn session_private_results_unsupported() -> CoreError {
     }
 }
 
-/// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
-/// processes for a shared backend). All message access for the session happens through this
-/// handle; the lease is held for exactly one turn (or one standalone operation) and never across
-/// an idle gap.
+/// Exclusive in-process, session-scoped lease over the owning process's backend namespace
+/// (cross-process sharing of one session namespace is unsupported, `PROTO-INV-04`). All message
+/// access for the session happens through this handle; the lease is held for exactly one turn
+/// (or one standalone operation) and never across an idle gap.
 ///
 /// Spec: PROTO-API-06
 #[async_trait::async_trait]

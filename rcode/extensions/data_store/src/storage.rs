@@ -1,5 +1,5 @@
-//! Global namespace persistence: strict versioned snapshots, per-namespace cross-process
-//! locking, atomic staged publication, durability barriers and cancellation boundaries
+//! Global namespace persistence: strict versioned snapshots, in-process per-namespace
+//! serialization, atomic staged publication, durability barriers and cancellation boundaries
 //! (`DST-API-02`, `DST-API-03`, `DST-INV-02`).
 
 use rcode_protocol::{
@@ -15,12 +15,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
-use std::time::Duration;
 
 const SNAPSHOT_VERSION: u32 = 1;
 const EXTENSIONS_DIR: &str = "extensions";
-const LOCK_POLL_INITIAL: Duration = Duration::from_millis(1);
-const LOCK_POLL_MAX: Duration = Duration::from_millis(25);
 const HANDOFF_OPEN: u8 = 0;
 const HANDOFF_CANCELLED: u8 = 1;
 const HANDOFF_COMMITTING: u8 = 2;
@@ -242,16 +239,14 @@ impl ActiveDataStore {
         let layout = self.layout(scope).clone();
         let namespace = encode_component(namespace.as_str());
         layout.validate()?;
-        let lock_path = layout.namespaces.join(format!("{namespace}.lock"));
-        let lock_file = acquire_kernel_lock(&lock_path).await?;
-        let gate = namespace_gate(lock_path);
+        let data_path = layout.namespaces.join(format!("{namespace}.json"));
+        let gate = namespace_gate(data_path);
         let gate_guard = gate.lock_owned().await;
         let handoff = CommitHandoff::new();
         let cancel_guard = CancelOnDrop {
             handoff: Arc::clone(&handoff),
         };
         let result = tokio::task::spawn_blocking(move || {
-            let _lock_file = lock_file;
             let _gate_guard = gate_guard;
             layout.validate()?;
             mutate_and_commit_sync(
@@ -813,81 +808,18 @@ fn ensure_regular_or_missing(path: &Path) -> CoreResult<()> {
     }
 }
 
-fn open_lock_file(lock_path: &Path) -> CoreResult<std::fs::File> {
-    let file = match std::fs::symlink_metadata(lock_path) {
-        Ok(metadata) => {
-            if is_link_like(&metadata) || !metadata.is_file() {
-                return Err(data_error("namespace lock path is not a regular file"));
-            }
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(lock_path)
-                .map_err(|_| data_error("failed to open namespace lock file"))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(lock_path)
-            {
-                Ok(file) => file,
-                Err(create_error)
-                    if create_error.kind() == std::io::ErrorKind::AlreadyExists =>
-                {
-                    let metadata = std::fs::symlink_metadata(lock_path)
-                        .map_err(|_| data_error("failed to inspect namespace lock file"))?;
-                    if is_link_like(&metadata) || !metadata.is_file() {
-                        return Err(data_error("namespace lock path is not a regular file"));
-                    }
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(lock_path)
-                        .map_err(|_| data_error("failed to open namespace lock file"))?
-                }
-                Err(_) => return Err(data_error("failed to open namespace lock file")),
-            }
-        }
-        Err(_) => return Err(data_error("failed to inspect namespace lock file")),
-    };
-    let metadata = file
-        .metadata()
-        .map_err(|_| data_error("failed to inspect namespace lock file"))?;
-    if !metadata.is_file() {
-        return Err(data_error("namespace lock path is not a regular file"));
-    }
-    Ok(file)
-}
-
-async fn acquire_kernel_lock(lock_path: &Path) -> CoreResult<std::fs::File> {
-    let lock_file = open_lock_file(lock_path)?;
-    let mut backoff = LOCK_POLL_INITIAL;
-    loop {
-        match lock_file.try_lock() {
-            Ok(()) => return Ok(lock_file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(LOCK_POLL_MAX);
-            }
-            Err(_) => return Err(data_error("failed to lock namespace lock file")),
-        }
-    }
-}
-
-fn namespace_gate(lock_path: PathBuf) -> Arc<tokio::sync::Mutex<()>> {
+fn namespace_gate(data_path: PathBuf) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let mut gates = lock_or_recover(&GATES);
-    if let Some(existing) = gates.get(&lock_path).and_then(Weak::upgrade) {
+    if let Some(existing) = gates.get(&data_path).and_then(Weak::upgrade) {
         return existing;
     }
     if gates.len() >= 256 {
         gates.retain(|_, weak| weak.strong_count() > 0);
     }
     let created = Arc::new(tokio::sync::Mutex::new(()));
-    gates.insert(lock_path, Arc::downgrade(&created));
+    gates.insert(data_path, Arc::downgrade(&created));
     created
 }
 
@@ -942,7 +874,8 @@ fn commit_snapshot_sync(
     }
     // Single atomic cancellation-versus-commit handoff immediately before rename. Caller drop
     // can only transition OPEN -> CANCELLED; a successful worker transition OPEN -> COMMITTING
-    // makes publication and durability non-cancellable while retaining locks/serialization.
+    // makes publication and durability non-cancellable while retaining namespace gate
+    // serialization.
     if !handoff.begin_commit() {
         let _ = std::fs::remove_file(&temporary);
         return Err(CoreError::Cancelled);

@@ -6,7 +6,6 @@
 //! ```text
 //! # Omitted data_dir (JSONL default, `<data_root>/local/sessions/`):
 //! <data_root>/local/sessions/
-//! ├── <session_id>.lock            # stable sibling lease lock; never unlinked
 //! └── <session_id>/
 //!     └── data/
 //!         ├── meta.json
@@ -21,7 +20,6 @@
 //!
 //! # Explicit data_dir:
 //! <data_dir>/sessions/
-//! ├── <session_id>.lock            # stable sibling lease lock; never unlinked
 //! └── <session_id>/
 //!     ├── meta.json
 //!     ├── turns.jsonl
@@ -43,19 +41,19 @@
 //! every appended message. Forks atomically replace the target history with a point-in-time
 //! snapshot of the source through a unique same-directory temporary file plus atomic rename.
 //!
-//! Every session operation runs under one exclusive kernel file lock on the stable sibling
-//! `<sessions_root>/<session_id>.lock` file (`STR-API-05`, `STR-DEC-05`). Lock files are
-//! created once and never unlinked, truncated, or removed by `delete_session`. No JSONL
-//! writer is cached across appends or lease boundaries: every append opens the current file
-//! afresh, so a `rename` performed while no lease is held can never be orphaned by a stale
-//! writer.
+//! Every session operation runs under one process-local per-session gate keyed by the resolved
+//! session root and shared across store instances in this process (`STR-API-05`, `STR-DEC-05`).
+//! No session lock file is created, opened, or acquired, and pre-existing sibling files are
+//! left untouched. No JSONL writer is cached across appends or lease boundaries: every append
+//! opens the current file afresh, so a `rename` performed while no lease is held can never be
+//! orphaned by a stale writer.
 //!
 //! Complete filesystem transactions run as one `tokio::task::spawn_blocking` closure that
 //! owns a reference to the lease hold and an in-flight operation guard. Dropping the caller
-//! future therefore cannot release the kernel lock or the process-local session gate while
-//! the blocking OS work is still running. Explicit `release` closes the lease, waits for
-//! those guards without holding the lease state lock, then unlocks and drops the sole hold
-//! before releasing that state lock (`STR-ACC-09`).
+//! future therefore cannot release the process-local session gate while the blocking OS work
+//! is still running. Explicit `release` closes the lease, waits for those guards without
+//! holding the lease state lock, then drops the sole hold before releasing that state lock
+//! (`STR-ACC-09`).
 
 use crate::common::{
     child_name_conflicts, child_registration_matches, data_error, duplicate_session,
@@ -83,12 +81,9 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 use tokio::sync::{watch, OwnedMutexGuard, RwLock};
-
-/// Initial and maximum wait between non-blocking kernel-lock attempts (`STR-API-05`).
-const LEASE_POLL_INITIAL: Duration = Duration::from_millis(1);
-const LEASE_POLL_MAX: Duration = Duration::from_millis(25);
 
 const PROMPT_CACHE_FILE: &str = "prompt-cache.json";
 
@@ -290,66 +285,23 @@ impl JsonlSessionStore {
     }
 
 
-    /// Stable sibling lock file for one session (`STR-API-05`, `STR-EXC-05`).
-    fn lock_path(&self, session_id: &SessionId) -> PathBuf {
-        self.sessions_root.join(format!("{}.lock", session_id.0))
-    }
-
-    /// Opens the never-unlinked sibling lock file and acquires its kernel advisory lock.
-    ///
-    /// `try_lock` is non-blocking; while another holder owns the lease this polls with a
-    /// bounded Tokio `time` backoff. Dropping the acquisition future drops the open file and
-    /// therefore releases exactly the lock this future owns, if any (`STR-API-05`).
-    async fn acquire_kernel_lock(&self, path: &Path) -> CoreResult<std::fs::File> {
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(path)
-            .map_err(|error| {
-                data_error(format!(
-                    "failed to open session lease lock {}: {error}",
-                    path.display()
-                ))
-            })?;
-        let mut backoff = LEASE_POLL_INITIAL;
-        loop {
-            match lock_file.try_lock() {
-                Ok(()) => return Ok(lock_file),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(LEASE_POLL_MAX);
-                }
-                Err(error) => {
-                    return Err(data_error(format!(
-                        "failed to lock session lease file {}: {error}",
-                        path.display()
-                    )))
-                }
-            }
-        }
-    }
-
-    /// Acquires the kernel lock outermost, then the process-wide session gate (`STR-API-05`).
+    /// Acquires the process-wide session gate (`STR-API-05`).
     async fn acquire_lease(
         self: &Arc<Self>,
         session_id: &SessionId,
     ) -> CoreResult<JsonlSessionLease> {
-        let lock_path = self.lock_path(session_id);
-        let lock_file = self.acquire_kernel_lock(&lock_path).await?;
-        let gate = shared_session_gate(lock_path);
+        id::validate_session_id(session_id)?;
+        let gate = shared_session_gate(self.layout.session_root(session_id));
         let gate = gate.lock_owned().await;
-        self.lease_with_hold(session_id, lock_file, gate).await
+        self.lease_with_hold(session_id, gate).await
     }
 
     async fn lease_with_hold(
         self: &Arc<Self>,
         session_id: &SessionId,
-        lock_file: std::fs::File,
         gate: OwnedMutexGuard<()>,
     ) -> CoreResult<JsonlSessionLease> {
         let hold = Arc::new(JsonlLeaseHold {
-            lock_file,
             _gate: gate,
             in_flight: InFlightOperations::new(),
         });
@@ -472,24 +424,16 @@ impl JsonlSessionStore {
         Ok(lease)
     }
 
-    /// Acquires an existing session only if neither cooperating lock is currently held.
+    /// Acquires an existing session only if its process-local session gate is not held.
     pub(crate) async fn try_lease_session(
         self: &Arc<Self>,
         session_id: &SessionId,
     ) -> CoreResult<Arc<dyn SessionLease>> {
         id::validate_session_id(session_id)?;
-        let lock_path = self.lock_path(session_id);
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true).write(true).create(true).open(&lock_path)
-            .map_err(|error| data_error(format!("failed to open session lease lock {}: {error}", lock_path.display())))?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(data_error("session is busy")),
-            Err(error) => return Err(data_error(format!("failed to lock session lease file {}: {error}", lock_path.display()))),
-        }
-        let gate = shared_session_gate(lock_path).try_lock_owned()
+        let gate = shared_session_gate(self.layout.session_root(session_id))
+            .try_lock_owned()
             .map_err(|_| data_error("session is busy"))?;
-        let lease = self.lease_with_hold(session_id, lock_file, gate).await?;
+        let lease = self.lease_with_hold(session_id, gate).await?;
         if lease.validated_meta.is_none() {
             return released(Err(unknown_session(session_id)), lease.release().await);
         }
@@ -694,8 +638,8 @@ impl JsonlSessionStore {
         Ok(metas)
     }
 
-    /// Deletes session data under the internally acquired lease without touching the stable
-    /// sibling lock file (`STR-API-05`, `STR-ACC-08`).
+    /// Deletes session data under the internally acquired process-local lease (`STR-API-05`,
+    /// `STR-ACC-08`).
     // Spec: PROTO-API-06, STR-API-05
     pub(crate) async fn delete_session(
         self: &Arc<Self>,
@@ -734,15 +678,14 @@ impl JsonlSessionStore {
     }
 }
 
-/// Resources held for exactly one lease lifetime: the kernel lock file, the process-wide
-/// session gate, and the in-flight transaction count (`STR-API-05`).
+/// Resources held for exactly one lease lifetime: the process-wide session gate and the
+/// in-flight transaction count (`STR-API-05`).
 ///
-/// Every admitted filesystem transaction takes an [`LeaseOperation`], which owns an `Arc` of
-/// this hold. The kernel lock and the session gate therefore outlive the caller future and
-/// remain held until the operation guard drops after its OS work, not merely until the
-/// caller future is dropped (`STR-ACC-09`).
+/// Every admitted filesystem transaction takes a [`LeaseOperation`], which owns an `Arc` of
+/// this hold. The session gate therefore outlives the caller future and remains held until
+/// the operation guard drops after its OS work, not merely until the caller future is
+/// dropped (`STR-ACC-09`).
 struct JsonlLeaseHold {
-    lock_file: std::fs::File,
     _gate: OwnedMutexGuard<()>,
     in_flight: Arc<InFlightOperations>,
 }
@@ -810,22 +753,14 @@ impl JsonlLeaseHold {
         let count = self.in_flight.begin();
         LeaseOperation { _hold: Arc::clone(self), _count: count }
     }
-
-    /// Unlocks the kernel lease. The caller must have observed a completed `wait_idle`.
-    fn unlock(&self) -> CoreResult<()> {
-        self.lock_file.unlock().map_err(|error| {
-            data_error(format!("failed to unlock session lease file: {error}"))
-        })
-    }
 }
 
 /// Runs one complete synchronous `std::fs` transaction on the blocking pool while owning the
 /// lease hold and its in-flight operation guard (`STR-API-05`, `STR-ACC-09`). The guards live
 /// inside the actual blocking closure, so dropping the awaiting future or the runtime cannot
-/// release the kernel lock or the process-local gate before the OS work finishes. When the
-/// closure returns, `LeaseOperation` drops the held `Arc` before the counter wakes a waiting
-/// `release`, so that release can only observe zero once no blocking task still holds the
-/// gate.
+/// release the process-local gate before the OS work finishes. When the closure returns,
+/// `LeaseOperation` drops the held `Arc` before the counter wakes a waiting `release`, so that
+/// release can only observe zero once no blocking task still holds the gate.
 async fn run_blocking<T, F>(operation: LeaseOperation, transaction: F) -> CoreResult<T>
 where
     T: Send + 'static,
@@ -2267,9 +2202,8 @@ impl SessionLease for JsonlSessionLease {
 
         // Every admitted operation drops its lease-hold reference before its counter
         // contribution, so zero means the state now owns the sole reference. Take it under
-        // the write lock, unlock it, and synchronously drop it (closing the file and
-        // releasing the session gate) before releasing that lock or returning
-        // (`STR-ACC-09`).
+        // the write lock and synchronously drop it (releasing the session gate) before
+        // releasing that lock or returning (`STR-ACC-09`).
         let mut state = self.state.write().await;
         let Some(hold) = state.hold.take() else {
             return Ok(());
@@ -2279,10 +2213,9 @@ impl SessionLease for JsonlSessionLease {
             1,
             "release must own the sole lease hold after wait_idle"
         );
-        let unlocked = hold.unlock();
         drop(hold);
         drop(state);
-        unlocked
+        Ok(())
     }
 }
 

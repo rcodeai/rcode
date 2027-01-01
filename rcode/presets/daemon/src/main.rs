@@ -7,12 +7,12 @@ use rcode_core::{
     ConfigDocument, CoreError, CoreResult, EngineBuilder, HookOutcome, InterruptSignalPayload,
     Scope, HOOK_SIGNAL_INTERRUPT,
 };
-use rcode_data_store::DataRoot;
+use rcode_data_store::DataRootOwnership;
 use serde_json::json;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> ExitCode {
     rcode_tool_runtime::dispatch_shell_worker();
+    let mut data_root_ownership = None;
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -33,9 +34,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run());
-    // A pending stdin read must not block process exit after the lifecycle ends.
-    runtime.shutdown_background();
+    let result = runtime.block_on(run(&mut data_root_ownership));
+    // Runtime drop joins worker and surviving blocking root I/O threads before guard release.
+    drop(runtime);
+    drop(data_root_ownership);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -45,7 +47,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run() -> AppResult<()> {
+async fn run(data_root_ownership: &mut Option<DataRootOwnership>) -> AppResult<()> {
     let data_dir_argument = parse_data_dir_argument(std::env::args_os())?;
     let data_dir_environment = std::env::var_os("RCODE_DATA_DIR").map(PathBuf::from);
     let signals = SignalStreams::new()?;
@@ -63,7 +65,7 @@ async fn run() -> AppResult<()> {
         .build()?;
 
     let root_scope = engine.root_scope();
-    register_data_root(
+    *data_root_ownership = rcode_data_store::bootstrap_data_root(
         &root_scope,
         data_dir_argument.as_deref(),
         data_dir_environment.as_deref(),
@@ -172,32 +174,6 @@ fn attached_data_dir_value(argument: &OsStr) -> Option<PathBuf> {
         .and_then(|argument| argument.strip_prefix("--data-dir="))
         .map(PathBuf::from)
 }
-
-fn register_data_root(
-    root_scope: &Scope,
-    argument: Option<&Path>,
-    environment: Option<&Path>,
-    home: Option<&Path>,
-) -> CoreResult<()> {
-    let existing = root_scope.service::<DataRoot>();
-    let resolved = DataRoot::resolve(argument, environment, existing.as_deref(), home)?;
-    match (existing, resolved) {
-        (Some(existing), Some(resolved)) => {
-            if existing.path() != resolved.path() {
-                return Err(CoreError::Config(
-                    "resolved data root conflicts with an existing registered DataRoot".to_string(),
-                ));
-            }
-            Ok(())
-        }
-        (Some(_), None) => Ok(()),
-        (None, Some(resolved)) => {
-            root_scope.register_service::<DataRoot>(Arc::new(resolved))
-        }
-        (None, None) => Ok(()),
-    }
-}
-
 
 enum OsSignal {
     Interrupt,
@@ -333,12 +309,21 @@ async fn handle_interrupt(root_scope: Scope, count: u64) -> CoreResult<()> {
 }
 #[cfg(test)]
 mod data_root_bootstrap_tests {
-    use super::{parse_data_dir_argument, register_data_root};
-    use rcode_core::{ConfigDocument, Scope};
-    use rcode_data_store::DataRoot;
+    use super::parse_data_dir_argument;
+    use rcode_core::{ConfigDocument, CoreResult, Scope};
+    use rcode_data_store::{bootstrap_data_root, DataRoot};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+
+    fn bootstrap_root(
+        scope: &Scope,
+        argument: Option<&Path>,
+        environment: Option<&Path>,
+        home: Option<&Path>,
+    ) -> CoreResult<()> {
+        bootstrap_data_root(scope, argument, environment, home).map(|_| ())
+    }
 
     fn arguments(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -398,7 +383,7 @@ mod data_root_bootstrap_tests {
             .expect("attached --data-dir value is preserved");
         assert_eq!(parsed.as_os_str().as_bytes(), expected.as_os_str().as_bytes());
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(
+        bootstrap_root(
             &scope,
             Some(parsed.as_path()),
             Some(fallback.as_path()),
@@ -431,7 +416,7 @@ mod data_root_bootstrap_tests {
             expected.as_os_str().encode_wide().collect::<Vec<_>>()
         );
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(
+        bootstrap_root(
             &scope,
             Some(parsed.as_path()),
             Some(fallback.as_path()),
@@ -450,7 +435,7 @@ mod data_root_bootstrap_tests {
         let expanded = home.join("expanded-root");
 
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(
+        bootstrap_root(
             &scope,
             Some(argument.as_path()),
             Some(environment.as_path()),
@@ -460,16 +445,16 @@ mod data_root_bootstrap_tests {
         assert_registered(&scope, &argument);
 
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(&scope, None, Some(environment.as_path()), Some(home))
+        bootstrap_root(&scope, None, Some(environment.as_path()), Some(home))
             .expect("register environment root");
         assert_registered(&scope, &environment);
 
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(&scope, None, None, Some(home)).expect("register home root");
+        bootstrap_root(&scope, None, None, Some(home)).expect("register home root");
         assert_registered(&scope, &home.join(".rcode"));
 
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(
+        bootstrap_root(
             &scope,
             Some(Path::new("~/expanded-root")),
             None,
@@ -479,7 +464,7 @@ mod data_root_bootstrap_tests {
         assert_registered(&scope, &expanded);
 
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(&scope, None, Some(Path::new("")), Some(home))
+        bootstrap_root(&scope, None, Some(Path::new("")), Some(home))
             .expect("empty environment is absent");
         assert_registered(&scope, &home.join(".rcode"));
     }
@@ -490,14 +475,14 @@ mod data_root_bootstrap_tests {
         let home = temporary.path();
         let scope = Scope::new_root(ConfigDocument::new());
         assert!(
-            register_data_root(&scope, Some(Path::new("relative-root")), None, Some(home)).is_err()
+            bootstrap_root(&scope, Some(Path::new("relative-root")), None, Some(home)).is_err()
         );
         assert!(scope.service::<DataRoot>().is_none());
         assert!(
-            register_data_root(&scope, Some(Path::new("")), None, Some(home)).is_err()
+            bootstrap_root(&scope, Some(Path::new("")), None, Some(home)).is_err()
         );
         assert!(scope.service::<DataRoot>().is_none());
-        assert!(register_data_root(
+        assert!(bootstrap_root(
             &scope,
             None,
             Some(Path::new("relative-environment")),
@@ -518,14 +503,14 @@ mod data_root_bootstrap_tests {
             .register_service::<DataRoot>(Arc::clone(&injected))
             .expect("register injected root");
 
-        register_data_root(&scope, None, None, Some(home)).expect("preserve injected root");
+        bootstrap_root(&scope, None, None, Some(home)).expect("preserve injected root");
         assert_registered(&scope, &injected_path);
         let registered = scope
             .service::<DataRoot>()
             .expect("injected root remains registered");
         assert!(Arc::ptr_eq(&injected, &registered));
 
-        assert!(register_data_root(
+        assert!(bootstrap_root(
             &scope,
             Some(home.join("conflicting-root").as_path()),
             None,
@@ -537,7 +522,7 @@ mod data_root_bootstrap_tests {
             .expect("conflicting selection does not replace injected root");
         assert!(Arc::ptr_eq(&injected, &registered));
 
-        register_data_root(&scope, Some(injected_path.as_path()), None, Some(home))
+        bootstrap_root(&scope, Some(injected_path.as_path()), None, Some(home))
             .expect("same explicit root is idempotent");
         let registered = scope
             .service::<DataRoot>()
@@ -548,8 +533,38 @@ mod data_root_bootstrap_tests {
     #[test]
     fn skips_registration_when_no_source_or_home_exists() {
         let scope = Scope::new_root(ConfigDocument::new());
-        register_data_root(&scope, None, None, None).expect("no root is available");
+        bootstrap_root(&scope, None, None, None).expect("no root is available");
         assert!(scope.service::<DataRoot>().is_none());
+    }
+
+    #[test]
+    fn lock_contention_aborts_before_config_or_template_io() {
+        let temporary = tempfile::tempdir().expect("create isolated data roots");
+        let home = temporary.path();
+        let root_path = home.join("contended-root");
+        let first_scope = Scope::new_root(ConfigDocument::new());
+        let guard = bootstrap_data_root(&first_scope, Some(root_path.as_path()), None, Some(home))
+            .expect("first bootstrap succeeds")
+            .expect("root ownership guard returned");
+        assert!(root_path.join(".rcode-data-root.lock").is_file());
+
+        let second_scope = Scope::new_root(ConfigDocument::new());
+        let error = bootstrap_data_root(&second_scope, Some(root_path.as_path()), None, Some(home))
+            .err()
+            .expect("second bootstrap fails on lock contention");
+        assert!(matches!(
+            error,
+            rcode_core::CoreError::External { ref extension, ref message }
+                if extension == "data_store"
+                    && message == "data root ownership is unavailable"
+        ));
+        assert!(!root_path.join("shared").exists());
+        assert!(!root_path.join("shared/config.toml").exists());
+        assert!(second_scope.service::<DataRoot>().is_none());
+
+        drop(guard);
+        bootstrap_root(&second_scope, Some(root_path.as_path()), None, Some(home))
+            .expect("root is reacquirable after first host drops guard");
     }
 }
 

@@ -19,7 +19,6 @@ use rcode_protocol::{
     SessionMeta, SessionModelPatch, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
     DATA_KEY_MAX_BYTES, DATA_NAMESPACE_MAX_BYTES, DATA_NAMESPACE_MAX_KEYS, DATA_VALUE_MAX_BYTES,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -387,11 +386,14 @@ async fn root_layout_extension_dirs_and_distinct_shared_local_paths() {
         .join("namespaces")
         .join("owner.state.json")
         .is_file());
-    assert!(shared_root
-        .join("data_store")
-        .join("namespaces")
-        .join("owner.state.lock")
-        .is_file());
+    assert!(
+        !shared_root
+            .join("data_store")
+            .join("namespaces")
+            .join("owner.state.lock")
+            .exists(),
+        "namespace mutations never create OS lock files"
+    );
 }
 
 #[tokio::test]
@@ -415,7 +417,7 @@ async fn portable_store_owned_paths_and_containment_reject_aliases() {
         .expect("set reserved namespace");
     assert!(matches!(outcome, DataMutationOutcome::Applied(_)));
     assert!(ns_dir.join("_con.state.json").is_file());
-    assert!(ns_dir.join("_con.state.lock").is_file());
+    assert!(!ns_dir.join("_con.state.lock").exists());
     let names = |dir: &Path| -> Vec<String> {
         std::fs::read_dir(dir)
             .expect("read dir")
@@ -452,8 +454,9 @@ async fn portable_store_owned_paths_and_containment_reject_aliases() {
         assert!(!names(&ns_dir)
             .iter()
             .any(|entry| entry == &format!("{owner}.{name}.json")));
-        assert!(ns_dir.join(format!("{encoded}.lock")).is_file());
+        assert!(!ns_dir.join(format!("{encoded}.lock")).exists());
     }
+    assert!(names(&ns_dir).iter().all(|name| name.ends_with(".json")));
 
     // Non-reserved first or later dot-separated components stay unchanged.
     let normal = DataNamespace::new("conx", "con").expect("normal namespace");
@@ -588,7 +591,8 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
         .is_err());
     assert!(!outside.join("beta").exists());
 
-    // Symlinked data and lock files fail closed and are never followed or rewritten.
+    // Symlinked data files fail closed and are never followed or rewritten; stale `.lock`
+    // symlinks are ignored because namespace mutations never open or create lock files.
     let ns_dir = local_root.join("data_store").join("namespaces");
     let outside_data = outside.join("target.json");
     let outside_bytes = b"{\"version\":1,\"entries\":{}}".to_vec();
@@ -610,15 +614,18 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
     let outside_lock_bytes = b"outside-lock-bytes".to_vec();
     std::fs::write(&outside_lock, &outside_lock_bytes).expect("outside lock");
     symlink(&outside_lock, ns_dir.join("owner.linked-lock.lock")).expect("lock symlink");
-    assert!(store
-        .set(DataScope::Local, &lock_ns, "k", DataExpectation::Any, json!("v"))
-        .await
-        .is_err());
+    assert!(matches!(
+        store
+            .set(DataScope::Local, &lock_ns, "k", DataExpectation::Any, json!("v"))
+            .await
+            .expect("lock symlink is ignored"),
+        DataMutationOutcome::Applied(_)
+    ));
     assert_eq!(
         std::fs::read(&outside_lock).expect("outside lock unchanged"),
         outside_lock_bytes
     );
-    assert!(!ns_dir.join("owner.linked-lock.json").exists());
+    assert!(ns_dir.join("owner.linked-lock.json").is_file());
 }
 
 #[tokio::test]
@@ -1240,12 +1247,19 @@ async fn commit_handoff_survives_caller_drop_quiesce_and_shutdown() {
     });
     entered.notified().await;
 
-    // Post-handoff commit retains same-namespace serialization while simply paused; a second
-    // mutation for the same namespace must remain pending.
-    let store_second = Arc::clone(&harness.store);
+    // Post-handoff commit retains same-namespace serialization across store handles while
+    // simply paused; a second mutation for the same namespace must remain pending.
+    let root_b = activated_root(&*harness.store);
+    let scope_b = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope_b, &root_b);
+    let ext_b = Arc::new(DataStoreExtension::with_home(None));
+    start_extension(&ext_b, &scope_b).await.expect("second store handle");
+    let store_second_handle = scope_b
+        .require_service::<dyn DataStore>()
+        .expect("second DataStore service");
     let ns_second = ns.clone();
     let mut second = tokio::spawn(async move {
-        store_second
+        store_second_handle
             .set(
                 scope,
                 &ns_second,
@@ -1302,6 +1316,16 @@ async fn commit_handoff_survives_caller_drop_quiesce_and_shutdown() {
         .filter(|name| name.contains(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "post-handoff commit cleans staging files");
+    assert!(
+        std::fs::read_dir(namespaces_dir)
+            .expect("read namespaces dir")
+            .all(|entry| entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".json")),
+        "namespace commits never create OS lock files"
+    );
 }
 
 #[tokio::test]
@@ -2306,468 +2330,8 @@ async fn open_session_data_reports_missing_service_and_unsupported_lease_default
 }
 
 // ---------------------------------------------------------------------------
-// Cross-process CAS / file-lock contention (`DST-ACC-03`, `DST-INV-02`) and lease drop release
+// Lease drop release
 // ---------------------------------------------------------------------------
-
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
-
-const TWO_PROCESS_TEST_NAME: &str =
-    "tests::cross_process_global_cas_contention_and_namespace_independence";
-const TWO_PROCESS_CHILD_ENV: &str = "RCODE_DATA_STORE_TWO_PROCESS_CHILD_CONFIG";
-const TWO_PROCESS_WORKERS: usize = 4;
-const TWO_PROCESS_INCREMENTS: usize = 25;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TwoProcessChildConfig {
-    root: PathBuf,
-    barrier_dir: PathBuf,
-    worker: usize,
-    increments: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TwoProcessChildResult {
-    worker: usize,
-    increments_applied: usize,
-    exclusive_claim_won: bool,
-}
-
-async fn run_two_process_child(config: TwoProcessChildConfig) {
-    let scope = Scope::new_root(ConfigDocument::new());
-    register_data_root(&scope, &config.root);
-    let extension = Arc::new(DataStoreExtension::with_home(Some(
-        config.barrier_dir.join(format!("home-{}", config.worker)),
-    )));
-    start_extension(&extension, &scope)
-        .await
-        .expect("child extension startup");
-    let store = scope
-        .require_service::<dyn DataStore>()
-        .expect("child DataStore service");
-
-    // Distinct per-worker namespace used to prove independence under heavy contention.
-    let independent = namespace(
-        "two-proc",
-        &format!("worker-{}-independent", config.worker),
-    );
-    let contended = namespace("two-proc", "contended");
-
-    // Ready barrier: only contend once every child process has activated its own facade.
-    std::fs::write(
-        config.barrier_dir.join(format!("ready-{}", config.worker)),
-        b"ready",
-    )
-    .expect("write ready marker");
-    let start_path = config.barrier_dir.join("start");
-    let start_deadline = Instant::now() + Duration::from_secs(30);
-    while !start_path.exists() {
-        assert!(
-            Instant::now() < start_deadline,
-            "timed out waiting for cross-process start barrier"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    store
-        .set(
-            DataScope::Shared,
-            &independent,
-            "marker",
-            DataExpectation::Absent,
-            json!({ "owner": config.worker }),
-        )
-        .await
-        .expect("independent namespace initial set");
-
-    let mut increments_applied = 0usize;
-    while increments_applied < config.increments {
-        let current = store
-            .get(DataScope::Shared, &contended, "counter")
-            .await
-            .expect("get counter")
-            .expect("counter entry present");
-        let next_value = current
-            .value
-            .as_u64()
-            .expect("counter value is u64")
-            .checked_add(1)
-            .expect("counter value increment");
-        match store
-            .set(
-                DataScope::Shared,
-                &contended,
-                "counter",
-                DataExpectation::Revision(current.revision),
-                json!(next_value),
-            )
-            .await
-            .expect("counter CAS set")
-        {
-            DataMutationOutcome::Applied(DataCommit {
-                applied: DataApplied::Set(entry),
-            }) => {
-                assert_eq!(entry.revision, current.revision + 1);
-                assert_eq!(entry.value, json!(next_value));
-                increments_applied += 1;
-            }
-            DataMutationOutcome::Conflict { current: _ } => {
-                tokio::task::yield_now().await;
-            }
-            other => panic!("unexpected counter CAS outcome: {other:?}"),
-        }
-    }
-
-    let exclusive_claim_won = match store
-        .set(
-            DataScope::Shared,
-            &contended,
-            "exclusive-claim",
-            DataExpectation::Absent,
-            json!({ "winner": config.worker }),
-        )
-        .await
-        .expect("exclusive Absent claim")
-    {
-        DataMutationOutcome::Applied(DataCommit {
-            applied: DataApplied::Set(entry),
-        }) => {
-            assert_eq!(entry.revision, 1);
-            true
-        }
-        DataMutationOutcome::Conflict { current } => {
-            let current = current.expect("lost Absent claim has current entry");
-            assert_eq!(current.revision, 1);
-            false
-        }
-        other => panic!("unexpected Absent claim outcome: {other:?}"),
-    };
-
-    let independent_entry = store
-        .get(DataScope::Shared, &independent, "marker")
-        .await
-        .expect("independent get")
-        .expect("independent marker present");
-    assert_eq!(independent_entry.revision, 1);
-    assert_eq!(independent_entry.value, json!({ "owner": config.worker }));
-
-    // Result file is the child completion sentinel and is published atomically last.
-    let result = TwoProcessChildResult {
-        worker: config.worker,
-        increments_applied,
-        exclusive_claim_won,
-    };
-    let result_name = format!("result-{}.json", config.worker);
-    let staging = config.barrier_dir.join(format!("{result_name}.tmp"));
-    std::fs::write(
-        &staging,
-        serde_json::to_vec(&result).expect("serialize child result"),
-    )
-    .expect("write child result staging");
-    std::fs::rename(&staging, config.barrier_dir.join(&result_name))
-        .expect("publish child result");
-
-    extension
-        .shutdown(&scope)
-        .await
-        .expect("child extension shutdown");
-}
-
-struct SpawnedChildren {
-    entries: Vec<(usize, Child, Option<ExitStatus>)>,
-}
-
-impl SpawnedChildren {
-    fn kill_remaining(&mut self) {
-        for (_, child, status) in &mut self.entries {
-            if status.is_none() {
-                match child.try_wait() {
-                    Ok(Some(done)) => *status = Some(done),
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Drop for SpawnedChildren {
-    fn drop(&mut self) {
-        self.kill_remaining();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_process_global_cas_contention_and_namespace_independence() {
-    if let Ok(raw) = std::env::var(TWO_PROCESS_CHILD_ENV) {
-        let config: TwoProcessChildConfig =
-            serde_json::from_str(&raw).expect("valid child config json");
-        tokio::time::timeout(Duration::from_secs(45), run_two_process_child(config))
-            .await
-            .expect("child cross-process workload timed out");
-        return;
-    }
-
-    let temp = tempfile::TempDir::new().expect("temp dir");
-    let root = temp.path().join("data-root");
-    let scope = Scope::new_root(ConfigDocument::new());
-    register_data_root(&scope, &root);
-    let extension = Arc::new(DataStoreExtension::with_home(Some(
-        temp.path().join("parent-home"),
-    )));
-    start_extension(&extension, &scope)
-        .await
-        .expect("parent extension startup");
-    let store = scope
-        .require_service::<dyn DataStore>()
-        .expect("parent DataStore facade");
-
-    let contended = namespace("two-proc", "contended");
-    let seeded = store
-        .set(
-            DataScope::Shared,
-            &contended,
-            "counter",
-            DataExpectation::Absent,
-            json!(0),
-        )
-        .await
-        .expect("seed counter");
-    match &seeded {
-        DataMutationOutcome::Applied(DataCommit {
-            applied: DataApplied::Set(entry),
-        }) => {
-            assert_eq!(entry.revision, 1);
-            assert_eq!(entry.value, json!(0));
-        }
-        other => panic!("unexpected seed counter outcome: {other:?}"),
-    }
-
-    let exe = std::env::current_exe().expect("current_exe test binary");
-    let mut spawned = SpawnedChildren {
-        entries: Vec::new(),
-    };
-    for worker in 0..TWO_PROCESS_WORKERS {
-        let payload = serde_json::to_string(&TwoProcessChildConfig {
-            root: root.clone(),
-            barrier_dir: temp.path().to_path_buf(),
-            worker,
-            increments: TWO_PROCESS_INCREMENTS,
-        })
-        .expect("serialize child config");
-        let child = Command::new(&exe)
-            .arg(TWO_PROCESS_TEST_NAME)
-            .arg("--exact")
-            .arg("--test-threads=1")
-            .arg("--nocapture")
-            .env(TWO_PROCESS_CHILD_ENV, payload)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn child test process");
-        spawned.entries.push((worker, child, None));
-    }
-
-    // Bounded ready-barrier wait that also fails fast if any child exits prematurely.
-    let ready_deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let mut ready = 0usize;
-        for (worker, child, status) in &mut spawned.entries {
-            if let Some(done) = child.try_wait().expect("try_wait child") {
-                let code = done.code();
-                if status.is_none() {
-                    *status = Some(done);
-                }
-                panic!(
-                    "child {worker} exited before ready barrier (code {code:?})"
-                );
-            }
-            if temp
-                .path()
-                .join(format!("ready-{worker}"))
-                .exists()
-            {
-                ready += 1;
-            }
-        }
-        if ready == TWO_PROCESS_WORKERS {
-            break;
-        }
-        assert!(
-            Instant::now() < ready_deadline,
-            "timed out waiting for child ready markers ({ready}/{TWO_PROCESS_WORKERS})"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    std::fs::write(temp.path().join("start"), b"start").expect("publish start barrier");
-
-    // Bounded child completion wait; Drop guard kills/reaps children on any panic or timeout.
-    let exit_deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let mut exited = 0usize;
-        for (_, child, status) in &mut spawned.entries {
-            if status.is_none() {
-                if let Some(done) = child.try_wait().expect("try_wait child exit") {
-                    *status = Some(done);
-                }
-            }
-            if status.is_some() {
-                exited += 1;
-            }
-        }
-        if exited == spawned.entries.len() {
-            break;
-        }
-        if Instant::now() >= exit_deadline {
-            spawned.kill_remaining();
-            panic!("timed out waiting for cross-process CAS children to exit");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    for (worker, _, status) in &spawned.entries {
-        let status = status.expect("reaped child status");
-        assert!(
-            status.success(),
-            "child {worker} failed with exit status {status}"
-        );
-    }
-
-    let mut results = Vec::with_capacity(TWO_PROCESS_WORKERS);
-    for worker in 0..TWO_PROCESS_WORKERS {
-        let bytes = std::fs::read(temp.path().join(format!("result-{worker}.json")))
-            .expect("child result sentinel exists");
-        let result: TwoProcessChildResult =
-            serde_json::from_slice(&bytes).expect("child result is valid json");
-        assert_eq!(result.worker, worker);
-        assert_eq!(result.increments_applied, TWO_PROCESS_INCREMENTS);
-        results.push(result);
-    }
-    let winners: Vec<usize> = results
-        .iter()
-        .filter(|result| result.exclusive_claim_won)
-        .map(|result| result.worker)
-        .collect();
-    assert_eq!(
-        winners.len(),
-        1,
-        "exactly one Absent claim winner across all OS processes"
-    );
-    let winner = winners[0];
-
-    // Exact final value and revision through the public DataStore facade.
-    let total_increments = (TWO_PROCESS_WORKERS * TWO_PROCESS_INCREMENTS) as u64;
-    let counter = store
-        .get(DataScope::Shared, &contended, "counter")
-        .await
-        .expect("final counter get")
-        .expect("final counter entry");
-    assert_eq!(counter.value, json!(total_increments));
-    assert_eq!(counter.revision, 1 + total_increments);
-
-    let claim = store
-        .get(DataScope::Shared, &contended, "exclusive-claim")
-        .await
-        .expect("final claim get")
-        .expect("final claim entry");
-    assert_eq!(claim.value, json!({ "winner": winner }));
-    assert_eq!(claim.revision, 1);
-
-    let keys = store
-        .keys(DataScope::Shared, &contended)
-        .await
-        .expect("contended keys");
-    assert_eq!(keys, vec!["counter".to_string(), "exclusive-claim".to_string()]);
-
-    for worker in 0..TWO_PROCESS_WORKERS {
-        let independent = namespace("two-proc", &format!("worker-{worker}-independent"));
-        let marker = store
-            .get(DataScope::Shared, &independent, "marker")
-            .await
-            .expect("independent marker get")
-            .expect("independent marker entry");
-        assert_eq!(marker.revision, 1);
-        assert_eq!(marker.value, json!({ "owner": worker }));
-        assert_eq!(
-            store.keys(DataScope::Shared, &independent).await.expect("independent keys"),
-            vec!["marker".to_string()]
-        );
-    }
-
-    // Raw on-disk namespace files: only .json and .lock direct regular files, no leftover
-    // staging files, every .json is a valid versioned snapshot matching committed state.
-    let canonical_root = activated_root(&*store);
-    let namespaces_dir = canonical_root
-        .join("shared")
-        .join("data_store")
-        .join("namespaces");
-    let mut json_files = Vec::new();
-    let mut contended_files = 0usize;
-    for entry in std::fs::read_dir(&namespaces_dir).expect("read namespaces dir") {
-        let entry = entry.expect("dir entry");
-        assert!(
-            entry.file_type().expect("file type").is_file(),
-            "unexpected non-regular entry in namespaces dir: {:?}",
-            entry.file_name()
-        );
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let extension = Path::new(&name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("");
-        assert!(
-            extension == "json" || extension == "lock",
-            "unexpected leftover file in namespaces dir: {name}"
-        );
-        if extension == "json" {
-            let bytes = std::fs::read(entry.path()).expect("read namespace json");
-            let value: Value =
-                serde_json::from_slice(&bytes).expect("namespace file is valid JSON");
-            assert_eq!(value["version"], json!(1));
-            let entries = value["entries"]
-                .as_object()
-                .expect("snapshot entries is an object");
-            for stored in entries.values() {
-                assert!(stored["revision"].as_u64().is_some_and(|rev| rev >= 1));
-                assert!(stored.get("value").is_some());
-            }
-            if entries.contains_key("counter") {
-                contended_files += 1;
-                assert_eq!(
-                    entries["counter"]["value"],
-                    json!(total_increments)
-                );
-                assert_eq!(
-                    entries["counter"]["revision"],
-                    json!(1 + total_increments)
-                );
-                assert_eq!(entries["exclusive-claim"]["revision"], json!(1));
-            }
-            json_files.push(name);
-        }
-    }
-    assert_eq!(contended_files, 1);
-    assert_eq!(json_files.len(), TWO_PROCESS_WORKERS + 1);
-
-    let local_namespaces = canonical_root
-        .join("local")
-        .join("data_store")
-        .join("namespaces");
-    assert_eq!(
-        std::fs::read_dir(&local_namespaces)
-            .expect("read local namespaces dir")
-            .count(),
-        0,
-        "shared-namespace contention must not write Local scope"
-    );
-
-    extension
-        .shutdown(&scope)
-        .await
-        .expect("parent extension shutdown");
-}
 
 #[derive(Default)]
 struct DropTrackingState {

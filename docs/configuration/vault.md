@@ -29,6 +29,8 @@ When omitted, `store_path` defaults to `<DataRoot>/local/vault.db` and `key_path
 
 Explicit values accept only absolute paths or `~/` paths resolved against the process home. They are validated lexically before use, never probed on disk, and `store_path` and `key_path` must differ.
 
+Default Vault paths under `DataRoot` rely on the composition-held lifetime root lock; Vault itself never acquires or releases it. Explicit `store_path` and `key_path` values outside `DataRoot` remain supported, but that lock does not cover them. Concurrent sharing of the same Vault database or key target across processes or across distinct `DataRoot` owners is unsupported; only sequential reopen after the previous owner closes its handles and releases ownership is supported.
+
 ## Example
 
 ```toml

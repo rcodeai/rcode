@@ -1,8 +1,9 @@
 //! Shared/local roots, namespaced small-data contracts and session-data access
 //! (`PROTO-API-15`, `PROTO-API-06`, `PROTO-INV-06`).
 //!
-//! This module is deliberately zero-I/O: storage, locking and durability are implemented by
-//! `rcode-data-store` and `rcode-session-store`.
+//! This module is deliberately zero-I/O: storage, in-process namespace serialization gates, and
+//! durability are implemented by `rcode-data-store` and `rcode-session-store`; stores never acquire
+//! cross-process namespace locks (`PROTO-INV-06`).
 
 use crate::{AgentId, SessionId, SessionLease};
 use rcode_core::{CoreError, CoreResult, Scope};
@@ -260,7 +261,10 @@ pub enum DataMutationOutcome {
 }
 
 /// Root service contract for shared/local roots, extension directories and global namespaced
-/// small data. Raw methods are object-safe and never accept callbacks.
+/// small data. Raw methods are object-safe and never accept callbacks. Global same-namespace
+/// operations are serialized by in-process per-namespace gates within the single process holding
+/// lifetime `DataRoot` ownership (never cross-process namespace locks), and readers in that
+/// process observe complete committed snapshots (`PROTO-INV-06`).
 ///
 /// Spec: PROTO-API-15
 #[async_trait::async_trait]

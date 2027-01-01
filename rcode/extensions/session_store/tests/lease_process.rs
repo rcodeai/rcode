@@ -1,14 +1,7 @@
-//! Cross-process lease regressions over the public extension API (`STR-ACC-08`, `STR-ACC-09`).
-//!
-//! The parent test starts this same test binary with `--exact lease_holder_child`, which
-//! acquires a real JSONL lease in a separate process, announces readiness on stdout, and
-//! blocks on stdin until the parent allows release. No sleeps or polling are used to
-//! synchronize; readiness and release are explicit pipe messages.
+//! Process-local JSONL lease and legacy lock-file regressions over the public extension API
+//! (`STR-ACC-08`, `STR-ACC-09`, `STR-EXC-05`). Cross-process sharing is unsupported.
 
-use rcode_core::{
-    ConfigDocument, CoreError, CoreResult,
-    Extension, Scope,
-};
+use rcode_core::{ConfigDocument, CoreError, Extension, Scope};
 use rcode_protocol::{
     AgentId, DialogMessage, ModelFieldPatch, ModelSpec, SessionId, SessionMeta,
     SessionModelConfig, SessionModelPatch, SessionStore, StoreDeleteOutcome,
@@ -17,17 +10,11 @@ use rcode_session_store::SessionStoreExtension;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-const CHILD_DIR_ENV: &str = "RCODE_SESSION_STORE_CHILD_DIR";
-const CHILD_SESSION_ENV: &str = "RCODE_SESSION_STORE_CHILD_SESSION";
-const CHILD_PATCH_FIELD_ENV: &str = "RCODE_SESSION_STORE_CHILD_PATCH_FIELD";
-const CHILD_READY: &str = "SESSION_STORE_CHILD_READY";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 fn config_document(data_dir: &Path) -> ConfigDocument {
@@ -43,9 +30,7 @@ fn config_document(data_dir: &Path) -> ConfigDocument {
     document
 }
 
-async fn open_extension(
-    data_dir: &Path,
-) -> (Scope, Arc<SessionStoreExtension>, Arc<dyn SessionStore>) {
+async fn open_store(data_dir: &Path) -> (Scope, Arc<dyn SessionStore>) {
     let scope = Scope::new_root(config_document(data_dir));
     let extension = Arc::new(SessionStoreExtension::new());
     extension.init(&scope).await.expect("extension init");
@@ -54,14 +39,8 @@ async fn open_extension(
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
-    (scope, extension, store)
-}
-
-async fn open_store(data_dir: &Path) -> (Scope, Arc<dyn SessionStore>) {
-    let (scope, _extension, store) = open_extension(data_dir).await;
     (scope, store)
 }
-
 
 fn meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
     SessionMeta {
@@ -69,20 +48,9 @@ fn meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
         title: Some(format!("session {}", session_id.0)),
         created_at_ms,
         directory: None,
-        tags: vec!["cross-process".to_string()],
+        tags: vec!["process-local".to_string()],
         metadata: BTreeMap::new(),
         extra: serde_json::Map::<String, Value>::new(),
-    }
-}
-
-fn assert_external<T>(result: CoreResult<T>, operation: &str) {
-    match result {
-        Err(CoreError::External { extension, message }) => {
-            assert_eq!(extension, "session_store", "{operation}: extension identity");
-            assert!(!message.is_empty(), "{operation}: empty error message");
-        }
-        Err(other) => panic!("{operation}: expected CoreError::External, got {other:?}"),
-        Ok(_) => panic!("{operation}: expected CoreError::External, got Ok"),
     }
 }
 
@@ -92,319 +60,104 @@ async fn must_complete<F: Future>(future: F) -> F::Output {
         .expect("operation did not complete before the safety timeout")
 }
 
-/// Polls a lease-acquisition future exactly once and asserts it is still pending.
 async fn assert_pending<F: Future>(future: &mut Pin<Box<F>>, operation: &str) {
     tokio::select! {
         biased;
-        _ = &mut *future => panic!("{operation}: completed while the child held the lease"),
+        _ = &mut *future => panic!("{operation}: completed while another handle held the lease"),
         _ = std::future::ready(()) => {}
     }
 }
 
-struct ChildHolder {
-    child: Child,
-}
-
-impl ChildHolder {
-    fn spawn(data_dir: &Path, session_id: &SessionId) -> Self {
-        let executable = std::env::current_exe().expect("current test executable");
-        let child = Command::new(executable)
-            .arg("--exact")
-            .arg("lease_holder_child")
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env(CHILD_DIR_ENV, data_dir)
-            .env(CHILD_SESSION_ENV, session_id.0.as_str())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn lease holder child");
-        Self { child }
-    }
-    fn spawn_model_patch(data_dir: &Path, session_id: &SessionId, field: &str) -> Self {
-        let executable = std::env::current_exe().expect("current test executable");
-        let child = Command::new(executable)
-            .arg("--exact")
-            .arg("model_patch_child")
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env(CHILD_DIR_ENV, data_dir)
-            .env(CHILD_SESSION_ENV, session_id.0.as_str())
-            .env(CHILD_PATCH_FIELD_ENV, field)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn model-patch child");
-        Self { child }
-    }
-
-
-    fn take_stdout(&mut self) -> BufReader<std::process::ChildStdout> {
-        BufReader::new(self.child.stdout.take().expect("child stdout pipe"))
-    }
-
-    fn wait_until_ready(&mut self, stdout: &mut BufReader<std::process::ChildStdout>) {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = stdout.read_line(&mut line).expect("read child readiness");
-            if read == 0 {
-                let status = self.child.wait().expect("wait for failed child");
-                panic!("child exited before readiness: {status}");
-            }
-            if line.contains(CHILD_READY) {
-                return;
-            }
-        }
-    }
-
-    fn release(&mut self) {
-        let stdin = self.child.stdin.as_mut().expect("child stdin pipe");
-        writeln!(stdin, "release").expect("send release control message");
-        stdin.flush().expect("flush release control message");
-    }
-
-    fn wait_success(&mut self) {
-        let status = self.child.wait().expect("wait for child");
-        assert!(status.success(), "lease holder child failed: {status}");
-    }
-}
-
-impl Drop for ChildHolder {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[cfg(unix)]
-fn file_inode(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).expect("lock file metadata").ino()
-}
-
-/// Child-process helper body. It is ignored in normal runs and spawned with `--ignored`.
-#[tokio::test]
-#[ignore = "spawned as a helper child process by the cross-process lease tests"]
-async fn lease_holder_child() {
-    let Some(data_dir) = std::env::var_os(CHILD_DIR_ENV) else {
-        return;
-    };
-    let session_id =
-        std::env::var(CHILD_SESSION_ENV).expect("child session environment variable");
-    let (_scope, store) = open_store(Path::new(&data_dir)).await;
-    let session = SessionId::new(session_id);
-    let lease = store.lease_session(&session).await.expect("child lease");
-
-    println!("{CHILD_READY}");
-    std::io::stdout().flush().expect("flush child readiness");
-
-    let mut control = String::new();
-    std::io::stdin().read_line(&mut control).expect("read child control");
-    assert!(control.starts_with("release"), "unexpected child control message");
-    lease.release().await.expect("child release");
-}
-/// Child-process helper body for one model-field patch. The parent holds the session lease until
-/// each cooperating process has polled its patch and confirmed it is waiting on that lease.
-#[tokio::test]
-#[ignore = "spawned as a helper child process by the cross-process model-patch test"]
-async fn model_patch_child() {
-    let Some(data_dir) = std::env::var_os(CHILD_DIR_ENV) else {
-        return;
-    };
-    let session_id =
-        std::env::var(CHILD_SESSION_ENV).expect("child session environment variable");
-    let field = std::env::var(CHILD_PATCH_FIELD_ENV).expect("child patch field environment variable");
-    let (_scope, store) = open_store(Path::new(&data_dir)).await;
-    let session = SessionId::new(session_id);
-    let patch = match field.as_str() {
-        "primary" => SessionModelPatch {
-            primary: ModelFieldPatch::Set(test_model("process/primary:default")),
-            fallbacks: ModelFieldPatch::Preserve,
-        },
-        "fallbacks" => SessionModelPatch {
-            primary: ModelFieldPatch::Preserve,
-            fallbacks: ModelFieldPatch::Set(vec![test_model("process/fallback:default")]),
-        },
-        other => panic!("unknown model-patch field {other:?}"),
-    };
-    let mut operation = Box::pin(store.patch_session_model(&session, patch));
-    assert_pending(&mut operation, "parent-held model-patch lease").await;
-
-    println!("{CHILD_READY}");
-    std::io::stdout().flush().expect("flush child readiness");
-    let mut control = String::new();
-    std::io::stdin().read_line(&mut control).expect("read child control");
-    assert!(control.starts_with("release"), "unexpected child control message");
-    assert!(
-        must_complete(operation)
-            .await
-            .expect("cross-process model patch")
-            .changed,
-        "each disjoint model patch must commit"
-    );
-}
-
-/// A cooperating child process serializes with this process on the same session, distinct
-/// sessions proceed in parallel, delete waits for the child's release, and the stable sibling
-/// lock file survives deletion with unchanged bytes and path identity (`STR-ACC-08`,
-/// `STR-ACC-09`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_cross_process_lease_serializes_and_preserves_lock_file() {
+async fn jsonl_public_handles_serialize_in_process_and_try_lease_is_nonblocking() {
     let temp = tempfile::tempdir().expect("temp dir");
     let data_dir = temp.path().join("store");
-    let (_scope, store) = open_store(&data_dir).await;
-    let session = SessionId::new("cross-process");
-    let other = SessionId::new("cross-process-other");
+    let (_scope_a, store_a) = open_store(&data_dir).await;
+    let (_scope_b, store_b) = open_store(&data_dir).await;
+    let session = SessionId::new("process-local");
+    let other = SessionId::new("process-local-other");
     let agent = AgentId::new("main");
-    store.create_session(meta(&session, 1)).await.expect("create session");
-    store.create_session(meta(&other, 2)).await.expect("create other session");
+    store_a.create_session(meta(&session, 1)).await.expect("create session");
+    store_a.create_session(meta(&other, 2)).await.expect("create other session");
 
-    let sessions_root = data_dir.join("sessions");
-    let lock_path = sessions_root.join("cross-process.lock");
-    let session_root = sessions_root.join("cross-process");
-    assert!(tokio::fs::metadata(&lock_path).await.is_ok(), "lock file must exist");
-    std::fs::write(&lock_path, b"cross-process-marker").expect("seed lock file bytes");
-    #[cfg(unix)]
-    let original_inode = file_inode(&lock_path);
+    let held = must_complete(store_a.lease_session(&session)).await.expect("held lease");
+    assert!(matches!(
+        must_complete(store_b.try_lease_session(&session)).await,
+        Err(CoreError::External { extension, message })
+            if extension == "session_store" && message == "session is busy"
+    ));
 
-    let mut child = ChildHolder::spawn(&data_dir, &session);
-    let mut stdout = child.take_stdout();
-    child.wait_until_ready(&mut stdout);
-
-    let mut queued = Box::pin(store.lease_session(&session));
-    assert_pending(&mut queued, "child-held lease").await;
-    drop(queued);
-
-    let mut load = Box::pin(store.load_session(&session));
-    assert_pending(&mut load, "standalone load while child holds the lease").await;
+    let mut queued = Box::pin(store_b.lease_session(&session));
+    assert_pending(&mut queued, "cross-store same-session lease").await;
+    let mut load = Box::pin(store_b.load_session(&session));
+    assert_pending(&mut load, "load during held lease").await;
     drop(load);
 
-    let mut duplicate = Box::pin(store.create_session(meta(&session, 9)));
-    assert_pending(&mut duplicate, "duplicate create while child holds the lease").await;
-    drop(duplicate);
-
-    let other_lease = must_complete(store.lease_session(&other))
+    let other_lease = must_complete(store_b.lease_session(&other))
         .await
-        .expect("distinct session proceeds while the child holds the first");
-    other_lease
-        .append_message(&agent, DialogMessage::user("parallel", 3))
+        .expect("distinct session proceeds concurrently");
+    other_lease.release().await.expect("release distinct lease");
+
+    held.append_message(&agent, DialogMessage::user("kept", 3)).await.expect("append");
+    must_complete(held.release()).await.expect("release held lease");
+    let acquired = must_complete(queued).await.expect("queued lease after release");
+    assert_eq!(acquired.session_id(), &session);
+    must_complete(acquired.release()).await.expect("release queued lease");
+
+    let try_lease = must_complete(store_b.try_lease_session(&session))
         .await
-        .expect("append distinct session");
-    must_complete(other_lease.release()).await.expect("release distinct session");
-
-    let listed = must_complete(store.list_sessions()).await.expect("passive list");
-    assert_eq!(listed.len(), 2, "passive list sees stored sessions, not liveness");
-    for listed_meta in &listed {
-        assert!(
-            !listed_meta.session_id.0.ends_with(".lock"),
-            "lock files must never be listed as sessions"
-        );
-    }
-
-    let mut delete = Box::pin(store.delete_session(&session));
-    assert_pending(&mut delete, "delete while child holds the lease").await;
-
-    child.release();
-    child.wait_success();
-    assert_eq!(
-        must_complete(delete).await.expect("delete after child release"),
-        StoreDeleteOutcome::Deleted
-    );
-
-    assert!(!session_root.exists(), "delete removes only the session directory");
-    assert!(lock_path.exists(), "delete must not unlink the sibling lock file");
-    assert_eq!(
-        std::fs::read(&lock_path).expect("lock file bytes after delete"),
-        b"cross-process-marker".as_slice(),
-        "the lock file must never be truncated or re-created by delete"
-    );
-    #[cfg(unix)]
-    assert_eq!(file_inode(&lock_path), original_inode, "lock file inode must stay stable");
-
-    assert_external(
-        must_complete(store.lease_session(&session)).await,
-        "lease deleted session",
-    );
-    assert_external(
-        must_complete(store.load_session(&session)).await,
-        "load deleted session",
-    );
-
-    store.create_session(meta(&session, 10)).await.expect("recreate session");
-    let reused = must_complete(store.lease_session(&session))
-        .await
-        .expect("re-created session reuses the lock safely");
-    reused
-        .append_message(&agent, DialogMessage::user("after-recreate", 4))
-        .await
-        .expect("append after recreate");
-    must_complete(reused.release()).await.expect("release re-created lease");
-
-    assert_eq!(
-        std::fs::read(&lock_path).expect("lock file bytes after recreate"),
-        b"cross-process-marker".as_slice()
-    );
-    #[cfg(unix)]
-    assert_eq!(file_inode(&lock_path), original_inode);
-
-    let history_lease = must_complete(store.lease_session(&session))
-        .await
-        .expect("history lease");
-    let history = history_lease.load_messages(&agent).await.expect("history");
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].content, "after-recreate");
-    must_complete(history_lease.release()).await.expect("release history lease");
+        .expect("nonblocking lease after release");
+    must_complete(try_lease.release()).await.expect("release nonblocking lease");
+    assert!(!data_dir.join("sessions/process-local.lock").exists());
+    assert!(!data_dir.join("sessions/process-local-other.lock").exists());
 }
 
-/// After the child owns the kernel lock, a queued acquisition can be dropped without
-/// releasing the child's lock; a later acquisition succeeds only after the child exits
-/// (`STR-ACC-09`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_cross_process_cancelled_waiter_keeps_child_holder() {
+async fn jsonl_preexisting_lock_file_is_not_locked_read_or_cleaned() {
     let temp = tempfile::tempdir().expect("temp dir");
     let data_dir = temp.path().join("store");
     let (_scope, store) = open_store(&data_dir).await;
-    let session = SessionId::new("cross-process-cancel");
+    let session = SessionId::new("legacy-lock");
     let agent = AgentId::new("main");
     store.create_session(meta(&session, 1)).await.expect("create session");
 
-    let mut child = ChildHolder::spawn(&data_dir, &session);
-    let mut stdout = child.take_stdout();
-    child.wait_until_ready(&mut stdout);
+    let legacy_path = data_dir.join("sessions/legacy-lock.lock");
+    std::fs::write(&legacy_path, b"user-owned-legacy-bytes").expect("seed legacy lock file");
+    let legacy_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&legacy_path)
+        .expect("open legacy file");
+    legacy_file.try_lock().expect("hold OS lock on legacy file");
 
-    {
-        let mut queued = Box::pin(store.lease_session(&session));
-        assert_pending(&mut queued, "queued acquisition").await;
-        drop(queued);
-    }
-
-    // The child still owns the lock: a fresh acquisition must remain pending.
-    let mut still_blocked = Box::pin(store.lease_session(&session));
-    assert_pending(&mut still_blocked, "acquisition after cancelled waiter").await;
-    drop(still_blocked);
-
-    child.release();
-    child.wait_success();
-
-    let acquired = must_complete(store.lease_session(&session))
+    let lease = must_complete(store.lease_session(&session))
         .await
-        .expect("acquisition after child exit");
-    acquired
-        .append_message(&agent, DialogMessage::user("after-child", 2))
-        .await
-        .expect("append after child exit");
-    must_complete(acquired.release()).await.expect("release acquired");
+        .expect("session lease ignores locked legacy sibling file");
+    lease.append_message(&agent, DialogMessage::user("before-delete", 2)).await.expect("append");
+    must_complete(lease.release()).await.expect("release lease");
+    assert_eq!(
+        must_complete(store.delete_session(&session)).await.expect("delete session"),
+        StoreDeleteOutcome::Deleted
+    );
+    store.create_session(meta(&session, 3)).await.expect("recreate session");
+
+    assert_eq!(
+        std::fs::read(&legacy_path).expect("legacy file bytes preserved"),
+        b"user-owned-legacy-bytes"
+    );
+    let listed = store.list_sessions().await.expect("list sessions");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, session);
+    assert!(!data_dir.join("sessions/process-local.lock").exists());
+    drop(legacy_file);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
+async fn jsonl_in_process_concurrent_disjoint_model_patches_preserve_both_fields() {
     let temp = tempfile::tempdir().expect("temp dir");
     let data_dir = temp.path().join("store");
     let (_scope, store) = open_store(&data_dir).await;
-    let session = SessionId::new("cross-process-model-patch");
+    let session = SessionId::new("in-process-model-patch");
     let mut initial_meta = meta(&session, 1);
     SessionModelConfig {
         primary: Some(test_model("initial/primary:default")),
@@ -413,19 +166,31 @@ async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
     .apply_to_metadata(&mut initial_meta.metadata);
     store.create_session(initial_meta.clone()).await.expect("create model-patch session");
 
-    let held = must_complete(store.lease_session(&session)).await.expect("hold parent lease");
-    let mut primary = ChildHolder::spawn_model_patch(&data_dir, &session, "primary");
-    let mut fallbacks = ChildHolder::spawn_model_patch(&data_dir, &session, "fallbacks");
-    let mut primary_stdout = primary.take_stdout();
-    let mut fallbacks_stdout = fallbacks.take_stdout();
-    primary.wait_until_ready(&mut primary_stdout);
-    fallbacks.wait_until_ready(&mut fallbacks_stdout);
-
-    primary.release();
-    fallbacks.release();
-    must_complete(held.release()).await.expect("release parent lease");
-    primary.wait_success();
-    fallbacks.wait_success();
+    let first_store = Arc::clone(&store);
+    let first_session = session.clone();
+    let primary = tokio::spawn(async move {
+        first_store
+            .patch_session_model(
+                &first_session,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(test_model("process/primary:default")),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
+            .await
+    });
+    let fallback = store
+        .patch_session_model(
+            &session,
+            SessionModelPatch {
+                primary: ModelFieldPatch::Preserve,
+                fallbacks: ModelFieldPatch::Set(vec![test_model("process/fallback:default")]),
+            },
+        )
+        .await
+        .expect("fallback patch");
+    assert!(fallback.changed);
+    assert!(must_complete(primary).await.expect("primary task").expect("primary patch").changed);
 
     let mut expected = initial_meta;
     SessionModelConfig {
@@ -433,11 +198,9 @@ async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
         fallbacks: vec![test_model("process/fallback:default")],
     }
     .apply_to_metadata(&mut expected.metadata);
-    assert_eq!(
-        store.load_session(&session).await.expect("load concurrent model patches"),
-        expected
-    );
+    assert_eq!(store.load_session(&session).await.expect("load model patches"), expected);
 }
+
 fn test_model(raw: &str) -> ModelSpec {
     ModelSpec::parse(raw).expect("valid test model")
 }
