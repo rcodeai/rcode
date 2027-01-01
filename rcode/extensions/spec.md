@@ -21,6 +21,7 @@ extensions/
 ├── config_command/           # Package: rcode-config-command
 ├── mcp/                      # Package: rcode-mcp (MCP-API-01..06; composed by chatbot/daemon, excluded from minimal)
 ├── context_management/       # Package: rcode-context-management (CTX-API-01)
+├── workspace_trust/          # Package: rcode-workspace-trust (WTR-API-01..02; optional composition)
 ├── vault/                    # Package: rcode-vault
 │   ├── Cargo.toml
 │   ├── spec.md
@@ -82,6 +83,7 @@ extensions/
 - **`EXT-INV-02` (Extension Trait & Static Discovery Metadata)**: Follow `CTR-INV-11` registration and `BLD-API-01` metadata requirements.
 - **`EXT-INV-03` (Decoupled Communication & Zero Mutual Interference)**: Follow `CTR-INV-11` isolation, provider ownership and operation rules.
 - **`EXT-INV-04` (Layered Contract Ownership & Hot-Reload Participation)**: Use `CTR-API-04` for independent feature contracts and `CTR-INV-11` for configuration and overrides.
+- **`workspace_trust/` child boundary**: `extensions/workspace_trust/` (`rcode-workspace-trust`, `WTR-API-01..02`) implements the read-only `WorkspaceTrustGate` root service and DataStore `Local` persistence defined with `contracts/workspace_trust/` (`WTC-API-01..02`) and Protocol (`PROTO-API-15`, `PROTO-API-08`), following `EXT-INV-02` discovery rules. Hosts MAY omit it without breaking other extensions (`DIR-INV-09`); sibling consumers use only WTC's typed gate contract and treat an absent gate as disabled project trust (`CTR-INV-15`). It MUST NOT import Loader, Skills, MCP, agent runtime or frontend implementation crates (`EXT-EXC-02`), and presets compose it optionally rather than by container requirement.
 - **`EXT-INV-05` (Multi-Session & Scope Safety)**: Follow `CTR-INV-11` scope and observer rules.
 - **`EXT-INV-06` (Isolated Unit Testing)**: Apply the isolated testing requirements of `CTR-INV-07` and `CTR-INV-11`.
 - **`EXT-INV-07` (Graceful Drain & State Ownership)**: Apply `CORE-API-09` and `CTR-INV-02` quiescence/ordering/joining rules and `CTR-INV-11` state ownership. Every extension owns its `quiesce` fences and optional owner-local persistence; shared global small data uses the composed Protocol `DataStore` service (`PROTO-API-15`) when available, and session small data uses `SessionStore` leases (`PROTO-API-06`).

@@ -66,6 +66,8 @@ When a preset composes `frontend_daemon`, its event-delivery and notification-su
 
 - **`PRE-INV-06` (Local composition)**: `presets/.local/` is reserved for generated projects (`BLD-API-03`), not authored presets subject to `PRE-INV-01`. Each variant reuses its source entrypoint, build script, and extension selection. Stock preset guarantees, including minimal’s empty discovery set, describe direct builds; local variants additionally compose user extensions.
 
+- **Optional workspace trust composition**: Standard `chatbot` and `daemon` compose `rcode-workspace-trust` per `PBOT-API-01`/`PDMN-API-01`; `minimal` and custom minimal user presets MAY omit it (`WTR-API-01`, `WTC-API-01`, `DIR-INV-09`). `rcode-workspace-trust` (WTR) is the ONLY registrar of root `Arc<dyn WorkspaceTrustGate>` (`WTC-API-01`), `/trust` (`WTR-API-01`), and the `workspace_trust.instructions` provider (`WTR-API-02`); presets never register or emulate these services, and `config_loader` (present in both standard presets) supplies the workspace projections (`CFG-API-13`) gated by WTC. A host omitting WTR has no registered `WorkspaceTrustGate`: consumers treat workspace trust as disabled with NO project config overlays, project skills, project MCP servers, project instructions, or WTC-based effects — while global behavior, `/trust` unknown-command handling, and the Runtime's gate-absent `"none"` creation trust summary remain well-defined (`AGT-API-03`, `MCP-API-01`, `SKL-API-03`). Composition itself grants no trust permission; grants live only in WTR's DataStore-backed store (`WTR-API-01`).
+
 ## Exclusions (`MUST NOT`)
 
 - **`PRE-EXC-01`**: Presets MUST NOT be listed in the root `Cargo.toml` `[workspace] members`.
