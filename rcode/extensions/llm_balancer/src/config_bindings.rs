@@ -170,7 +170,7 @@ fn present(payload: &mut ConfigPresentationPayload, owner: &OwnerRegistration) -
         source.built_in_default |= flags.built_in_default; source.preset_default |= flags.preset_default;
         source.file |= flags.file; source.preset_override |= flags.preset_override;
         source.environment_override |= flags.environment_override; source.extension_override |= flags.extension_override;
-        source.temporary_overlay |= flags.temporary_overlay; source.session_override |= flags.session_override; source.agent_override |= flags.agent_override;
+        source.temporary_overlay |= flags.temporary_overlay;
     }
     payload.push(owner, PresentationRow::new(PRESENTATION, Disclosure::Known(Some(default)), Disclosure::Known(value), Disclosure::Known(ApplyTiming::NextUse), Disclosure::Known(source)))
 }

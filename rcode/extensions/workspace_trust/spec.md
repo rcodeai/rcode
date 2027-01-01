@@ -1,4 +1,4 @@
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `WTR`
 

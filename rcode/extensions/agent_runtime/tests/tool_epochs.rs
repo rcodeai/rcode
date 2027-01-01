@@ -99,7 +99,7 @@ async fn create_session_for(harness: &Harness, role: Option<&str>) -> SessionMet
         )
         .await
         .expect("create session")
-        .outcome
+        .outcome.meta
 }
 
 async fn run_turn(harness: &Harness, session: &SessionId, turn: &str, input: &str) {

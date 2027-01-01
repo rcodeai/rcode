@@ -29,6 +29,7 @@ use rcode_protocol::{
     OperationReloader, OperationResult, ProviderDeclaration, ProviderOwner, Presentation, ProviderRegistry,
     RawSyntax, RawSyntaxEntry,
     SessionCloseOutcome,
+    SessionCreateResult, TurnSubmitResult,
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
     SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
@@ -849,6 +850,8 @@ struct MockController {
     injection_action_calls: AtomicU64,
     main_roles: Mutex<Vec<AgentRoleInfo>>,
     role_queries: AtomicU64,
+    create_trust_summary: Mutex<String>,
+    submit_trust_summary: Mutex<Option<String>>,
 }
 
 impl MockController {
@@ -874,6 +877,8 @@ impl MockController {
             injection_action_calls: AtomicU64::new(0),
             main_roles: Mutex::new(Vec::new()),
             role_queries: AtomicU64::new(0),
+            create_trust_summary: Mutex::new("none".to_string()),
+            submit_trust_summary: Mutex::new(None),
         }
     }
 
@@ -1050,7 +1055,7 @@ impl SessionController for MockController {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<SessionCreateResult>> {
         if let Some(role) = role.as_deref() {
             let eligible = lock_or_recover(&self.main_roles)
                 .iter()
@@ -1115,7 +1120,11 @@ impl SessionController for MockController {
             Some(meta.session_id.clone()),
         )
         .await?;
-        Ok(operation_result(operation_id, meta))
+        let workspace_trust_summary = lock_or_recover(&self.create_trust_summary).clone();
+        Ok(operation_result(operation_id, SessionCreateResult {
+            meta,
+            workspace_trust_summary,
+        }))
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -1125,6 +1134,21 @@ impl SessionController for MockController {
             .filter(|meta| live.contains_key(&meta.session_id.0))
             .cloned()
             .collect())
+    }
+
+    fn live_status_paths(&self, session_id: &SessionId) -> Option<StatusPaths> {
+        if !lock_or_recover(&self.live_scopes).contains_key(&session_id.0) {
+            return None;
+        }
+        lock_or_recover(&self.created)
+            .iter()
+            .find(|meta| &meta.session_id == session_id)
+            .map(|meta| StatusPaths {
+                scope_id: self.scope.id(),
+                directory: meta.directory.clone(),
+                workspace_root: None,
+                base_directory: None,
+            })
     }
 
     async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -1677,7 +1701,7 @@ impl SessionController for MockController {
         images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
         _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<TurnSubmitResult>> {
         let session_scope = self
             .session_scope(session_id)
             .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
@@ -1709,7 +1733,11 @@ impl SessionController for MockController {
             Some(session_id.clone()),
         )
         .await?;
-        Ok(operation_result(operation_id, completed))
+        let workspace_trust_summary = lock_or_recover(&self.submit_trust_summary).clone();
+        Ok(operation_result(operation_id, TurnSubmitResult {
+            turn: completed,
+            workspace_trust_summary,
+        }))
     }
 
     async fn retry_turn(
@@ -2930,7 +2958,7 @@ where
             .await;
         let (response, notifications) = self.read_until_response(id).await;
         assert_operation_envelope(&response);
-        let session_id = response["result"]["outcome"]["session_id"]
+        let session_id = response["result"]["outcome"]["meta"]["session_id"]
             .as_str()
             .expect("session id in create response")
             .to_string();
@@ -3323,8 +3351,13 @@ fn assert_correlated_session_notification(
 }
 
 fn turn_completed_outcome(response: &Value) -> TurnCompletedEvent {
-    serde_json::from_value(response["result"]["outcome"].clone())
+    serde_json::from_value(response["result"]["outcome"]["turn"].clone())
         .expect("typed turn completion outcome")
+}
+
+fn retry_completed_outcome(response: &Value) -> TurnCompletedEvent {
+    serde_json::from_value(response["result"]["outcome"].clone())
+        .expect("typed retry completion outcome")
 }
 
 fn expected_turn_started_event(completed: &TurnCompletedEvent) -> TurnStartedEvent {
@@ -3533,27 +3566,27 @@ async fn tcp_ephemeral_endpoint_isolates_explicit_session_streams() {
     let alpha_completed = turn_completed_outcome(&alpha_response);
     let beta_completed = turn_completed_outcome(&beta_response);
     assert_eq!(
-        alpha_response["result"]["outcome"]["operation_id"],
+        alpha_response["result"]["outcome"]["turn"]["operation_id"],
         json!(alpha_operation)
     );
     assert_eq!(
-        beta_response["result"]["outcome"]["operation_id"],
+        beta_response["result"]["outcome"]["turn"]["operation_id"],
         json!(beta_operation)
     );
     assert_eq!(
-        alpha_response["result"]["outcome"]["session_id"].as_str(),
+        alpha_response["result"]["outcome"]["turn"]["session_id"].as_str(),
         Some(alpha_session.as_str())
     );
     assert_eq!(
-        alpha_response["result"]["outcome"]["status"].as_str(),
+        alpha_response["result"]["outcome"]["turn"]["status"].as_str(),
         Some("completed")
     );
     assert_eq!(
-        alpha_response["result"]["outcome"]["final_content"].as_str(),
+        alpha_response["result"]["outcome"]["turn"]["final_content"].as_str(),
         Some(format!("final-{alpha_session}").as_str())
     );
     assert_eq!(
-        beta_response["result"]["outcome"]["session_id"].as_str(),
+        beta_response["result"]["outcome"]["turn"]["session_id"].as_str(),
         Some(beta_session.as_str())
     );
 
@@ -3692,19 +3725,19 @@ async fn stdio_ndjson_rpc_methods_return_typed_operation_outcomes() {
     assert_ne!(create_operation, turn_operation);
     let completed = turn_completed_outcome(&turn);
     assert_eq!(
-        turn["result"]["outcome"]["operation_id"],
+        turn["result"]["outcome"]["turn"]["operation_id"],
         json!(turn_operation)
     );
     assert_eq!(
-        turn["result"]["outcome"]["status"].as_str(),
+        turn["result"]["outcome"]["turn"]["status"].as_str(),
         Some("completed")
     );
     assert_eq!(
-        turn["result"]["outcome"]["session_id"].as_str(),
+        turn["result"]["outcome"]["turn"]["session_id"].as_str(),
         Some(session_id.as_str()),
         "turn.submit must use the supplied session_id verbatim"
     );
-    let rpc_turn = turn["result"]["outcome"]["turn_id"]
+    let rpc_turn = turn["result"]["outcome"]["turn"]["turn_id"]
         .as_str()
         .expect("turn completion must carry the generated turn_id");
     generated_turn_uuid(&TurnId::new(rpc_turn));
@@ -3811,7 +3844,7 @@ async fn approval_rpc_owns_live_requests_and_closes_on_disconnect() {
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     for alias in [
         "shell.approval.subscribe",
         "shell.approval.list",
@@ -3959,7 +3992,7 @@ async fn approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     assert!(foreign.read_until_response(subscribe).await.0.get("error").is_some());
     let create = foreign.send_request("session.create", json!({})).await;
     let (created, _) = foreign.read_until_response(create).await;
-    let other = created["result"]["outcome"]["session_id"].as_str().unwrap();
+    let other = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap();
     let subscribe = foreign.send_request("approval.subscribe", json!({"session_id":other})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending_shutdown = broker.request(
@@ -3988,7 +4021,7 @@ async fn approval_rpc_queues_mixed_file_and_shell_requests_in_order() {
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
 
@@ -4152,10 +4185,10 @@ async fn approval_rpc_routes_mixed_queues_per_connection() {
 
     let create_a = alpha.send_request("session.create", json!({})).await;
     let (created_a, _) = alpha.read_until_response(create_a).await;
-    let session_a = created_a["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session_a = created_a["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let create_b = beta.send_request("session.create", json!({})).await;
     let (created_b, _) = beta.read_until_response(create_b).await;
-    let session_b = created_b["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session_b = created_b["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let subscribe_a = alpha.send_request("approval.subscribe", json!({"session_id":session_a})).await;
     assert!(alpha.read_until_response(subscribe_a).await.0.get("result").is_some());
     let subscribe_b = beta.send_request("approval.subscribe", json!({"session_id":session_b})).await;
@@ -4291,7 +4324,7 @@ async fn approval_rpc_fences_reattached_session_and_stale_close() {
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let session_id = SessionId::new(&session);
     let old_scope = controller.session_scope(&session_id).expect("created live session scope");
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
@@ -4409,7 +4442,7 @@ async fn approval_list_inlines_preview_and_pages_overflow_at_exact_reply_boundar
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
     let session_id = SessionId::new(&session);
@@ -4558,7 +4591,7 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
     let session_id = SessionId::new(&session);
@@ -4664,7 +4697,7 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
     );
     let create_other = owner.send_request("session.create", json!({})).await;
     let (created_other, _) = owner.read_until_response(create_other).await;
-    let other_session = created_other["result"]["outcome"]["session_id"]
+    let other_session = created_other["result"]["outcome"]["meta"]["session_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -4821,7 +4854,7 @@ async fn approval_preview_read_revalidates_live_session_and_owner_each_page() {
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let session_id = SessionId::new(&session);
     let old_scope = controller.session_scope(&session_id).expect("created live session scope");
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
@@ -4908,7 +4941,7 @@ async fn read_approval_preview_content_inline_paged_owner_only_lifecycle() {
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
     let session_id = SessionId::new(&session);
@@ -5192,15 +5225,15 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
     assert!(!explicit_operation.is_empty());
     assert!(explicit_notifications.is_empty());
     assert_eq!(
-        explicit["result"]["outcome"]["directory"],
+        explicit["result"]["outcome"]["meta"]["directory"],
         json!(explicit_directory_wire)
     );
     assert_eq!(
-        explicit["result"]["outcome"]["metadata"],
+        explicit["result"]["outcome"]["meta"]["metadata"],
         json!({ "client": "rpc-test", "ordinary": "visible" })
     );
     assert_eq!(
-        explicit["result"]["outcome"]["extra"][session_metadata_keys::SESSION_SETTINGS]
+        explicit["result"]["outcome"]["meta"]["extra"][session_metadata_keys::SESSION_SETTINGS]
             ["agent_runtime.roles"],
         json!({ "name": "reviewer" })
     );
@@ -5209,7 +5242,7 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
         Some(explicit_directory.path())
     );
     assert_eq!(controller.sessions()[0].main_role(), Some("reviewer"));
-    let explicit_session_id = explicit["result"]["outcome"]["session_id"].clone();
+    let explicit_session_id = explicit["result"]["outcome"]["meta"]["session_id"].clone();
 
     let default_id = client
         .send_request(
@@ -5221,7 +5254,7 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
     let default_operation = assert_operation_envelope(&default).to_string();
     assert_ne!(explicit_operation, default_operation);
     assert!(default_notifications.is_empty());
-    assert!(default["result"]["outcome"].get("directory").is_none());
+    assert!(default["result"]["outcome"]["meta"].get("directory").is_none());
     assert!(controller.sessions()[1].directory.is_none());
     assert!(controller.sessions()[1].main_role().is_none());
 
@@ -5236,9 +5269,9 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
         .expect("created session in full metadata list");
     assert_eq!(
         listed["metadata"],
-        explicit["result"]["outcome"]["metadata"]
+        explicit["result"]["outcome"]["meta"]["metadata"]
     );
-    assert_eq!(listed["extra"], explicit["result"]["outcome"]["extra"]);
+    assert_eq!(listed["extra"], explicit["result"]["outcome"]["meta"]["extra"]);
 
     let invalid_id = client
         .send_request(
@@ -8413,11 +8446,11 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
         let (response, mut notifications) = client.submit_turn(&session, "after shrink").await;
         assert_operation_envelope(&response);
         assert_eq!(
-            response["result"]["outcome"]["status"].as_str(),
+            response["result"]["outcome"]["turn"]["status"].as_str(),
             Some("completed")
         );
         assert_eq!(
-            response["result"]["outcome"]["session_id"].as_str(),
+            response["result"]["outcome"]["turn"]["session_id"].as_str(),
             Some(session.as_str())
         );
         extension
@@ -8526,7 +8559,7 @@ async fn in_flight_capacity_rejects_the_65th_action_before_owner_dispatch() {
         operation_ids.insert(assert_operation_envelope(response).to_string());
         assert!(
             session_ids.insert(
-                response["result"]["outcome"]["session_id"]
+                response["result"]["outcome"]["meta"]["session_id"]
                     .as_str()
                     .expect("created session ID")
                     .to_string()
@@ -9549,7 +9582,7 @@ impl SessionController for ApiTestController {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         _role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<SessionCreateResult>> {
         let operation_id = operation.operation_id().clone();
         lock_or_recover(&self.calls).create_calls += 1;
         let id = format!(
@@ -9570,7 +9603,10 @@ impl SessionController for ApiTestController {
             api_live_status(&meta, self.default_scope_id.clone(), false, false, Some(0)),
             None,
         );
-        Ok(operation_result(operation_id, meta))
+        Ok(operation_result(operation_id, SessionCreateResult {
+            meta,
+            workspace_trust_summary: "none".to_string(),
+        }))
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -9896,20 +9932,23 @@ impl SessionController for ApiTestController {
         _images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
         _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<TurnSubmitResult>> {
         let operation_id = operation.operation_id().clone();
         Ok(operation_result(
             operation_id.clone(),
-            TurnCompletedEvent {
-                session_id: session_id.clone(),
-                agent_id: AgentId::new(format!("agent-{}", session_id.0)),
-                turn_id,
-                status: TurnCompletionStatus::Completed,
-                final_content: Some("done".to_string()),
-                error: None,
-                total_usage: TokenUsage::default(),
-                turn_metrics: None,
-                operation_id: Some(operation_id),
+            TurnSubmitResult {
+                turn: TurnCompletedEvent {
+                    session_id: session_id.clone(),
+                    agent_id: AgentId::new(format!("agent-{}", session_id.0)),
+                    turn_id,
+                    status: TurnCompletionStatus::Completed,
+                    final_content: Some("done".to_string()),
+                    error: None,
+                    total_usage: TokenUsage::default(),
+                    turn_metrics: None,
+                    operation_id: Some(operation_id),
+                },
+                workspace_trust_summary: None,
             },
         ))
     }
@@ -12119,7 +12158,7 @@ async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
     assert!(root_intervals[1].get("tool_execution_id").is_none());
     assert_eq!(root_intervals[1]["duration_ms"], 20);
     assert_eq!(root_intervals[1]["totals"]["output_tokens"]["known_sum"], 5);
-    assert!(response["result"]["outcome"]["total_usage"].is_object());
+    assert!(response["result"]["outcome"]["turn"]["total_usage"].is_object());
     let completed = turn_completed_outcome(&response);
     extension
         .quiesce(&scope, QuiescePhase::DrainObservers)
@@ -12216,7 +12255,7 @@ async fn turn_retry_calls_controller_directly_with_fresh_turn_and_shared_lifecyc
         retry["result"]["outcome"]["final_content"].as_str(),
         Some(format!("final-{session_id}").as_str())
     );
-    let completed = turn_completed_outcome(&retry);
+    let completed = retry_completed_outcome(&retry);
     let turn_id = completed.turn_id.clone();
     generated_turn_uuid(&turn_id);
     assert_eq!(
@@ -12269,7 +12308,7 @@ async fn turn_retry_calls_controller_directly_with_fresh_turn_and_shared_lifecyc
     assert_ne!(submit_operation, operation_id);
     assert_ne!(submit_turn_id, turn_id);
     let (second_retry, _) = client.retry_turn(&session_id).await;
-    let second_turn_id = turn_completed_outcome(&second_retry).turn_id;
+    let second_turn_id = retry_completed_outcome(&second_retry).turn_id;
     assert_ne!(second_turn_id, turn_id, "each retry must use a fresh turn ID");
     generated_turn_uuid(&second_turn_id);
     assert_eq!(controller.retries().len(), 2);
@@ -17667,7 +17706,7 @@ async fn action_results_do_not_enroll_or_fabricate_event_notifications() {
     let (turn, mut notifications) = client.submit_turn(&session_id, "direct result").await;
     let operation_id = assert_operation_envelope(&turn).to_string();
     assert_eq!(
-        turn["result"]["outcome"]["status"],
+        turn["result"]["outcome"]["turn"]["status"],
         json!("completed")
     );
     let completed = turn_completed_outcome(&turn);
@@ -19301,10 +19340,10 @@ async fn stop_ingress_seals_admission_and_drain_producers_flushes_the_admitted_t
     let (response, notifications) = client.read_until_response(turn_request).await;
     assert_operation_envelope(&response);
     assert_eq!(
-        response["result"]["outcome"]["status"],
+        response["result"]["outcome"]["turn"]["status"],
         json!("completed")
     );
-    assert!(response["result"]["outcome"]["final_content"]
+    assert!(response["result"]["outcome"]["turn"]["final_content"]
         .as_str()
         .unwrap()
         .starts_with("final-"));
@@ -19775,11 +19814,11 @@ async fn admitted_turn_completes_after_virtual_time_exceeds_the_5s_teardown_cap(
     let (response, notifications) = client.read_until_response(turn_request).await;
     assert_operation_envelope(&response);
     assert_eq!(
-        response["result"]["outcome"]["status"],
+        response["result"]["outcome"]["turn"]["status"],
         json!("completed")
     );
     assert_eq!(
-        response["result"]["outcome"]["final_content"],
+        response["result"]["outcome"]["turn"]["final_content"],
         json!("final-session-1")
     );
     assert!(notifications.is_empty());
@@ -25444,7 +25483,7 @@ async fn mcp_tool_approval_rpc_preserves_safe_fields_and_single_use_rules() {
 
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
-    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session = created["result"]["outcome"]["meta"]["session_id"].as_str().unwrap().to_owned();
     let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
 
@@ -25668,4 +25707,433 @@ async fn mcp_command_execute_uses_only_registered_shared_handler_without_fallbac
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon run shutdown");
     finish_run(injected_task).await.expect("injected connection shutdown");
+}
+
+// --- W03: DMN-API-03 /trust command surface and direct creation trust summaries ---
+
+struct TrustFixtureCommand {
+    spec: CommandSpec,
+    calls: Arc<Mutex<Vec<(String, bool)>>>,
+}
+
+impl TrustFixtureCommand {
+    fn new(calls: Arc<Mutex<Vec<(String, bool)>>>) -> Self {
+        let permission_arg = || CommandArgSpec {
+            name: "permission".to_string(),
+            syntax_label: None,
+            kind: CommandArgKind::Token,
+            cardinality: CommandArgCardinality::Required,
+            candidate_source: Some(CommandCandidateSource::Context {
+                key: "workspace_trust.permissions".to_string(),
+            }),
+            raw_syntax: None,
+        };
+        let directory_arg = || CommandArgSpec {
+            name: "directory".to_string(),
+            syntax_label: None,
+            kind: CommandArgKind::Token,
+            cardinality: CommandArgCardinality::Optional,
+            candidate_source: None,
+            raw_syntax: None,
+        };
+        let literal = |value: &str| CommandArgSpec {
+            name: value.to_string(),
+            syntax_label: None,
+            kind: CommandArgKind::Literal {
+                value: value.to_string(),
+                description: format!("{value} workspace permissions"),
+            },
+            cardinality: CommandArgCardinality::Required,
+            candidate_source: None,
+            raw_syntax: None,
+        };
+        Self {
+            spec: CommandSpec {
+                name: "/trust".to_string(),
+                aliases: Vec::new(),
+                summary: "Manage workspace trust permissions".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![
+                        CommandAlternative {
+                            arguments: vec![literal("list")],
+                            options: Vec::new(),
+                            input_policy: None,
+                        },
+                        CommandAlternative {
+                            arguments: vec![literal("grant"), permission_arg(), directory_arg()],
+                            options: Vec::new(),
+                            input_policy: None,
+                        },
+                        CommandAlternative {
+                            arguments: vec![literal("revoke"), permission_arg(), directory_arg()],
+                            options: Vec::new(),
+                            input_policy: None,
+                        },
+                    ],
+                },
+                input_policy: Default::default(),
+            },
+            calls,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for TrustFixtureCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
+        if invocation
+            .arguments
+            .first()
+            .is_some_and(|argument| argument.value == "list")
+        {
+            CommandKind::Query
+        } else {
+            CommandKind::Action
+        }
+    }
+
+    fn feedback(&self) -> rcode_protocol::CommandFeedback {
+        rcode_protocol::CommandFeedback::Direct
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        context: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        assert!(context.extra.is_empty(), "client extra never reaches /trust");
+        let verb = invocation.arguments[0].value.clone();
+        let is_query = verb == "list";
+        lock_or_recover(&self.calls).push((verb.clone(), is_query));
+        if let Some(operation) = operation {
+            complete_mock_operation(
+                scope,
+                operation,
+                "workspace_trust.trust",
+                ActivityStatus::Succeeded,
+                context.session_id.clone(),
+            )
+            .await?;
+        }
+        Ok(CommandOutput {
+            content: format!("trust {verb} summary"),
+            is_error: false,
+            extra: serde_json::Map::new(),
+            presentation: None,
+        })
+    }
+}
+
+struct StaticTrustGate {
+    permissions: BTreeSet<String>,
+}
+
+impl rcode_workspace_trust_contract::WorkspaceTrustGate for StaticTrustGate {
+    fn snapshot(
+        &self,
+        _w: &std::path::Path,
+    ) -> rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+        rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+            generation: 1,
+            permission_version: 1,
+            permissions: self.permissions.clone(),
+        }
+    }
+
+    fn load<'a>(
+        &'a self,
+        _w: &'a std::path::Path,
+    ) -> rcode_workspace_trust_contract::WorkspaceTrustFuture<
+        'a,
+        rcode_workspace_trust_contract::WorkspaceTrustSnapshot,
+    > {
+        Box::pin(async move {
+            Ok(rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+                generation: 1,
+                permission_version: 1,
+                permissions: self.permissions.clone(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn trust_summaries_are_inline_direct_only_and_never_broadcast() {
+    let scope = Scope::new_root(document(&api_test_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    *lock_or_recover(&controller.create_trust_summary) = "instructions, config.local".to_string();
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let create_id = client
+        .send_request("session.create", json!({ "title": "trust-create" }))
+        .await;
+    let (created, notes) = client.read_until_response(create_id).await;
+    assert!(notes
+        .iter()
+        .all(|note| note["method"] != json!("frontend.presentation")));
+    assert_eq!(
+        created["result"]["outcome"]["workspace_trust_summary"],
+        json!("instructions, config.local")
+    );
+    assert!(created["result"]["outcome"]["meta"]
+        .get("workspace_trust_summary")
+        .is_none());
+    let session_id = created["result"]["outcome"]["meta"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for note in &notes {
+        if note["method"] == json!("session.created") {
+            let payload = note["params"].get("payload").unwrap_or(&note["params"]);
+            assert!(payload.get("workspace_trust_summary").is_none());
+            assert!(payload["meta"].get("workspace_trust_summary").is_none());
+        }
+    }
+
+    let list_id = client.send_request("session.list", json!({})).await;
+    let (list, _) = client.read_until_response(list_id).await;
+    assert!(list["result"][0].get("workspace_trust_summary").is_none());
+    let attach_id = client
+        .send_request("session.attach", json!({ "session_id": session_id }))
+        .await;
+    let (attached, _) = client.read_until_response(attach_id).await;
+    assert!(attached["result"]["outcome"]
+        .get("workspace_trust_summary")
+        .is_none());
+
+    client
+        .subscribe_session_events(&session_id, &["session.turn.completed"])
+        .await;
+    *lock_or_recover(&controller.submit_trust_summary) =
+        Some("[workspace] Trust: instructions · Manage with /trust".to_string());
+    let (turn, mut turn_notes) = client.submit_turn(&session_id, "hello").await;
+    assert_eq!(
+        turn["result"]["outcome"]["turn"]["session_id"],
+        json!(session_id)
+    );
+    assert_eq!(
+        turn["result"]["outcome"]["workspace_trust_summary"],
+        json!("[workspace] Trust: instructions · Manage with /trust")
+    );
+    assert!(turn["result"]["outcome"]["turn"]
+        .get("workspace_trust_summary")
+        .is_none());
+    for _ in 0..16 {
+        if turn_notes
+            .iter()
+            .any(|note| note["method"] == json!("session.turn.completed"))
+        {
+            break;
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(5), client.read_next_frame())
+            .await
+            .expect("session.turn.completed notification timeout");
+        turn_notes.push(frame);
+    }
+    assert!(turn_notes
+        .iter()
+        .all(|note| note["method"] != json!("frontend.presentation")));
+    let completed_notes: Vec<_> = turn_notes
+        .iter()
+        .filter(|note| note["method"] == json!("session.turn.completed"))
+        .collect();
+    assert!(!completed_notes.is_empty());
+    for note in completed_notes {
+        assert!(note["params"].get("workspace_trust_summary").is_none());
+        if let Some(payload) = note["params"].get("payload") {
+            assert!(payload.get("workspace_trust_summary").is_none());
+        }
+    }
+
+    *lock_or_recover(&controller.submit_trust_summary) = None;
+    let (existing_turn, _) = client.submit_turn(&session_id, "again").await;
+    assert!(existing_turn["result"]["outcome"]
+        .get("workspace_trust_summary")
+        .is_none());
+    assert!(existing_turn["result"]["outcome"]["turn"]["status"].is_string());
+
+    let (retry, _) = client.retry_turn(&session_id).await;
+    assert_eq!(retry["result"]["outcome"]["status"], json!("completed"));
+    assert!(retry["result"]["outcome"].get("turn").is_none());
+    assert!(retry["result"]["outcome"]
+        .get("workspace_trust_summary")
+        .is_none());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon run shutdown");
+}
+
+#[tokio::test]
+async fn trust_command_uses_shared_registry_dispatch_and_completion_only() {
+    use rcode_workspace_trust_contract::{
+        permission_suggestions, PermissionCommandAction, WorkspaceTrustGate,
+    };
+    let scope = Scope::new_root(document(&api_test_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(TrustFixtureCommand::new(calls.clone())))
+        .expect("register /trust fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let granted: BTreeSet<String> = ["instructions".to_string(), "config.local".to_string()]
+        .into_iter()
+        .collect();
+    scope
+        .register_service::<dyn WorkspaceTrustGate>(Arc::new(StaticTrustGate {
+            permissions: granted.clone(),
+        }))
+        .expect("register workspace trust gate");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client.send_request("command.list", json!({})).await;
+    let (commands, _) = client.read_until_response(list_id).await;
+    assert!(commands["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|spec| spec["name"] == json!("/trust")));
+
+    let raw_rpc_id = client
+        .send_request("trust.list", json!({}))
+        .await;
+    let (raw_rpc, _) = client.read_until_response(raw_rpc_id).await;
+    assert_fixed_error(&raw_rpc, -32601, "Method not found");
+
+    let nonexistent_dir = "/nonexistent-trust-dir-for-zero-io";
+    let create_id = client
+        .send_request("session.create", json!({ "directory": nonexistent_dir }))
+        .await;
+    let (created, _) = client.read_until_response(create_id).await;
+    let session_id = created["result"]["outcome"]["meta"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let query_id = client
+        .send_request("command.execute", json!({ "input": "/trust list" }))
+        .await;
+    let (query, query_notes) = client.read_until_response(query_id).await;
+    assert_eq!(query["result"]["content"], json!("trust list summary"));
+    assert!(query["result"].get("operation_id").is_none());
+    assert!(query["result"].get("outcome").is_none());
+    assert!(query_notes
+        .iter()
+        .all(|note| note["method"] != json!("operation.message")));
+
+    let action_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/trust grant \"instructions.*\"", "session_id": session_id }),
+        )
+        .await;
+    let (action, action_notes) = client.read_until_response(action_id).await;
+    assert_eq!(
+        action["result"]["outcome"]["content"],
+        json!("trust grant summary")
+    );
+    assert!(action["result"]["outcome"]
+        .get("workspace_trust_summary")
+        .is_none());
+    assert!(action_notes
+        .iter()
+        .all(|note| note["method"] != json!("operation.message")));
+    assert_eq!(
+        lock_or_recover(&calls).as_slice(),
+        &[("list".to_string(), true), ("grant".to_string(), false)]
+    );
+
+    let forged_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/trust revoke instructions", "source_id": "forged" }),
+        )
+        .await;
+    let (forged, _) = client.read_until_response(forged_id).await;
+    assert_fixed_error(&forged, -32602, "Invalid params");
+
+    for (draft, action, expected_granted) in [
+        ("/trust grant ", PermissionCommandAction::Grant, granted.clone()),
+        ("/trust revoke ", PermissionCommandAction::Revoke, granted.clone()),
+        (
+            "/trust revoke ",
+            PermissionCommandAction::Revoke,
+            BTreeSet::new(),
+        ),
+    ] {
+        let with_session = action != PermissionCommandAction::Revoke
+            || !expected_granted.is_empty();
+        let mut params = json!({ "input": draft });
+        if with_session {
+            params["session_id"] = json!(session_id);
+        }
+        let complete_id = client.send_request("command.complete", params).await;
+        let (completed, notes) = client.read_until_response(complete_id).await;
+        assert!(notes.is_empty());
+        let candidates = completed["result"]["candidates"]
+            .as_array()
+            .expect("trust completion candidates");
+        let values: BTreeSet<&str> = candidates
+            .iter()
+            .map(|candidate| candidate["insert_text"].as_str().unwrap())
+            .collect();
+        let expected = permission_suggestions(action, &expected_granted);
+        let expected_values: BTreeSet<&str> = expected
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect();
+        assert_eq!(values, expected_values, "draft {draft}");
+        for suggestion in &expected {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate["insert_text"] == json!(suggestion.value.as_str()))
+                .unwrap();
+            assert_eq!(candidate["label"], json!(suggestion.label.as_str()));
+            assert_eq!(
+                candidate["description"],
+                json!(suggestion.description.as_str())
+            );
+        }
+    }
+
+    let list_complete_id = client
+        .send_request("command.complete", json!({ "input": "/trust list " }))
+        .await;
+    let (list_completed, _) = client.read_until_response(list_complete_id).await;
+    let list_values: Vec<&str> = list_completed["result"]["candidates"]
+        .as_array()
+        .map(|candidates| {
+            candidates
+                .iter()
+                .filter_map(|candidate| candidate["insert_text"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(!list_values.contains(&"instructions"));
+    assert!(!list_values.contains(&"config.local"));
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon run shutdown");
 }

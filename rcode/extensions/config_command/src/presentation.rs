@@ -108,8 +108,6 @@ enum SourceFilter {
     EnvironmentOverride,
     ExtensionOverride,
     TemporaryOverlay,
-    SessionOverride,
-    AgentOverride,
 }
 
 #[derive(Clone, Copy)]
@@ -132,8 +130,6 @@ impl SourceFilter {
             "environment-override" => Self::EnvironmentOverride,
             "extension-override" => Self::ExtensionOverride,
             "temporary-overlay" => Self::TemporaryOverlay,
-            "session-override" => Self::SessionOverride,
-            "agent-override" => Self::AgentOverride,
             _ => return None,
         })
     }
@@ -147,8 +143,6 @@ impl SourceFilter {
             Self::EnvironmentOverride => flags.environment_override,
             Self::ExtensionOverride => flags.extension_override,
             Self::TemporaryOverlay => flags.temporary_overlay,
-            Self::SessionOverride => flags.session_override,
-            Self::AgentOverride => flags.agent_override,
         }
     }
 }
@@ -811,8 +805,6 @@ fn single_contributing_layer(flags: SourceFlags) -> bool {
         flags.environment_override,
         flags.extension_override,
         flags.temporary_overlay,
-        flags.session_override,
-        flags.agent_override,
     ]
     .into_iter()
     .filter(|present| *present)
@@ -1370,8 +1362,6 @@ fn source_flags_text(source: SourceFlags) -> String {
         (source.environment_override, "environment override"),
         (source.extension_override, "extension override"),
         (source.temporary_overlay, "temporary overlay"),
-        (source.session_override, "session override"),
-        (source.agent_override, "agent override"),
     ];
     let mut value = String::new();
     for (present, label) in flags {
@@ -2337,7 +2327,7 @@ root = <table> (default: none; apply: immediate; source: file)
         let mut next_turn = row("next_turn");
         next_turn.key = PresentationKey::new("next_turn", FieldPath::new(&["test", "next_turn"]));
         next_turn.source = Disclosure::Known(SourceFlags {
-            agent_override: true,
+            preset_override: true,
             ..SourceFlags::default()
         });
         next_turn.apply = Disclosure::Known(ApplyTiming::NextTurn);
@@ -2366,8 +2356,9 @@ root = <table> (default: none; apply: immediate; source: file)
         assert_eq!(keys_for(source("built-in-default")), vec!["multi"]);
         assert_eq!(keys_for(source("temporary-overlay")), vec!["overlay"]);
         assert_eq!(keys_for(source("environment-override")), vec!["withheld"]);
-        assert_eq!(keys_for(source("agent-override")), vec!["next_turn"]);
-        assert!(keys_for(source("session-override")).is_empty());
+        assert_eq!(keys_for(source("preset-override")), vec!["next_turn"]);
+        assert!(SourceFilter::parse("session-override").is_none());
+        assert!(SourceFilter::parse("agent-override").is_none());
         assert_eq!(keys_for(apply("immediate")), vec!["multi"]);
         assert_eq!(keys_for(apply("owner-defined")), vec!["overlay", "withheld"]);
         assert_eq!(keys_for(apply("next-turn")), vec!["next_turn"]);

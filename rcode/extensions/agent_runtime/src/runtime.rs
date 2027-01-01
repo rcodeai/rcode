@@ -31,7 +31,7 @@ use rcode_protocol::{
     OperationResult, PendingInjection,
     SessionCloseOutcome, SessionClosedEvent, SessionController, SessionCreatedEvent,
     SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionLease,
-    SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch, SessionReplay,
+    SessionCreateResult, SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch, SessionReplay,
     SessionReplayChildReply, SessionReplayRootRetry, SessionSettingsInitializer, SessionStore,
     ApprovalBroker,
     StatusBarUpdatedEvent, StatusPaths, StoreDeleteOutcome,
@@ -39,6 +39,7 @@ use rcode_protocol::{
     SubagentActivity, SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
     ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
     ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor,
+    TurnSubmitResult,
     TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
     TurnMetricsView, TurnSubmittedEvent, ContextManager, ImageAttachment, ImageInput,
     TurnAdmissionObserver, ModelPresets, SessionModelConfig,
@@ -3691,7 +3692,7 @@ impl RuntimeCore {
             }
         }
         while let Some(envelope) = poll_buffered(&mut receivers.turn_events).await {
-            self.dispatch_turn(TurnJob::from_event(envelope.payload.clone()))
+            self.dispatch_turn(TurnJob::from_event(envelope.payload.clone()), None)
                 .await;
             report.dispatched_turns += 1;
         }
@@ -3868,7 +3869,7 @@ impl RuntimeCore {
         directory: Option<PathBuf>,
         role: Option<String>,
         operation_id: Option<OperationId>,
-    ) -> CoreResult<Arc<SessionHandle>> {
+    ) -> CoreResult<(Arc<SessionHandle>, String)> {
         let _gate = self.lock_available_session(&session_id).await?;
         let _creating = self.creation.lock().await;
         if self.session_is_deleting(&session_id) {
@@ -3952,9 +3953,15 @@ impl RuntimeCore {
         store.create_session(meta.clone()).await?;
         let (handle, queue_rx) =
             self.build_live_handle(meta.clone(), store, &config, selected.as_ref());
+
+        // Spec: AGT-API-03, WTR-API-01: compute the creation trust summary once for this
+        // genuinely fresh session, inline only, after its Session Scope and settings exist but
+        // before live registration, worker start, or creator announcement exposes it.
+        let trust_summary = self.workspace_trust_summary(meta.directory.as_deref()).await;
         {
             let deleting = lock_or_recover(&self.deleting_sessions);
             if deleting.contains(&session_id) {
+                handle.scope.cancel();
                 return Err(deleting_session_error());
             }
             let mut sessions = lock_or_recover(&self.sessions);
@@ -3976,7 +3983,7 @@ impl RuntimeCore {
             )
             .await
         {
-            Ok(_) => Ok(handle),
+            Ok(_) => Ok((handle, trust_summary)),
             Err(error) => {
                 let removed = lock_or_recover(&self.sessions).remove(&session_id).is_some();
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
@@ -3990,6 +3997,24 @@ impl RuntimeCore {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Computes the fresh-creation trust summary via one inline `gate.load` read; never fails
+    /// creation and never emits a broadcast (`AGT-API-03`, `WTC-API-01`).
+    async fn workspace_trust_summary(&self, directory: Option<&std::path::Path>) -> String {
+        let Some(gate) = self
+            .root
+            .service::<dyn rcode_workspace_trust_contract::WorkspaceTrustGate>()
+        else {
+            return "none".to_string();
+        };
+        let Some(directory) = directory else {
+            return "none".to_string();
+        };
+        match gate.load(directory).await {
+            Ok(snapshot) => snapshot.summary(),
+            Err(_) => "none".to_string(),
         }
     }
 
@@ -4127,7 +4152,11 @@ impl RuntimeCore {
     }
 
     /// Routes a submitted turn through the same admission and worker path for bus and direct work.
-    pub(crate) async fn dispatch_turn(&self, mut job: TurnJob) {
+    pub(crate) async fn dispatch_turn(
+        &self,
+        mut job: TurnJob,
+        auto_create_summary: Option<&Mutex<Option<String>>>,
+    ) {
         let event = Arc::clone(&job.event);
         let existing = lock_or_recover(&self.sessions)
             .get(&event.session_id)
@@ -4186,7 +4215,12 @@ impl RuntimeCore {
                     )
                     .await
                 {
-                    Ok(session) => session,
+                    Ok((session, summary)) => {
+                        if let Some(slot) = auto_create_summary {
+                            *lock_or_recover(slot) = Some(summary);
+                        }
+                        session
+                    }
                     Err(error) => {
                         let event_error = if job.event_origin {
                             error.to_string()
@@ -4248,7 +4282,7 @@ impl RuntimeCore {
         images: Vec<ImageInput>,
         source_frontend: String,
         observer: Option<Arc<dyn TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<TurnSubmitResult>> {
         let operation_id = operation.operation_id().clone();
         let source = operation.source();
         let admission = self.admit_lifecycle()?;
@@ -4262,6 +4296,7 @@ impl RuntimeCore {
             source,
             operation_id: Some(operation_id.clone()),
         });
+        let auto_create_summary = Mutex::new(None);
         self.dispatch_turn(TurnJob {
             event,
             images: Vec::new(),
@@ -4281,16 +4316,20 @@ impl RuntimeCore {
             report_wake: false,
             wake_outcome: None,
             wake_reservation: None,
-        })
+        }, Some(&auto_create_summary))
         .await;
         let completion = receiver.await.map_err(|_| CoreError::External {
             extension: SOURCE.to_string(),
             message: "session worker dropped the direct turn result".to_string(),
         })??;
+        let workspace_trust_summary = lock_or_recover(&auto_create_summary).take();
         drop(admission);
         Ok(OperationResult {
             operation_id,
-            outcome: completion,
+            outcome: TurnSubmitResult {
+                turn: completion,
+                workspace_trust_summary,
+            },
         })
     }
 
@@ -5923,7 +5962,7 @@ impl SessionController for RuntimeCore {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<SessionCreateResult>> {
         let _admission = self.admit_lifecycle()?;
         let operation_id = operation.operation_id().clone();
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
@@ -5939,7 +5978,7 @@ impl SessionController for RuntimeCore {
             )
             .await
         {
-            Ok(handle) => {
+            Ok((handle, workspace_trust_summary)) => {
                 if let Some(slot) = crate::commands::command_scope_slot(&operation_id) {
                     let _ = slot.set(handle.scope.clone());
                 }
@@ -5950,7 +5989,10 @@ impl SessionController for RuntimeCore {
                     Some(session_id.clone()),
                     Some(session_id),
                     &handle.scope,
-                    Ok(meta),
+                    Ok(SessionCreateResult {
+                        meta,
+                        workspace_trust_summary,
+                    }),
                     ActivityStatus::Succeeded,
                 )
                 .await
@@ -6479,7 +6521,7 @@ impl SessionController for RuntimeCore {
         images: Vec<ImageInput>,
         source_frontend: String,
         admission: Option<Arc<dyn TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<TurnSubmitResult>> {
         let runtime = self.this();
         let session_id = session_id.clone();
         let (sender, receiver) = oneshot::channel();
@@ -12289,7 +12331,7 @@ impl SessionController for RuntimeServiceBinding {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<SessionCreateResult>> {
         let runtime = self.upgrade_runtime()?;
         runtime
             .create_session(operation, title, tags, metadata, directory, role)
@@ -12454,7 +12496,7 @@ impl SessionController for RuntimeServiceBinding {
         images: Vec<ImageInput>,
         source_frontend: String,
         admission: Option<Arc<dyn TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<TurnSubmitResult>> {
         let runtime = self.upgrade_runtime()?;
         runtime
             .submit_turn_and_wait(operation, session_id, turn_id, input, images, source_frontend, admission)

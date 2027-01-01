@@ -534,6 +534,13 @@ pub(crate) trait Surface: Send {
     ) {
     }
 
+    /// Supplies zero-I/O workspace trust granted IDs for `/trust` permission completion.
+    fn set_trust_completion_granted(
+        &mut self,
+        _granted: &std::collections::BTreeSet<String>,
+    ) {
+    }
+
     /// Restores a withdrawn or rejected user input into the editor draft.
     fn restore_injection_draft(&mut self, _content: String) {}
 

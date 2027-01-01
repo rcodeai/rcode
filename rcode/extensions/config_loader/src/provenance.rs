@@ -1368,9 +1368,6 @@ fn parse_conflict_path(rendered: &str) -> Option<Vec<String>> {
 }
 
 fn highest_layer(flags: SourceFlags) -> Result<Option<SourceLayer>, ()> {
-    if flags.session_override || flags.agent_override {
-        return Err(());
-    }
     if flags.temporary_overlay {
         Ok(Some(SourceLayer::TemporaryOverlay))
     } else if flags.extension_override {
@@ -1580,8 +1577,6 @@ fn combine_flags(target: &mut SourceFlags, source: SourceFlags) {
     target.environment_override |= source.environment_override;
     target.extension_override |= source.extension_override;
     target.temporary_overlay |= source.temporary_overlay;
-    target.session_override |= source.session_override;
-    target.agent_override |= source.agent_override;
 }
 
 fn has_any_flag(flags: SourceFlags) -> bool {
@@ -1592,8 +1587,6 @@ fn has_any_flag(flags: SourceFlags) -> bool {
         || flags.environment_override
         || flags.extension_override
         || flags.temporary_overlay
-        || flags.session_override
-        || flags.agent_override
 }
 
 fn apply_environment_source_tree(

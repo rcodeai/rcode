@@ -434,7 +434,7 @@ async fn create_session_for(harness: &Harness) -> rcode_protocol::SessionMeta {
         )
         .await
         .expect("create session")
-        .outcome
+        .outcome.meta
 }
 
 async fn run_turn(harness: &Harness, session: &SessionId, turn: &str, input: &str) {

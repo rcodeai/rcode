@@ -114,7 +114,7 @@ async fn create_roled(harness: &Harness, title: &str, role: &str) -> SessionMeta
         )
         .await
         .expect("create session with role")
-        .outcome
+        .outcome.meta
 }
 
 async fn run_turn(
@@ -440,7 +440,7 @@ async fn new_command_accepts_role_options_and_rejects_ineligible_roles() {
             )
             .await
             .expect("explicit creation model metadata wins over the role model")
-            .outcome;
+            .outcome.meta;
         assert_eq!(
             explicit.metadata.get("model").map(String::as_str),
             Some("explicit/chosen:high")

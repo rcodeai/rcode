@@ -773,8 +773,6 @@ fn merged_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<Source
         merged.environment_override |= source.environment_override;
         merged.extension_override |= source.extension_override;
         merged.temporary_overlay |= source.temporary_overlay;
-        merged.session_override |= source.session_override;
-        merged.agent_override |= source.agent_override;
     }
     Disclosure::Known(merged)
 }

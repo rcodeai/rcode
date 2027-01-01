@@ -469,6 +469,7 @@ async fn create_session(controller: &Arc<dyn SessionController>, root: &Scope) -
         .await
         .expect("create session")
         .outcome
+        .meta
         .session_id
 }
 
@@ -661,8 +662,8 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     .await
     .expect("initial turn deadline")
     .expect("initial turn result");
-    assert_eq!(initial.outcome.status, TurnCompletionStatus::Completed);
-    assert_eq!(initial.outcome.final_content.as_deref(), Some(INITIAL_FINAL));
+    assert_eq!(initial.outcome.turn.status, TurnCompletionStatus::Completed);
+    assert_eq!(initial.outcome.turn.final_content.as_deref(), Some(INITIAL_FINAL));
     assert!(
         tool.started.is_open(),
         "managed tool was started before the auto threshold transferred it"
@@ -1165,8 +1166,8 @@ async fn forced_foreground_ignores_auto_threshold_and_never_wakes() {
         .await
         .expect("foreground release task deadline")
         .expect("release task joins");
-    assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
-    assert_eq!(completed.outcome.final_content.as_deref(), Some(FINAL));
+    assert_eq!(completed.outcome.turn.status, TurnCompletionStatus::Completed);
+    assert_eq!(completed.outcome.turn.final_content.as_deref(), Some(FINAL));
     assert_eq!(provider.requests().len(), 2);
 
     let foreground_ignored = [turn_id.clone()];
@@ -1344,12 +1345,13 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     .await
     .expect("first turn deadline")
     .expect("first turn result");
-    assert_eq!(first.outcome.status, TurnCompletionStatus::Completed);
-    assert_eq!(first.outcome.final_content.as_deref(), Some(FIRST_FINAL));
-    assert_eq!(first.outcome.total_usage.input_tokens, 30);
-    assert_eq!(first.outcome.total_usage.output_tokens, 10);
+    assert_eq!(first.outcome.turn.status, TurnCompletionStatus::Completed);
+    assert_eq!(first.outcome.turn.final_content.as_deref(), Some(FIRST_FINAL));
+    assert_eq!(first.outcome.turn.total_usage.input_tokens, 30);
+    assert_eq!(first.outcome.turn.total_usage.output_tokens, 10);
     let first_metrics = first
         .outcome
+        .turn
         .turn_metrics
         .clone()
         .expect("first completion carries trusted metrics");
@@ -1506,15 +1508,16 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         .expect("second turn deadline")
         .expect("second turn task joins")
         .expect("second turn result");
-    assert_eq!(second_completed.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(second_completed.outcome.turn.status, TurnCompletionStatus::Completed);
     assert_eq!(
-        second_completed.outcome.final_content.as_deref(),
+        second_completed.outcome.turn.final_content.as_deref(),
         Some(SECOND_FINAL)
     );
-    assert_eq!(second_completed.outcome.total_usage.input_tokens, 70);
-    assert_eq!(second_completed.outcome.total_usage.output_tokens, 18);
+    assert_eq!(second_completed.outcome.turn.total_usage.input_tokens, 70);
+    assert_eq!(second_completed.outcome.turn.total_usage.output_tokens, 18);
     let second_metrics = second_completed
         .outcome
+        .turn
         .turn_metrics
         .clone()
         .expect("second completion carries trusted metrics");

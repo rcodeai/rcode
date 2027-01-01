@@ -2752,7 +2752,8 @@ async fn assert_bad_native_projection_rejected(bad: NativeCompaction, expected: 
             )
             .await
             .expect("bad native turn result")
-            .outcome;
+            .outcome
+            .turn;
         assert_eq!(
             outcome.status,
             rcode_protocol::TurnCompletionStatus::Failed

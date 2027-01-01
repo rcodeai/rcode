@@ -208,7 +208,7 @@ The lower view consists only of `ConfigLayer::{PresetDefaults, Toml, PresetIniti
 
 `merged(path)` returns the merged raw value and provenance: `LowerSource::Layer(layer)` for one source, `Mixed` for an object assembled from multiple sources, or `Bootstrap` for the selected `config_loader.path`. `None` means the path is absent; `Some(&ConfigValue::Null)` means it is explicitly null.
 
-This is not the full runtime configuration: built-in extension defaults, extension/user-extension contributions, the process-root temporary overlay, and session/agent overrides are excluded.
+This is not the full runtime configuration: built-in extension defaults, extension/user-extension contributions, and the process-root temporary overlay are excluded.
 
 The Loader selects the TOML source before reading it, in order `RCODE_CONFIG`, `RCODE__CONFIG_LOADER__PATH`, preset-initial `config_loader.path`, `PresetDefaults.config_loader.path`, then the default home path.
 

@@ -12,7 +12,8 @@ use rcode_protocol::{
     session_metadata_keys, ActivityStatus, AgentId, CommandContext, CommandFeedback,
     CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, InjectionRequest,
     InjectionRole, InjectionTarget, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
-    OperationResult, PendingInjection, ProviderRegistry, SessionController, SessionId, SessionMeta,
+    OperationResult, PendingInjection, Presentation, ProviderRegistry, SessionController,
+    SessionCreateResult, SessionId, SessionMeta,
     SessionModelPatch, SharedCommand, StoreModelPatchOutcome,
 };
 use serde_json::Map;
@@ -445,11 +446,18 @@ impl SharedCommand for NewCommand {
                 }
                 Err(error) => (Err(error), Arc::new(OnceLock::new())),
             };
-        let create_result: CoreResult<OperationResult<SessionMeta>> = create_result;
+        let create_result: CoreResult<OperationResult<SessionCreateResult>> = create_result;
         let (result, status, session_id) = match create_result {
             Ok(created) => {
-                let session_id = created.outcome.session_id;
-                let mut output = command_output(format!("created session {}", session_id.0), false);
+                let outcome = created.outcome;
+                let session_id = outcome.meta.session_id;
+                let mut output = CommandOutput::presented(
+                    Presentation::message(format!(
+                        "[workspace] Trust: {} · Manage with /trust",
+                        outcome.workspace_trust_summary
+                    )),
+                    false,
+                );
                 output.extra.insert(
                     "created_session_id".to_string(),
                     session_id.0.clone().into(),
@@ -1310,5 +1318,375 @@ impl SharedCommand for InjectCommand {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod trust_summary_tests {
+    use super::*;
+    use crate::AgentRuntimeExtension;
+    use rcode_core::{ConfigDocument, Extension, ScopeFilter};
+    use rcode_protocol::{topics, OperationIdIssuer, SessionStore};
+    use rcode_workspace_trust_contract::{
+        WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustSnapshot, PERMISSION_INSTRUCTIONS,
+    };
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct StubTrustGate {
+        loads: Mutex<Vec<PathBuf>>,
+        fail: bool,
+    }
+
+    impl StubTrustGate {
+        fn loads(&self) -> Vec<PathBuf> {
+            self.loads.lock().expect("loads lock").clone()
+        }
+    }
+
+    impl WorkspaceTrustGate for StubTrustGate {
+        fn snapshot(&self, _workspace: &Path) -> WorkspaceTrustSnapshot {
+            WorkspaceTrustSnapshot {
+                generation: 1,
+                permission_version: 1,
+                permissions: BTreeSet::from([PERMISSION_INSTRUCTIONS.to_string()]),
+            }
+        }
+
+        fn load<'a>(&'a self, workspace: &'a Path) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
+            Box::pin(async move {
+                self.loads
+                    .lock()
+                    .expect("loads lock")
+                    .push(workspace.to_path_buf());
+                if self.fail {
+                    return Err(CoreError::External {
+                        extension: "test_workspace_trust".to_string(),
+                        message: "trust load failed".to_string(),
+                    });
+                }
+                Ok(self.snapshot(workspace))
+            })
+        }
+    }
+
+    fn operation(scope: &Scope) -> OperationContext {
+        let issuer = scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+        OperationContext::new(issuer.issue().expect("operation id"))
+    }
+
+    async fn drain_payloads<T: Send + Sync + 'static>(
+        receiver: &mut rcode_core::EventReceiver<T>,
+    ) -> Vec<Arc<T>> {
+        let mut items = Vec::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                envelope = receiver.recv() => envelope.map(|envelope| envelope.payload),
+                _ = std::future::ready(()) => None,
+            };
+            match next {
+                Some(item) => items.push(item),
+                None => return items,
+            }
+        }
+    }
+
+    async fn started_runtime(
+        gate: Option<Arc<dyn WorkspaceTrustGate>>,
+    ) -> (Scope, AgentRuntimeExtension, Arc<dyn SessionController>) {
+        let root = Scope::new_root(ConfigDocument::new());
+        if let Some(gate) = gate {
+            root.register_service::<dyn WorkspaceTrustGate>(gate)
+                .expect("register trust gate");
+        }
+        let extension = AgentRuntimeExtension::new();
+        extension.init(&root).await.expect("init");
+        root.config_store().freeze_startup().expect("freeze");
+        extension.post_init(&root).await.expect("post init");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller");
+        (root, extension, controller)
+    }
+
+    #[tokio::test]
+    async fn fresh_create_and_new_return_summary_inline_without_broadcast_or_attach_repeats() {
+        let gate = Arc::new(StubTrustGate {
+            loads: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let (root, _extension, controller) = started_runtime(Some(gate.clone())).await;
+        let mut created_rx = root
+            .event_bus()
+            .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
+            .expect("subscribe created");
+        let mut presentation_rx = root
+            .event_bus()
+            .subscribe(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)
+            .expect("subscribe presentation");
+        let mut display_rx = root
+            .event_bus()
+            .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+            .expect("subscribe display");
+        let mut message_rx = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("subscribe operation message");
+
+        let explicit = controller
+            .create_session(
+                operation(&root),
+                Some("explicit".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+                Some(PathBuf::from("src")),
+                None,
+            )
+            .await
+            .expect("explicit create");
+        let canonical_src = std::fs::canonicalize("src").expect("canonical src");
+        assert_eq!(explicit.outcome.workspace_trust_summary, "instructions");
+        assert_eq!(gate.loads(), vec![canonical_src.clone()]);
+        let explicit_meta_json = serde_json::to_value(&explicit.outcome.meta).expect("meta json");
+        assert!(explicit_meta_json.get("workspace_trust_summary").is_none());
+        assert!(!serde_json::to_string(&explicit.outcome.meta.extra)
+            .expect("extra json")
+            .contains("workspace_trust_summary"));
+
+        let created_events = drain_payloads(&mut created_rx).await;
+        let explicit_event = created_events
+            .iter()
+            .find(|event| event.meta.session_id == explicit.outcome.meta.session_id)
+            .expect("explicit session.created event");
+        assert_eq!(explicit_event.meta, explicit.outcome.meta);
+        assert_eq!(
+            serde_json::to_value(&explicit_event.meta).expect("event meta json"),
+            explicit_meta_json
+        );
+
+        let output = NewCommand::new()
+            .execute(
+                &root,
+                Some(operation(&root)),
+                &CommandContext::default(),
+                &CommandInvocation {
+                    command_name: "/new".to_string(),
+                    arguments: Vec::new(),
+                    options: Vec::new(),
+                },
+            )
+            .await
+            .expect("/new create");
+        assert!(!output.is_error);
+        let expected_presentation = Presentation::message(
+            "[workspace] Trust: instructions · Manage with /trust".to_string(),
+        );
+        assert_eq!(output.presentation, Some(expected_presentation.clone()));
+        assert_eq!(output.content, expected_presentation.plain_text());
+        let new_session_id = output.extra["created_session_id"]
+            .as_str()
+            .expect("created_session_id")
+            .to_string();
+        assert_ne!(
+            new_session_id,
+            explicit.outcome.meta.session_id.0,
+            "extra id comes from created meta"
+        );
+        assert_eq!(gate.loads().len(), 2, "one inline load per fresh creation");
+
+        tokio::task::yield_now().await;
+        drain_payloads(&mut created_rx).await;
+        assert!(drain_payloads(&mut presentation_rx).await.is_empty());
+        assert!(drain_payloads(&mut display_rx).await.is_empty());
+        let messages = drain_payloads(&mut message_rx).await;
+        assert!(messages.iter().all(|message| {
+            !message.content.contains("Trust:") && !message.content.contains("/trust")
+        }));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.kind
+                    == rcode_protocol::operation_message_kinds::SESSION_CREATE)
+                .count(),
+            2,
+            "single SESSION_CREATE operation.message per creation"
+        );
+
+        // Already-live attach no-op and cold re-attach never recompute the notice summary.
+        let new_id = SessionId::new(new_session_id);
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, controller.attach_session(operation(&root), &new_id))
+            .await
+            .expect("live attach timeout")
+            .expect("live attach");
+        tokio::time::timeout(
+            timeout,
+            controller.close_session(operation(&root), &new_id, "test close".to_string()),
+        )
+        .await
+        .expect("close timeout")
+        .expect("close session");
+        tokio::time::timeout(timeout, controller.attach_session(operation(&root), &new_id))
+            .await
+            .expect("cold attach timeout")
+            .expect("cold attach");
+        assert_eq!(gate.loads().len(), 2, "attach never loads notice summary");
+
+        // Meta returned from attach remains free of summary data.
+        let attached = controller
+            .list_active_sessions()
+            .await
+            .expect("active sessions")
+            .into_iter()
+            .find(|meta| meta.session_id == new_id)
+            .expect("live attached meta");
+        assert!(!serde_json::to_string(&attached)
+            .expect("attached json")
+            .contains("workspace_trust_summary"));
+
+        // SessionStore rows also carry no summary key.
+        if let Ok(store) = root.require_service::<dyn SessionStore>() {
+            let stored = store
+                .load_session(&explicit.outcome.meta.session_id)
+                .await
+                .expect("stored meta");
+            assert_eq!(stored, explicit.outcome.meta);
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_summary_is_none_on_absent_or_failing_gate() {
+        let (root_no_gate, _ext_a, controller_a) = started_runtime(None).await;
+        let created = controller_a
+            .create_session(
+                operation(&root_no_gate),
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+                None,
+            )
+            .await
+            .expect("create without gate");
+        assert_eq!(created.outcome.workspace_trust_summary, "none");
+        let canonical_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(created.outcome.meta.directory.as_deref(), Some(canonical_cwd.as_path()));
+
+        let gate = Arc::new(StubTrustGate {
+            loads: Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let (root_fail, _ext_b, controller_b) = started_runtime(Some(gate.clone())).await;
+        let failed_gate_created = controller_b
+            .create_session(
+                operation(&root_fail),
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(PathBuf::from("src")),
+                None,
+            )
+            .await
+            .expect("load error never fails creation");
+        assert_eq!(failed_gate_created.outcome.workspace_trust_summary, "none");
+        assert_eq!(gate.loads().len(), 1, "failing load is never retried");
+    }
+
+    struct BlockingTrustGate {
+        loads: Mutex<Vec<PathBuf>>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl WorkspaceTrustGate for BlockingTrustGate {
+        fn snapshot(&self, _workspace: &Path) -> WorkspaceTrustSnapshot {
+            WorkspaceTrustSnapshot {
+                generation: 1,
+                permission_version: 1,
+                permissions: BTreeSet::from([PERMISSION_INSTRUCTIONS.to_string()]),
+            }
+        }
+
+        fn load<'a>(&'a self, workspace: &'a Path) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
+            Box::pin(async move {
+                self.loads
+                    .lock()
+                    .expect("loads lock")
+                    .push(workspace.to_path_buf());
+                self.entered.notify_one();
+                self.release
+                    .acquire()
+                    .await
+                    .expect("release semaphore")
+                    .forget();
+                Ok(self.snapshot(workspace))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_trust_load_finishes_before_live_admission_and_session_created() {
+        let gate = Arc::new(BlockingTrustGate {
+            loads: Mutex::new(Vec::new()),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (root, _extension, controller) =
+            started_runtime(Some(gate.clone())).await;
+        let mut created_rx = root
+            .event_bus()
+            .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
+            .expect("subscribe created");
+
+        let create_root = root.clone();
+        let create_controller = controller.clone();
+        let create_task = tokio::spawn(async move {
+            create_controller
+                .create_session(
+                    operation(&create_root),
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Some(PathBuf::from("src")),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("load entered timeout");
+        assert!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions")
+                .is_empty(),
+            "session must not be registered live before inline load completes"
+        );
+        assert!(
+            drain_payloads(&mut created_rx).await.is_empty(),
+            "session.created must not precede inline load completion"
+        );
+
+        gate.release.add_permits(1);
+        let created = tokio::time::timeout(Duration::from_secs(5), create_task)
+            .await
+            .expect("create completion timeout")
+            .expect("create task join")
+            .expect("create session");
+        assert_eq!(created.outcome.workspace_trust_summary, "instructions");
+        assert_eq!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions")
+                .len(),
+            1
+        );
+        assert_eq!(drain_payloads(&mut created_rx).await.len(), 1);
     }
 }

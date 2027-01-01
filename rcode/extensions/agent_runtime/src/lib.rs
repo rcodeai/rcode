@@ -275,7 +275,7 @@ impl Extension for AgentRuntimeExtension {
                 }
                 IngressStep::Turn(GatedIngress::Event(envelope, admission)) => {
                     runtime
-                        .dispatch_turn(TurnJob::from_event(envelope.payload.clone()))
+                        .dispatch_turn(TurnJob::from_event(envelope.payload.clone()), None)
                         .await;
                     drop(admission);
                 }
@@ -388,7 +388,8 @@ mod tests {
             .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect("create session")
-            .outcome;
+            .outcome
+            .meta;
         let runtime = {
             let slot = lock_or_recover(&extension.runtime);
             slot.as_ref().expect("runtime").clone()

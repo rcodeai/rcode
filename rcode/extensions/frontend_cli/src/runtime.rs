@@ -45,7 +45,7 @@ use rcode_protocol::{
     CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSyntax,
     CommandTerminal, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
     ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
-    PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
+    PreparedCommand, Presentation, PresentationTarget, ReloadTerminalEvent, ReloadTerminalObserver,
     SessionController, SessionId, SessionMeta,
     SessionModelPatch, SessionStore, StatusBarUpdatedEvent, ToolPresentation,
     ToolPresentationDetail, ToolPresentationStatus,
@@ -60,7 +60,7 @@ use rcode_protocol::ApprovalOwner;
 use rcode_protocol::operation_message_kinds;
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -562,6 +562,36 @@ struct RetryOutcome {
     event_floor: Option<u64>,
     result: CoreResult<()>,
     is_retry: bool,
+    creation_trust_summary: Option<String>,
+}
+
+/// Transient undelivered creation trust summary bound to one live session incarnation.
+struct PendingCreationTrust {
+    scope_id: Option<ScopeId>,
+    text: String,
+}
+
+const WORKSPACE_TRUST_TEXT_PREFIX: &str = "[workspace] Trust: ";
+
+fn workspace_trust_notice_text(summary: &str) -> String {
+    format!("{WORKSPACE_TRUST_TEXT_PREFIX}{summary} · Manage with /trust")
+}
+
+fn take_new_trust_presentation(output: &mut CommandOutput) -> Option<String> {
+    let is_trust_message = output.presentation.as_ref().is_some_and(|presentation| {
+        presentation.target == PresentationTarget::Message
+            && presentation
+                .plain_text()
+                .starts_with(WORKSPACE_TRUST_TEXT_PREFIX)
+    });
+    if is_trust_message {
+        output
+            .presentation
+            .take()
+            .map(|presentation| presentation.plain_text())
+    } else {
+        None
+    }
 }
 
 /// Attempts to cancel the exact CLI-issued retry turn through the controller.
@@ -1284,6 +1314,9 @@ pub(crate) struct Ui {
     /// Deleted IDs reject queued output until a later event generation or fresh discovery.
     active_operations: HashSet<OperationId>,
     pending_focus_operation: Option<OperationId>,
+    pending_creation_trust: HashMap<SessionId, PendingCreationTrust>,
+    accepted_create_sessions: HashMap<OperationId, SessionId>,
+    unpaired_new_trust: HashMap<OperationId, String>,
     deleted_sessions: HashMap<SessionId, u64>,
     session_event_floor: HashMap<SessionId, u64>,
     /// Submission envelope fence for output without a live scope binding.
@@ -1563,6 +1596,9 @@ impl Ui {
             stored_only_sessions: HashSet::new(),
             active_operations: HashSet::new(),
             pending_focus_operation: None,
+            pending_creation_trust: HashMap::new(),
+            accepted_create_sessions: HashMap::new(),
+            unpaired_new_trust: HashMap::new(),
             seeded_history: HashSet::new(),
             deleted_sessions: HashMap::new(),
             #[cfg(feature = "tui")]
@@ -2414,6 +2450,7 @@ impl Ui {
             if preference_changed && !focus_changed {
                 self.sync()?;
             }
+            self.try_deliver_focused_creation_trust_summary().await?;
             return Ok(());
         }
         self.deferred_history_replay.remove(session_id);
@@ -2427,7 +2464,110 @@ impl Ui {
         if (preference_changed || tool_summaries_changed) && !focus_changed {
             self.sync()?;
         }
+        self.try_deliver_focused_creation_trust_summary().await?;
         Ok(())
+    }
+
+    fn record_creation_trust_summary(&mut self, session_id: SessionId, text: String) {
+        if self.deleted_sessions.contains_key(&session_id)
+            || self.stored_only_sessions.contains(&session_id)
+        {
+            return;
+        }
+        let scope_id = self
+            .live_session_scopes
+            .get(&session_id)
+            .map(|live| live.scope_id);
+        self.pending_creation_trust.insert(
+            session_id,
+            PendingCreationTrust { scope_id, text },
+        );
+    }
+
+    fn correlate_new_trust_summary(
+        &mut self,
+        operation_id: Option<&OperationId>,
+        extra: &serde_json::Map<String, serde_json::Value>,
+        text: String,
+    ) {
+        let extra_session = extra
+            .get("created_session_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(SessionId::new);
+        let session_id = extra_session.or_else(|| {
+            operation_id
+                .and_then(|operation_id| self.accepted_create_sessions.get(operation_id))
+                .cloned()
+        });
+        if let Some(session_id) = session_id {
+            self.record_creation_trust_summary(session_id, text);
+        } else if let Some(operation_id) = operation_id {
+            self.unpaired_new_trust.insert(operation_id.clone(), text);
+        }
+    }
+
+    async fn try_deliver_focused_creation_trust_summary(&mut self) -> CoreResult<()> {
+        let Some(session_id) = lock(&self.state).focused.clone() else {
+            return Ok(());
+        };
+        let ready = self
+            .pending_creation_trust
+            .get(&session_id)
+            .is_some_and(|entry| {
+                !self.deleted_sessions.contains_key(&session_id)
+                    && !self.stored_only_sessions.contains(&session_id)
+                    && self.is_known_session(&session_id)
+                    && self.is_focused(&session_id)
+                    && self.live_session_scopes.get(&session_id).is_some_and(|live| {
+                        entry.scope_id.map_or(true, |scope_id| scope_id == live.scope_id)
+                    })
+            });
+        if !ready {
+            return Ok(());
+        }
+        let Some(entry) = self.pending_creation_trust.remove(&session_id) else {
+            return Ok(());
+        };
+        self.finish_stream_for(Some(&session_id)).await?;
+        self.surface
+            .write_presentation(
+                Some(&session_id),
+                &CommandOutput::presented(Presentation::message(entry.text), false),
+            )
+            .await
+    }
+
+    fn trust_granted_permissions(&self) -> BTreeSet<String> {
+        let Some(gate) = self
+            .scope
+            .service::<dyn rcode_workspace_trust_contract::WorkspaceTrustGate>()
+        else {
+            return BTreeSet::new();
+        };
+        let (focused, fallback_dir) = {
+            let state = lock(&self.state);
+            let focused = state.focused.clone();
+            let fallback_dir = focused.as_ref().and_then(|session_id| {
+                state
+                    .sessions
+                    .iter()
+                    .find(|meta| &meta.session_id == session_id)
+                    .and_then(|meta| meta.directory.clone())
+            });
+            (focused, fallback_dir)
+        };
+        let directory = match (&focused, self.scope.service::<dyn SessionController>()) {
+            (Some(session_id), Some(controller)) => controller
+                .live_status_paths(session_id)
+                .and_then(|paths| paths.directory)
+                .or(fallback_dir),
+            _ => fallback_dir,
+        };
+        match directory {
+            Some(directory) => gate.snapshot(&directory).permissions,
+            None => BTreeSet::new(),
+        }
     }
 
     /// Hydrates retained replayed tool blocks with exact live-only intervals provided by the
@@ -3825,6 +3965,7 @@ impl Ui {
             .service::<dyn SessionController>()
             .map(|controller| controller.available_main_roles())
             .unwrap_or_default();
+        let trust_granted = self.trust_granted_permissions();
         let state = lock(&self.state);
         let view = UiView {
             #[cfg(feature = "tui")]
@@ -3869,6 +4010,7 @@ impl Ui {
             active_turns: &state.active_turns,
             busy: &state.busy,
         };
+        self.surface.set_trust_completion_granted(&trust_granted);
         self.surface.sync(&view)
     }
 
@@ -4746,6 +4888,7 @@ impl Ui {
             if generation_fence <= current.generation_fence {
                 return Ok(());
             }
+            self.pending_creation_trust.remove(session_id);
             #[cfg(feature = "tui")]
             let old_scope = current.scope_id;
             #[cfg(feature = "tui")]
@@ -6205,16 +6348,27 @@ impl Ui {
                     (Some(event_operation), Some(pending_operation))
                         if event_operation == pending_operation
                 );
+                if let Some(operation_id) = payload.operation_id.as_ref() {
+                    if self.active_operations.contains(operation_id) || correlated {
+                        self.accepted_create_sessions
+                            .insert(operation_id.clone(), session_id.clone());
+                    }
+                    if let Some(text) = self.unpaired_new_trust.remove(operation_id) {
+                        self.record_creation_trust_summary(session_id.clone(), text);
+                    }
+                }
                 if correlated {
                     if self.surface.isolates_session_transcripts() {
                         self.finish_stream().await?;
                     }
                     self.seed_and_commit_focus(&session_id).await?;
                 }
+                self.try_deliver_focused_creation_trust_summary().await?;
                 Ok(false)
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
+                self.pending_creation_trust.remove(&session_id);
                 self.refresh_approvals().await?;
                 self.record_live_close_watermark(&session_id, event_id);
                 #[cfg(feature = "tui")]
@@ -6285,6 +6439,7 @@ impl Ui {
             }
             BusEvent::SessionDeleted(payload) => {
                 let session_id = payload.session_id.clone();
+                self.pending_creation_trust.remove(&session_id);
                 self.refresh_approvals().await?;
                 let known = self.live_session_scopes.contains_key(&session_id)
                     || self.stored_only_sessions.contains(&session_id)
@@ -7169,6 +7324,7 @@ impl Ui {
             self.show_prompt_when_owner_ready().await?;
         }
         if !activity_completed {
+            self.try_deliver_focused_creation_trust_summary().await?;
             self.refresh_injection_view_if_needed().await?;
             self.sync()?;
         }
@@ -8608,8 +8764,18 @@ impl Ui {
             }
         }
         drop(permit);
-        let result = execution_result?;
-        if !operation_message_feedback {
+        let mut result = execution_result?;
+        let mut intercepted_new_trust = false;
+        if name == "/new" {
+            if let Ok(output) = result.as_mut() {
+                if let Some(text) = take_new_trust_presentation(output) {
+                    intercepted_new_trust = true;
+                    self.correlate_new_trust_summary(operation_id.as_ref(), &output.extra, text);
+                }
+            }
+        }
+        self.try_deliver_focused_creation_trust_summary().await?;
+        if !operation_message_feedback && !intercepted_new_trust {
             match result {
                 Ok(mut output) => {
                     let help_syntax = if name == "/help" && !output.is_error {
@@ -9287,6 +9453,7 @@ impl Ui {
         {
             self.show_prompt_when_owner_ready().await?;
         }
+        self.try_deliver_focused_creation_trust_summary().await?;
         self.refresh_injection_view_if_needed().await?;
         self.sync()
     }
@@ -9381,6 +9548,7 @@ impl Ui {
                 event_floor,
                 result,
                 is_retry: true,
+                creation_trust_summary: None,
             });
         });
         self.finish_command().await?;
@@ -9460,6 +9628,22 @@ impl Ui {
                     self.sync()?;
                     if self.focused_is_idle() && !self.focused_stream_open() {
                         self.show_prompt().await?;
+                    }
+                }
+                if !outcome.is_retry {
+                    if let Some(summary) = outcome.creation_trust_summary.as_ref() {
+                        if self.retry_outcome_incarnation_is_current(
+                            &outcome.session_id,
+                            outcome.live_scope,
+                            outcome.event_floor,
+                        ) {
+                            let session_id = outcome.session_id.clone();
+                            self.record_creation_trust_summary(
+                                session_id,
+                                workspace_trust_notice_text(summary),
+                            );
+                            self.try_deliver_focused_creation_trust_summary().await?;
+                        }
                     }
                 }
                 return Ok(());
@@ -9840,13 +10024,18 @@ impl Ui {
             self.retry_in_flight += 1;
             let completion = self.retry_completion_tx.clone();
             tokio::spawn(async move {
-                let result = controller.submit_turn_and_wait(
+                let submitted = controller.submit_turn_and_wait(
                     operation, &session_id, turn_id.clone(), input, images,
                     FRONTEND_SOURCE.to_string(), Some(Arc::new(observer)),
-                ).await.map(|_| ());
+                ).await;
+                let (result, creation_trust_summary) = match submitted {
+                    Ok(outcome) => (Ok(()), outcome.outcome.workspace_trust_summary),
+                    Err(error) => (Err(error), None),
+                };
                 drop(permit);
                 let _ = completion.send(RetryOutcome {
                     session_id, turn_id, operation_id, live_scope, event_floor, result, is_retry: false,
+                    creation_trust_summary,
                 });
             });
             return self.sync();
@@ -9932,7 +10121,14 @@ impl Ui {
             self.pending_focus_operation = None;
         }
         drop(permit);
-        let _ = result?;
+        if let Ok(created) = result? {
+            let session_id = created.outcome.meta.session_id.clone();
+            self.record_creation_trust_summary(
+                session_id,
+                workspace_trust_notice_text(&created.outcome.workspace_trust_summary),
+            );
+            self.try_deliver_focused_creation_trust_summary().await?;
+        }
         Ok(lock(&self.state).focused.clone())
     }
 
@@ -9975,7 +10171,14 @@ impl Ui {
         if self.pending_focus_operation.as_ref() == Some(&operation_id) {
             self.pending_focus_operation = None;
         }
-        let _ = result?;
+        if let Ok(created) = result? {
+            let session_id = created.outcome.meta.session_id.clone();
+            self.record_creation_trust_summary(
+                session_id,
+                workspace_trust_notice_text(&created.outcome.workspace_trust_summary),
+            );
+            self.try_deliver_focused_creation_trust_summary().await?;
+        }
         self.finish_command().await
     }
 
@@ -11129,7 +11332,7 @@ mod transcript_isolation_tests {
             _metadata: BTreeMap<String, String>,
             _directory: Option<PathBuf>,
             _role: Option<String>,
-        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCreateResult>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
                 message: "create_session is not used by this test".to_string(),
@@ -11221,7 +11424,7 @@ mod transcript_isolation_tests {
             _images: Vec<ImageInput>,
             _source_frontend: String,
             _admission: Option<Arc<dyn TurnAdmissionObserver>>,
-        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnCompletedEvent>> {
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnSubmitResult>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
                 message: "submit_turn_and_wait is not used by this test".to_string(),
@@ -14671,7 +14874,7 @@ mod thinking_tests {
             _metadata: BTreeMap<String, String>,
             _directory: Option<PathBuf>,
             _role: Option<String>,
-        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCreateResult>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
                 message: "create_session is not used by this test".to_string(),
@@ -14761,7 +14964,7 @@ mod thinking_tests {
             _images: Vec<ImageInput>,
             _source_frontend: String,
             _admission: Option<Arc<dyn TurnAdmissionObserver>>,
-        ) -> CoreResult<rcode_protocol::OperationResult<TurnCompletedEvent>> {
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnSubmitResult>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
                 message: "submit_turn_and_wait is not used by this test".to_string(),

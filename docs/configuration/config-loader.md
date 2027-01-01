@@ -131,7 +131,7 @@ See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-comp
 
 | Option | Accepted values |
 | --- | --- |
-| `--source` | `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay`, `session-override`, `agent-override` |
+| `--source` | `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay` |
 | `--apply` | `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, `owner-defined` |
 | `--pending`, `--origin`, `--default` | `true`, `false` |
 
@@ -275,7 +275,7 @@ The merged lower view uses `PresetDefaults < Toml < PresetInitial < Environment`
 
 A missing path returns `None`; an explicitly present TOML `null` returns `Some(&ConfigValue::Null)`.
 
-This API deliberately excludes each extension's Rust defaults, extension/user-extension contributions, the Loader's temporary overlay, and runtime session/agent overrides. It performs no source selection, I/O, defaulting, type conversion, presentation, or command resolution.
+This API deliberately excludes each extension's Rust defaults, extension/user-extension contributions, and the Loader's temporary overlay. It performs no source selection, I/O, defaulting, type conversion, presentation, or command resolution.
 
 The selected TOML file follows the selector order above; it cannot set its own `config_loader.path`, and normal structured environment overrides cannot set that bootstrap field.
 

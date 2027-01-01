@@ -492,7 +492,7 @@ async fn create_session_existing_relative_directory_still_succeeds_canonically()
             )
             .await
             .expect("existing relative directory must create session")
-            .outcome;
+            .outcome.meta;
         assert_eq!(created.directory.as_deref(), Some(canonical_dir.as_path()));
 
         let message = messages.recv().await.expect("success message");
@@ -2911,7 +2911,7 @@ async fn injection_command_manages_live_execution_queue_with_visible_ids() {
             .await
             .expect("blocked turn task join")
             .expect("blocked turn execution");
-        assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(completed.outcome.turn.status, TurnCompletionStatus::Completed);
         harness.stop().await;
     })
     .await;
@@ -3055,7 +3055,7 @@ async fn injection_command_completions_publish_under_the_live_session_scope() {
             .await
             .expect("blocked turn task join")
             .expect("blocked turn execution");
-        assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(completed.outcome.turn.status, TurnCompletionStatus::Completed);
         harness.stop().await;
     })
     .await;

@@ -36,10 +36,13 @@ use rcode_protocol::{
     SystemInjectionCommittedEvent, TurnInjectionUpdatedEvent, TurnStartedEvent,
     UserInjectionCommittedEvent,
 };
+use rcode_workspace_trust_contract::{
+    permission_suggestions, PermissionCommandAction, WorkspaceTrustGate,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -2235,6 +2238,31 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
             }
         }
     }
+    // Spec: DMN-API-03, WTR-API-01, WTC-API-01. Zero-I/O cached snapshot and pure suggestions.
+    if command_uses_context_key(&registry, &input, "workspace_trust.permissions") {
+        let action = workspace_trust_action(&input);
+        let dir = match (session_id.as_ref(), controller.as_ref()) {
+            (Some(session_id), Some(controller)) => controller
+                .live_status_paths(session_id)
+                .and_then(|paths| paths.directory),
+            _ => None,
+        };
+        let granted = match (dir, scope.service::<dyn WorkspaceTrustGate>()) {
+            (Some(dir), Some(gate)) => gate.snapshot(&dir).permissions,
+            _ => BTreeSet::new(),
+        };
+        let candidates = permission_suggestions(action, &granted)
+            .into_iter()
+            .map(|suggestion| CommandCandidateValue {
+                value: suggestion.value,
+                label: suggestion.label,
+                description: suggestion.description,
+            })
+            .collect();
+        context
+            .contextual_candidates
+            .insert("workspace_trust.permissions".to_string(), candidates);
+    }
     if let Some(providers) = scope.service::<ProviderRegistry>() {
         for (key, description, ids) in [
             ("usage.providers", "Physical provider", providers.enabled_providers().into_iter().map(|(id, _)| id).collect::<Vec<_>>()),
@@ -2287,6 +2315,20 @@ fn registered_caller_command_name(registry: &CommandRegistry, input: &str) -> Op
 
 fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
     registered_caller_command_name(registry, input).is_some()
+}
+
+fn workspace_trust_action(input: &str) -> PermissionCommandAction {
+    let action = classify_command_name(input)
+        .and_then(|classification| {
+            input[classification.raw_span.end..]
+                .split_whitespace()
+                .next()
+        });
+    if action == Some("revoke") {
+        PermissionCommandAction::Revoke
+    } else {
+        PermissionCommandAction::Grant
+    }
 }
 
 fn command_uses_context_key(registry: &CommandRegistry, input: &str, key: &str) -> bool {

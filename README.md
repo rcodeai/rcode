@@ -93,7 +93,7 @@ The `rcode-config-command` extension registers the shared caller-bound `/config`
 
 Each option is optional, non-repeatable, and takes one separate single-token value in any order alongside the optional path. Missing option values, unknown options, duplicate options, and invalid option values are rejected. The path and every specified option combine with AND over one authorized presentation batch before grouping.
 
-`--source` accepts `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay`, `session-override`, or `agent-override`. `--apply` accepts `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or `owner-defined`; `owner-defined` matches every owner-defined timing.
+`--source` accepts `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, or `temporary-overlay`. `--apply` accepts `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or `owner-defined`; `owner-defined` matches every owner-defined timing.
 
 `--source` matches membership in effective source flags, never auxiliary provenance shown only on pending or origin annotations; a multi-source row matches any flag it carries. `--apply restart` filters restart timing; `--pending true` filters a disclosed pending restart value. `pending` is the accepted desired value for an admitted restart difference, not the timing policy.
 

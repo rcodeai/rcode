@@ -113,7 +113,7 @@ async fn resumed_native_suffix_keeps_original_activation_across_runtime_retry() 
         entered.wait().await;
         let cancelled = harness.controller.cancel_turn(common::operation_context(), &session.session_id, Some(&TurnId::new("native-first"))).await.unwrap();
         assert!(cancelled.outcome.accepted);
-        assert_eq!(first.await.unwrap().unwrap().outcome.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(first.await.unwrap().unwrap().outcome.turn.status, TurnCompletionStatus::Cancelled);
         let retry = harness.controller.retry_turn(common::operation_context(), &session.session_id, TurnId::new("native-retry"), "test".into()).await.unwrap();
         assert_eq!(retry.outcome.status, TurnCompletionStatus::Completed);
         assert_eq!(retry.outcome.final_content.as_deref(), Some("original"));
@@ -147,8 +147,8 @@ async fn synthetic_response_rejects_disabled_pinned_native_provider() {
         harness.root.hooks().register(&hooks::LLM_BEFORE_REQUEST, 0, short_circuit_after_tool).unwrap();
         let session = harness.create_session().await;
         let outcome = harness.controller.submit_turn_and_wait(common::operation_context(), &session.session_id, TurnId::new("synthetic"), "run".into(), Vec::new(), "test".into(), None).await.unwrap();
-        assert_eq!(outcome.outcome.status, TurnCompletionStatus::Failed);
-        assert_ne!(outcome.outcome.final_content.as_deref(), Some("must not accept"));
+        assert_eq!(outcome.outcome.turn.status, TurnCompletionStatus::Failed);
+        assert_ne!(outcome.outcome.turn.final_content.as_deref(), Some("must not accept"));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         harness.stop().await;
     }).await;

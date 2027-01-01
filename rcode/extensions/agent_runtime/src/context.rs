@@ -983,7 +983,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .outcome;
+            .outcome
+            .meta;
         let session_id = session.session_id;
         let agent = AgentId::new(format!("{}.agent-0", session_id.0));
         let bridge = root.require_service::<RuntimeContext>().unwrap();
@@ -1466,7 +1467,7 @@ mod tests {
         let controller = root.require_service::<dyn SessionController>().unwrap();
         let session = controller.create_session(
             OperationContext::new(OperationIdIssuer::new().issue().unwrap()), None, Vec::new(), Default::default(), None, None,
-        ).await.unwrap().outcome;
+        ).await.unwrap().outcome.meta;
         let agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
         let bridge = root.require_service::<RuntimeContext>().unwrap();
         let runtime = bridge.0.upgrade().unwrap();
@@ -1553,7 +1554,7 @@ mod tests {
         let controller = root.require_service::<dyn SessionController>().unwrap();
         let session = controller.create_session(
             OperationContext::new(issuer.issue().unwrap()), None, Vec::new(), Default::default(), None, None,
-        ).await.unwrap().outcome;
+        ).await.unwrap().outcome.meta;
         let agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
         let bridge = root.require_service::<RuntimeContext>().unwrap();
         let runtime = bridge.0.upgrade().unwrap();

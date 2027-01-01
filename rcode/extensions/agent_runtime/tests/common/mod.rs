@@ -2607,7 +2607,7 @@ impl Harness {
             .create_session(operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect("create session")
-            .outcome
+            .outcome.meta
     }
 
     /// Drives one graceful-quiescence phase through the extension's public lifecycle contract.

@@ -712,8 +712,6 @@ fn config_show_options() -> Vec<CommandOptionSpec> {
                 ("environment-override", "Value from an environment override"),
                 ("extension-override", "Value from an extension override"),
                 ("temporary-overlay", "Value from a temporary overlay"),
-                ("session-override", "Value from a session override"),
-                ("agent-override", "Value from an agent override"),
             ],
         ),
         choice_option(
@@ -1666,8 +1664,6 @@ mod tests {
                     ),
                     ("extension-override", "Value from an extension override"),
                     ("temporary-overlay", "Value from a temporary overlay"),
-                    ("session-override", "Value from a session override"),
-                    ("agent-override", "Value from an agent override"),
                 ],
             ),
             expected_choice_option(
@@ -2153,8 +2149,6 @@ mod tests {
             "environment-override",
             "extension-override",
             "temporary-overlay",
-            "session-override",
-            "agent-override",
         ] {
             let input = format!("/config show ui.title --source {source}");
             let invocation = parse(&input);
@@ -2196,7 +2190,7 @@ mod tests {
         );
 
         let invocation = parse(
-            "/config show ui.title --source agent-override --apply owner-defined --pending true --origin false --default true",
+            "/config show ui.title --source preset-override --apply owner-defined --pending true --origin false --default true",
         );
         assert_eq!(
             argument_pairs(&invocation),
@@ -2205,7 +2199,7 @@ mod tests {
         assert_eq!(
             option_pairs(&invocation),
             [
-                ("source", Some("agent-override")),
+                ("source", Some("preset-override")),
                 ("apply", Some("owner-defined")),
                 ("pending", Some("true")),
                 ("origin", Some("false")),
@@ -2223,6 +2217,8 @@ mod tests {
         for input in [
             "/config show --source",
             "/config show --source unknown",
+            "/config show --source session-override",
+            "/config show --source agent-override",
             "/config show --apply",
             "/config show --apply next",
             "/config show --pending",
@@ -2261,6 +2257,8 @@ mod tests {
         for input in [
             "/config show --source",
             "/config show --source unknown",
+            "/config show --source session-override",
+            "/config show --source agent-override",
             "/config show --pending true --pending false",
         ] {
             assert_eq!(
@@ -2430,11 +2428,17 @@ mod tests {
             ),
             ("extension-override", "Value from an extension override"),
             ("temporary-overlay", "Value from a temporary overlay"),
-            ("session-override", "Value from a session override"),
-            ("agent-override", "Value from an agent override"),
         ] {
             assert_eq!(description("/config show --source ", value), text);
         }
+        let source_candidates = offered("/config show --source ");
+        assert_eq!(source_candidates.len(), 7, "{source_candidates:?}");
+        assert!(!has("/config show --source ", "session-override"));
+        assert!(!has("/config show --source ", "agent-override"));
+        assert!(!has("/config show --source session", "session-override"));
+        assert!(!has("/config show --source agent", "agent-override"));
+        assert!(!full_usage.contains("session-override"));
+        assert!(!full_usage.contains("agent-override"));
         assert!(has("/config show --source f", "file"));
         assert!(!has("/config show --source f", "built-in-default"));
         assert!(has("/config show ui.title --source env", "environment-override"));

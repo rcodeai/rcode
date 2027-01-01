@@ -1132,7 +1132,7 @@ fn filter_rows() -> Vec<PresentationRow> {
             "demo.delta",
             FILTER_DELTA_PATH,
             Disclosure::Known(SourceFlags {
-                agent_override: true,
+                preset_override: true,
                 ..SourceFlags::default()
             }),
             Disclosure::Known(ApplyTiming::NextTurn),
@@ -1329,8 +1329,8 @@ fn show_filters_intersect_option_and_path_predicates_over_released_rows() {
         ("/config show --source built-in-default", &["alpha"]),
         ("/config show --source temporary-overlay", &["beta"]),
         ("/config show --source environment-override", &["gamma"]),
-        ("/config show --source agent-override", &["delta"]),
-        ("/config show --source session-override", &[]),
+        ("/config show --source preset-override", &["delta"]),
+        ("/config show --source preset-default", &[]),
         ("/config show --apply immediate", &["alpha"]),
         ("/config show --apply owner-defined", &["beta", "gamma"]),
         ("/config show --apply next-turn", &["delta"]),
@@ -1393,6 +1393,59 @@ fn show_filters_intersect_option_and_path_predicates_over_released_rows() {
     expected_inspections[last - 2] = Some("demo.alpha".to_string());
     expected_inspections[last - 1] = Some("demo.beta".to_string());
     assert_eq!(*inspected.lock().unwrap(), expected_inspections);
+}
+
+#[test]
+fn removed_override_sources_are_rejected_and_never_completed() {
+    let editor = FilterEditor::new(filter_rows());
+    let inspected = editor.inspected();
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let registry = config_command_registry();
+
+    for input in [
+        "/config show --source session-override",
+        "/config show --source agent-override",
+    ] {
+        assert!(registry.prepare(input).is_err(), "{input}");
+    }
+    assert!(inspected.lock().unwrap().is_empty());
+
+    let sources = verified_sources();
+    let offered = |input: &str| -> Vec<String> {
+        complete_config_paths(input, &sources)
+            .map(|result| {
+                result
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.insert_text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let all_sources = offered("/config show --source ");
+    for expected in [
+        "built-in-default",
+        "preset-default",
+        "file",
+        "preset-override",
+        "environment-override",
+        "extension-override",
+        "temporary-overlay",
+    ] {
+        assert!(
+            all_sources.iter().any(|insert| insert == expected),
+            "missing source {expected}: {all_sources:?}"
+        );
+    }
+    assert_eq!(all_sources.len(), 7, "{all_sources:?}");
+    for removed in ["session-override", "agent-override"] {
+        assert!(!all_sources.iter().any(|insert| insert == removed));
+    }
+    assert!(offered("/config show --source session").is_empty());
+    assert!(offered("/config show --source agent").is_empty());
 }
 
 #[test]

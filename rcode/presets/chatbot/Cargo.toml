@@ -28,6 +28,7 @@ rcode-provider-command = { path = "../../extensions/provider_command" }
 rcode-frontend-cli = { path = "../../extensions/frontend_cli" }
 rcode-vault = { path = "../../extensions/vault" }
 rcode-observability = { path = "../../extensions/observability" }
+rcode-workspace-trust = { path = "../../extensions/workspace_trust" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 

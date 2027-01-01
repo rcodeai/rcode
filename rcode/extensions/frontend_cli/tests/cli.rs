@@ -440,6 +440,8 @@ struct ControllerState {
     created_directories: Vec<Option<PathBuf>>,
     created_roles: Vec<Option<String>>,
     create_failure: Option<String>,
+    creation_trust_summary: Option<String>,
+    turn_trust_summary: Option<String>,
     cancelled: Vec<(SessionId, Option<TurnId>)>,
     closed: Vec<SessionId>,
     deleted_calls: Vec<(OperationId, SessionId)>,
@@ -610,7 +612,7 @@ impl SessionController for MockController {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<rcode_protocol::SessionCreateResult>> {
         let operation_id = operation.operation_id().clone();
         let provided_directory = directory.clone();
         let create_failure = self
@@ -712,9 +714,19 @@ impl SessionController for MockController {
             Some(meta.session_id.clone()),
         )
         .await?;
+        let workspace_trust_summary = self
+            .state
+            .lock()
+            .expect("controller lock")
+            .creation_trust_summary
+            .clone()
+            .unwrap_or_else(|| "none".to_string());
         Ok(OperationResult {
             operation_id,
-            outcome: meta,
+            outcome: rcode_protocol::SessionCreateResult {
+                meta,
+                workspace_trust_summary,
+            },
         })
     }
 
@@ -1233,11 +1245,17 @@ impl SessionController for MockController {
         _images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
         admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<rcode_protocol::TurnSubmitResult>> {
         if let Some(admission) = admission {
             admission.accepted(session_id, &turn_id);
         }
         let operation_id = operation.operation_id().clone();
+        let workspace_trust_summary = self
+            .state
+            .lock()
+            .expect("controller lock")
+            .turn_trust_summary
+            .clone();
         let terminal = TurnCompletedEvent {
             session_id: session_id.clone(),
             agent_id: AgentId::new("root"),
@@ -1270,7 +1288,10 @@ impl SessionController for MockController {
         .await?;
         Ok(OperationResult {
             operation_id,
-            outcome: terminal,
+            outcome: rcode_protocol::TurnSubmitResult {
+                turn: terminal,
+                workspace_trust_summary,
+            },
         })
     }
 
@@ -1701,7 +1722,7 @@ impl SharedCommand for NewSessionCommand {
         let (title, directory, role) =
             rcode_command_contract::new_session_arguments(invocation);
         let controller = scope.require_service::<dyn SessionController>()?;
-        let created = match controller
+        let (created_meta, workspace_trust_summary) = match controller
             .create_session(
                 operation.nested(),
                 title,
@@ -1719,10 +1740,10 @@ impl SharedCommand for NewSessionCommand {
                     "session.create",
                     Some(operation_message_kinds::SESSION_CREATE),
                     ActivityStatus::Succeeded,
-                    Some(created.outcome.session_id.clone()),
+                    Some(created.outcome.meta.session_id.clone()),
                 )
                 .await?;
-                created.outcome
+                (created.outcome.meta, created.outcome.workspace_trust_summary)
             }
             Err(error) => {
                 complete_test_operation(
@@ -1737,17 +1758,17 @@ impl SharedCommand for NewSessionCommand {
                 return Err(error);
             }
         };
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "created_session_id".to_string(),
-            serde_json::Value::String(created.session_id.0.clone()),
+        let mut output = CommandOutput::presented(
+            rcode_protocol::Presentation::message(format!(
+                "[workspace] Trust: {workspace_trust_summary} · Manage with /trust"
+            )),
+            false,
         );
-        Ok(CommandOutput {
-            content: format!("registered new session {}", created.session_id.0),
-            is_error: false,
-            extra,
-            presentation: None,
-        })
+        output.extra.insert(
+            "created_session_id".to_string(),
+            serde_json::Value::String(created_meta.session_id.0.clone()),
+        );
+        Ok(output)
     }
 }
 fn config_reload_invocation(invocation: &CommandInvocation) -> bool {
@@ -3234,7 +3255,8 @@ async fn local_session_delete_requires_confirmation_and_uses_root_operation() {
             )
             .await
             .expect("session exists")
-            .outcome;
+            .outcome
+            .meta;
         if with_registry {
             scope
                 .register_service::<CommandRegistry>(Arc::new(CommandRegistry::new()))
@@ -3319,7 +3341,8 @@ async fn known_session_delete_skips_unrelated_store_listing_failure() {
         )
         .await
         .expect("known session creates")
-        .outcome;
+        .outcome
+        .meta;
     let unrelated = SessionMeta {
         session_id: SessionId::new("unrelated-b"),
         title: Some("unrelated".to_string()),
@@ -3666,7 +3689,8 @@ async fn registered_new_focuses_and_submits_to_created_session() {
         )
         .await
         .expect("initial session creates")
-        .outcome;
+        .outcome
+        .meta;
     install_new_session_registry(&scope, false);
     let mut submitted = scope
         .event_bus()
@@ -3731,7 +3755,8 @@ async fn registered_new_creation_error_keeps_previous_focus() {
         )
         .await
         .expect("initial session creates")
-        .outcome;
+        .outcome
+        .meta;
     install_new_session_registry(&scope, true);
     let mut submitted = scope
         .event_bus()
@@ -3787,7 +3812,8 @@ async fn fallback_new_controller_failure_keeps_running_and_focus() {
         )
         .await
         .expect("initial session creates")
-        .outcome;
+        .outcome
+        .meta;
     controller.fail_create("directory missing does not exist");
     let mut submitted = scope
         .event_bus()
@@ -8228,4 +8254,42 @@ async fn plain_rejected_busy_input_is_retained_for_process_recall_without_draft_
         !persisted.contains("rejected plain line"),
         "process-only recall must not persist as durable history: {persisted}"
     );
+}
+
+#[tokio::test]
+async fn plain_new_shared_creation_trust_summary_renders_once_with_single_operation_message() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .state
+        .lock()
+        .expect("controller lock")
+        .creation_trust_summary = Some("instructions, config.shared.*".to_string());
+    let _store = install_session_store(&scope, Vec::new());
+    install_new_session_registry(&scope, false);
+    let mut presentations = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)
+        .expect("presentation topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new beta").await;
+    let line = "[workspace] Trust: instructions, config.shared.* · Manage with /trust";
+    terminal.wait_for(line).await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    let output = terminal.drain().await;
+    assert_eq!(output.matches(line).count(), 1, "{output}");
+    assert_eq!(
+        output.matches("[you · cli] created session s-1").count(),
+        1,
+        "{output}"
+    );
+    assert!(presentations
+        .drain_observer_snapshot()
+        .expect("FRONTEND_PRESENTATION is Broadcast so observer drain returns Some")
+        .is_empty());
 }

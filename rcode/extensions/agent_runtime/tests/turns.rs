@@ -7131,7 +7131,7 @@ async fn accepted_image_is_normalized_once_and_persisted() {
             vec![rcode_protocol::ImageInput::Bytes { mime_type: None, bytes: vec![1].into() }],
             "test".to_string(), Some(observer.clone()),
         ).await.unwrap();
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(manager.0.load(Ordering::SeqCst), 1);
         assert_eq!(observer.0.load(Ordering::SeqCst), 1);
         let history = harness.controller.load_session_messages(&session.session_id).await.unwrap();
@@ -7215,7 +7215,7 @@ async fn absent_context_manager_rejects_images_before_admission_but_admits_text(
             "test".to_string(),
             None,
         ).await.expect("text-only turn succeeds without ContextManager");
-        assert_eq!(text_only.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(text_only.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(provider.call_count(), 1);
 
         let baseline_history = harness.controller.load_session_messages(&session.session_id).await.unwrap();
@@ -7307,13 +7307,13 @@ async fn direct_turn_result_is_returned_without_an_event_receiver() {
             .await
             .expect("direct turn result");
         assert_eq!(result.operation_id, operation_id);
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(
-            result.outcome.final_content.as_deref(),
+            result.outcome.turn.final_content.as_deref(),
             Some("direct:hello")
         );
         assert_eq!(
-            result.outcome.operation_id,
+            result.outcome.turn.operation_id,
             Some(operation_id)
         );
         assert_eq!(provider.call_count(), 1);
@@ -7421,7 +7421,7 @@ async fn direct_turn_rejections_and_queued_close_waiters_settle_once() {
         assert_eq!(active.operation_id, active_id);
         let queued = queued.await.expect("queued direct turn result");
         assert_eq!(queued.operation_id, queued_id);
-        assert_eq!(queued.outcome.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(queued.outcome.turn.status, TurnCompletionStatus::Cancelled);
         close_task
             .await
             .expect("close task")
@@ -7607,15 +7607,15 @@ async fn direct_provider_panic_returns_one_failed_terminal_and_recovers() {
             .expect("accepted direct turn returns its typed failed terminal");
         assert_eq!(direct_result.operation_id, operation_id);
         assert_eq!(
-            direct_result.outcome.turn_id,
+            direct_result.outcome.turn.turn_id,
             TurnId::new("direct-panic")
         );
         assert_eq!(
-            direct_result.outcome.status,
+            direct_result.outcome.turn.status,
             TurnCompletionStatus::Failed
         );
         assert_eq!(
-            direct_result.outcome.operation_id,
+            direct_result.outcome.turn.operation_id,
             Some(operation_id.clone())
         );
         let failed_event =
@@ -7999,9 +7999,9 @@ async fn assert_overflow_recovers_once(progress: OverflowProgress) {
             )
             .await
             .expect("turn result");
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(
-            result.outcome.final_content.as_deref(),
+            result.outcome.turn.final_content.as_deref(),
             Some("recovered answer")
         );
 
@@ -8113,7 +8113,7 @@ async fn context_overflow_on_retry_does_not_loop_or_fallback() {
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Failed);
         assert!(
             result
                 .outcome
@@ -8122,7 +8122,7 @@ async fn context_overflow_on_retry_does_not_loop_or_fallback() {
                 .unwrap_or_default()
                 .contains("simulated context overflow"),
             "unexpected error: {:?}",
-            result.outcome.error
+            result.outcome.turn.error
         );
         assert_eq!(fixture.provider.call_count(), 3);
         assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
@@ -8159,7 +8159,7 @@ async fn context_overflow_invalid_projection_is_rejected_before_retry() {
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Failed);
         assert!(
             result
                 .outcome
@@ -8168,7 +8168,7 @@ async fn context_overflow_invalid_projection_is_rejected_before_retry() {
                 .unwrap_or_default()
                 .contains("duplicate message ID"),
             "unexpected error: {:?}",
-            result.outcome.error
+            result.outcome.turn.error
         );
         assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.provider.call_count(), 2);
@@ -8204,9 +8204,9 @@ async fn context_overflow_without_context_manager_preserves_bounded_fallback() {
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(
-            result.outcome.final_content.as_deref(),
+            result.outcome.turn.final_content.as_deref(),
             Some("fallback:run the lookup then answer")
         );
         assert_eq!(fixture.provider.call_count(), 2);
@@ -8249,9 +8249,9 @@ async fn context_overflow_with_unavailable_projection_uses_bounded_retry_and_fal
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(
-            result.outcome.final_content.as_deref(),
+            result.outcome.turn.final_content.as_deref(),
             Some("fallback:run the lookup then answer")
         );
         // Initial attempt plus max_retries=1 on the primary, then one bounded fallback candidate.
@@ -8290,7 +8290,7 @@ async fn context_overflow_with_unavailable_projection_preserves_progress_without
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Failed);
         assert!(
             result
                 .outcome
@@ -8299,7 +8299,7 @@ async fn context_overflow_with_unavailable_projection_preserves_progress_without
                 .unwrap_or_default()
                 .contains("simulated context overflow"),
             "unexpected error: {:?}",
-            result.outcome.error
+            result.outcome.turn.error
         );
         let mut observed = None;
         for _ in 0..4 {
@@ -8354,9 +8354,9 @@ async fn context_overflow_ok_none_does_not_consume_recovery_budget() {
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(
-            result.outcome.final_content.as_deref(),
+            result.outcome.turn.final_content.as_deref(),
             Some("recovered answer")
         );
         assert_eq!(fixture.provider.call_count(), 4);
@@ -8399,7 +8399,7 @@ async fn context_overflow_recovery_budget_survives_prior_retry_without_tool_repl
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Failed);
         assert_eq!(fixture.provider.call_count(), 4);
         assert_eq!(fixture.fallback.call_count(), 0);
         assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 2);
@@ -8439,7 +8439,7 @@ async fn context_overflow_manager_error_is_terminal() {
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Failed);
         assert!(
             result
                 .outcome
@@ -8448,7 +8448,7 @@ async fn context_overflow_manager_error_is_terminal() {
                 .unwrap_or_default()
                 .contains("simulated overflow manager error"),
             "unexpected error: {:?}",
-            result.outcome.error
+            result.outcome.turn.error
         );
         assert_eq!(fixture.provider.call_count(), 2);
         assert_eq!(fixture.fallback.call_count(), 0);
@@ -8484,7 +8484,7 @@ async fn context_overflow_manager_cancellation_is_terminal() {
             .await
             .expect("turn result");
 
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Cancelled);
         assert_eq!(fixture.provider.call_count(), 2);
         assert_eq!(fixture.fallback.call_count(), 0);
         assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
@@ -9050,7 +9050,7 @@ async fn run_save_settlement_cancellation(stage: SaveCancelStage, settlement_fai
             .await
             .expect("turn task")
             .expect("turn result")
-            .outcome;
+            .outcome.turn;
         if settlement_fails {
             assert_eq!(
                 outcome.status,
@@ -9203,7 +9203,7 @@ async fn run_before_dispatch_rejection(stage: SaveCancelStage, expected_error: &
             )
             .await
             .expect("turn result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(outcome.status, TurnCompletionStatus::Failed);
         assert!(
             outcome
@@ -9335,7 +9335,7 @@ async fn context_manager_before_dispatch_injection_timeout_settles_admitted_save
             .await
             .expect("turn task")
             .expect("turn result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(outcome.status, TurnCompletionStatus::Completed);
         assert_eq!(
             outcome.final_content.as_deref(),
@@ -9744,7 +9744,7 @@ async fn accepted_root_message_ids_survive_persisted_reopen_and_fork() {
             )
             .await
             .unwrap();
-        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(executor.batches().len(), 1);
 
         let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
@@ -10079,7 +10079,7 @@ async fn identity_projection_trace_counts_staged_decisions_and_measured_usage() 
             )
             .await
             .expect("counts turn result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(outcome.status, TurnCompletionStatus::Completed);
         assert_eq!(manager.normalize_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.call_count(), 1);
@@ -10219,7 +10219,7 @@ async fn dispatch_trace_distinguishes_known_missing_measured_zero_and_cached_usa
                 )
                 .await
                 .expect("usage turn result")
-                .outcome;
+                .outcome.turn;
             assert_eq!(outcome.status, TurnCompletionStatus::Completed);
             let event = responses.recv().await.expect("response completed event");
             assert_eq!(event.payload.usage.measured, expected);
@@ -10423,7 +10423,7 @@ async fn run_fallback_fixture(with_manager: bool) -> FallbackFixtureRun {
         )
         .await
         .expect("fallback turn result")
-        .outcome;
+        .outcome.turn;
     let meta_after = store
         .load_session(&session_id)
         .await
@@ -10555,7 +10555,7 @@ async fn run_retry_fixture(with_manager: bool) -> RetryFixtureRun {
         )
         .await
         .expect("retry turn result")
-        .outcome;
+        .outcome.turn;
     let meta_after = store
         .load_session(&session_id)
         .await
@@ -10953,7 +10953,7 @@ async fn dispatch_trace_ignores_synthetic_rejected_and_incomplete_attempts() {
             )
             .await
             .expect("synthetic turn result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(synthetic.status, TurnCompletionStatus::Completed);
         assert_eq!(synthetic.final_content.as_deref(), Some("synthetic answer"));
         assert_eq!(provider.call_count(), 0);
@@ -10976,7 +10976,7 @@ async fn dispatch_trace_ignores_synthetic_rejected_and_incomplete_attempts() {
             )
             .await
             .expect("rejected turn result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(rejected.status, TurnCompletionStatus::Completed);
         assert_eq!(provider.call_count(), 1);
         let rejected_event = responses.recv().await.expect("rejected response event");
@@ -11004,7 +11004,7 @@ async fn dispatch_trace_ignores_synthetic_rejected_and_incomplete_attempts() {
             )
             .await
             .expect("incomplete turn result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(incomplete.status, TurnCompletionStatus::Failed);
         assert!(incomplete
             .error
@@ -11090,7 +11090,7 @@ async fn projection_splitting_complete_tool_group_fails_before_dispatch() {
             )
             .await
             .expect("rejected projection result")
-            .outcome;
+            .outcome.turn;
         assert_eq!(outcome.status, TurnCompletionStatus::Failed);
         assert!(outcome
             .error

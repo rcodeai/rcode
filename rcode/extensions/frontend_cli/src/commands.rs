@@ -15,6 +15,44 @@ use std::collections::HashSet;
 
 /// Contextual completion key for focused-session tool execution identities (`CLI-API-10`).
 pub(crate) const TOOL_EXECUTION_COMPLETION_KEY: &str = "tool_execution_id";
+/// Contextual completion key for `/trust` permission suggestions (`WTC-API-01`, `WTR-API-01`).
+pub(crate) const WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY: &str =
+    "workspace_trust.permissions";
+
+/// Resolves the active `grant`/`revoke` action token for `/trust` permission suggestions.
+#[cfg(any(feature = "tui", test))]
+pub(crate) fn workspace_trust_completion_action(
+    input: &str,
+) -> rcode_workspace_trust_contract::PermissionCommandAction {
+    use rcode_workspace_trust_contract::PermissionCommandAction;
+    let action = classify_command_name(input).and_then(|classification| {
+        input[classification.raw_span.end..].split_whitespace().next()
+    });
+    if action == Some("revoke") {
+        PermissionCommandAction::Revoke
+    } else {
+        PermissionCommandAction::Grant
+    }
+}
+
+/// Maps WTC's pure permission suggestions into Protocol completion candidates.
+#[cfg(any(feature = "tui", test))]
+pub(crate) fn workspace_trust_permission_candidates(
+    input: &str,
+    granted: &std::collections::BTreeSet<String>,
+) -> Vec<rcode_protocol::CommandCandidateValue> {
+    rcode_workspace_trust_contract::permission_suggestions(
+        workspace_trust_completion_action(input),
+        granted,
+    )
+    .into_iter()
+    .map(|suggestion| rcode_protocol::CommandCandidateValue {
+        value: suggestion.value,
+        label: suggestion.label,
+        description: suggestion.description,
+    })
+    .collect()
+}
 /// Contextual completion key for configured main-role names (`PROTO-API-08`).
 #[cfg(any(feature = "tui", test))]
 pub(crate) const SESSION_ROLES_COMPLETION_KEY: &str = "session.roles";
@@ -540,6 +578,52 @@ fn session_id_argument() -> CommandArgSpec {
         candidate_source: Some(CommandCandidateSource::Sessions),
         raw_syntax: None,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_trust_command_spec() -> CommandSpec {
+    let action = |value: &str| {
+        CommandArgSpec {
+            name: "action".to_string(),
+            syntax_label: None,
+            kind: CommandArgKind::Literal {
+                value: value.to_string(),
+                description: format!("/trust {value}"),
+            },
+            cardinality: CommandArgCardinality::Required,
+            candidate_source: None,
+            raw_syntax: None,
+        }
+    };
+    let permission = || {
+        let mut arg = argument(
+            "permission",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        );
+        arg.candidate_source = Some(CommandCandidateSource::Context {
+            key: WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY.to_string(),
+        });
+        arg
+    };
+    let directory = || {
+        argument(
+            "directory",
+            CommandArgKind::Token,
+            CommandArgCardinality::Optional,
+        )
+    };
+    command_spec(
+        "/trust",
+        &[],
+        "manage workspace trust",
+        vec![
+            Vec::new(),
+            vec![action("list")],
+            vec![action("grant"), permission(), directory()],
+            vec![action("revoke"), permission(), directory()],
+        ],
+    )
 }
 
 /// Parses one input line without performing any I/O.
@@ -1451,4 +1535,94 @@ mod tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod workspace_trust_completion_tests {
+    use super::*;
+    use rcode_protocol::CommandCompletionContext;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn plain_context_populates_grant_and_revoke_candidates_and_zero_directory_browsing() {
+        let spec = test_trust_command_spec();
+        let specs = vec![spec.clone()];
+        let mut granted = BTreeSet::new();
+        granted.insert("instructions".to_string());
+        granted.insert("config.local.mcp".to_string());
+
+        let mut grant_context = CommandCompletionContext::default();
+        grant_context.contextual_candidates.insert(
+            WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY.to_string(),
+            workspace_trust_permission_candidates("/trust grant ", &granted),
+        );
+        let grant_input = "/trust grant ";
+        let grant_completion = rcode_protocol::complete_input(
+            grant_input,
+            grant_input.len(),
+            &specs,
+            &grant_context,
+        )
+        .expect("grant completion produces context candidates");
+        assert!(grant_completion.candidates.iter().any(|candidate| candidate.insert_text.starts_with("instructions.*")));
+        assert!(grant_completion.candidates.iter().any(|candidate| candidate.insert_text.starts_with("config.local.mcp")));
+        assert!(grant_context
+            .contextual_candidates
+            .get(WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY)
+            .expect("grant key present")
+            .iter()
+            .all(|candidate| candidate.description != "Currently granted permission"));
+
+        let mut revoke_context = CommandCompletionContext::default();
+        revoke_context.contextual_candidates.insert(
+            WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY.to_string(),
+            workspace_trust_permission_candidates("/trust revoke ", &granted),
+        );
+        let revoke_input = "/trust revoke ";
+        let revoke_completion = rcode_protocol::complete_input(
+            revoke_input,
+            revoke_input.len(),
+            &specs,
+            &revoke_context,
+        )
+        .expect("revoke completion produces context candidates");
+        let revoke_candidates = &revoke_context
+            .contextual_candidates
+            .get(WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY)
+            .expect("revoke key present")[..2];
+        assert_eq!(revoke_candidates[0].value, "config.local.mcp");
+        assert_eq!(revoke_candidates[0].description, "Currently granted permission");
+        assert_eq!(revoke_candidates[1].value, "instructions");
+        assert!(revoke_completion.candidates.iter().any(|candidate| candidate.insert_text.starts_with("instructions.reference")));
+        assert!(!granted.contains("*"));
+
+        let directory_input = "/trust grant instructions. ";
+        let directory_completion = rcode_protocol::complete_input(
+            directory_input,
+            directory_input.len(),
+            &specs,
+            &revoke_context,
+        );
+        let directory_candidates = directory_completion
+            .map(|completion| completion.candidates.len())
+            .unwrap_or(0);
+        assert_eq!(directory_candidates, 0, "directory position offers no filesystem candidates");
+
+        let parsed = rcode_protocol::parse_command(
+            "/trust grant config.shared.* \"/tmp/team project\"",
+            &specs,
+        )
+        .expect("quoted directory parses through Protocol grammar");
+        let permission = parsed.arguments.iter().find(|arg| arg.name == "permission").expect("permission arg");
+        let directory_arg = parsed.arguments.iter().find(|arg| arg.name == "directory").expect("directory arg");
+        assert_eq!(permission.value, "config.shared.*");
+        assert_eq!(directory_arg.value, "/tmp/team project");
+
+        let wildcard = rcode_protocol::parse_command("/trust revoke * /tmp", &specs)
+            .expect("wildcard token parses literally");
+        assert_eq!(wildcard.arguments[1].value, "*");
+        assert_eq!(workspace_trust_completion_action("/trust revoke config"), rcode_workspace_trust_contract::PermissionCommandAction::Revoke);
+        assert_eq!(workspace_trust_completion_action("/trust grant config"), rcode_workspace_trust_contract::PermissionCommandAction::Grant);
+        assert_eq!(workspace_trust_completion_action("/trust"), rcode_workspace_trust_contract::PermissionCommandAction::Grant);
+    }
 }

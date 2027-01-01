@@ -65,15 +65,15 @@ async fn creation_expands_preset_and_preserves_default_fallback_order() {
             [("model".to_string(), "@fast".to_string())].into_iter().collect(),
             None, None,
         ).await.unwrap();
-        assert_eq!(result.outcome.metadata.get("model").map(String::as_str), Some("p/main:default"));
-        assert_eq!(result.outcome.metadata.get("model_fallbacks").map(String::as_str), Some("p/tail:default,p/old:default"));
+        assert_eq!(result.outcome.meta.metadata.get("model").map(String::as_str), Some("p/main:default"));
+        assert_eq!(result.outcome.meta.metadata.get("model_fallbacks").map(String::as_str), Some("p/tail:default,p/old:default"));
         let mut reloaded = config.clone();
         reloaded.model_presets.insert("fast".to_string(), vec!["p/new:default".to_string()]);
         reloaded.model_presets.insert("backups".to_string(), vec!["p/new-backup:default".to_string()]);
         harness.config_source.propose_reload(&harness.root, config_document(&reloaded)).await.unwrap();
         let updated = harness.controller.update_session_metadata(
             common::operation_context(),
-            &result.outcome.session_id,
+            &result.outcome.meta.session_id,
             [("model".to_string(), Some("@fast".to_string())),
              ("note".to_string(), Some("retained".to_string()))].into_iter().collect(),
         ).await.unwrap();
@@ -81,7 +81,7 @@ async fn creation_expands_preset_and_preserves_default_fallback_order() {
         assert_eq!(updated.outcome.metadata.get("note").map(String::as_str), Some("retained"));
         let updated = harness.controller.update_session_metadata(
             common::operation_context(),
-            &result.outcome.session_id,
+            &result.outcome.meta.session_id,
             [("model_fallbacks".to_string(), Some("@backups".to_string()))].into_iter().collect(),
         ).await.unwrap();
         assert_eq!(updated.outcome.metadata.get("model_fallbacks").map(String::as_str), Some("p/other:default"));
@@ -267,7 +267,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
             "backup/backup-model:low".to_string(),
         );
         let initial = harness
-            .controller.create_session(common::operation_context(), Some("session title".to_string()), vec!["tag".to_string()], initial_metadata, None, None).await.expect("create session").outcome;
+            .controller.create_session(common::operation_context(), Some("session title".to_string()), vec!["tag".to_string()], initial_metadata, None, None).await.expect("create session").outcome.meta;
         assert_eq!(
             initial.metadata.get("model").map(String::as_str),
             Some("defaults/default-model:default")
@@ -918,7 +918,7 @@ async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing()
             "fallback/fallback-model:low".to_string(),
         );
         let mid_session = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), metadata, None, None).await.expect("create session with mid-stream override").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), metadata, None, None).await.expect("create session with mid-stream override").outcome.meta;
         harness
             .submit(&mid_session.session_id, "mid-stream-turn", "do not switch")
             .await;

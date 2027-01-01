@@ -42,7 +42,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6963,6 +6963,8 @@ struct TuiModel {
     model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     main_roles: Vec<rcode_protocol::AgentRoleInfo>,
     completion_context: CommandCompletionContext,
+    trust_granted_permissions: BTreeSet<String>,
+    trust_completion_action: Option<rcode_workspace_trust_contract::PermissionCommandAction>,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
     registered_caller_spellings: HashSet<String>,
     input_is_caller: bool,
@@ -7060,6 +7062,8 @@ impl TuiModel {
             model_catalog: Arc::new(Default::default()),
             main_roles: Vec::new(),
             completion_context: CommandCompletionContext::default(),
+            trust_granted_permissions: BTreeSet::new(),
+            trust_completion_action: None,
             completion_specs: crate::commands::completion_specs(None, true),
             registered_caller_spellings: HashSet::new(),
             input_is_caller: false,
@@ -8953,6 +8957,37 @@ impl TuiModel {
         self.input_refresh_pending |= self.input_is_caller || input_is_caller;
         self.input_is_caller = input_is_caller;
         self.input_revision = self.input_revision.wrapping_add(1);
+        self.refresh_trust_permission_completion(false);
+    }
+
+    fn set_trust_granted_permissions(&mut self, granted: &BTreeSet<String>) -> bool {
+        if self.trust_granted_permissions == *granted
+            && self.trust_completion_action.is_some()
+        {
+            return false;
+        }
+        self.trust_granted_permissions.clone_from(granted);
+        self.refresh_trust_permission_completion(true);
+        true
+    }
+
+    fn refresh_trust_permission_completion(&mut self, force: bool) -> bool {
+        let action = crate::commands::workspace_trust_completion_action(&self.input);
+        if !force && self.trust_completion_action == Some(action) {
+            return false;
+        }
+        let candidates =
+            crate::commands::workspace_trust_permission_candidates(&self.input, &self.trust_granted_permissions);
+        let key = crate::commands::WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY;
+        if self.completion_context.contextual_candidates.get(key) == Some(&candidates) {
+            self.trust_completion_action = Some(action);
+            return false;
+        }
+        self.trust_completion_action = Some(action);
+        self.completion_context
+            .contextual_candidates
+            .insert(key.to_string(), candidates);
+        true
     }
 
     fn handle_mouse_scroll(&mut self, scroll_up: bool) -> bool {
@@ -12321,6 +12356,12 @@ where
         if self.model.restore_injection_draft(content) {
             let _ = self.draw_io();
         }
+    }
+    fn set_trust_completion_granted(
+        &mut self,
+        granted: &std::collections::BTreeSet<String>,
+    ) {
+        self.model.set_trust_granted_permissions(granted);
     }
     fn committed_injection(
         &mut self,
@@ -31205,4 +31246,42 @@ mod tests {
         assert_eq!(surface.model.cursor, 5);
     }
 
+}
+
+#[cfg(test)]
+mod workspace_trust_tui_completion_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn tui_completion_context_populates_grant_and_revoke_candidates_from_granted_snapshot() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.completion_specs = vec![crate::commands::test_trust_command_spec()];
+        let granted = BTreeSet::from([
+            "instructions".to_string(),
+            "config.local.mcp".to_string(),
+        ]);
+        model.set_trust_granted_permissions(&granted);
+
+        model.input = "/trust revoke ".to_string();
+        model.cursor = model.input.chars().count();
+        model.note_input_change();
+        let key = crate::commands::WORKSPACE_TRUST_PERMISSIONS_COMPLETION_KEY;
+        let revoke_values = model.completion_context.contextual_candidates.get(key)
+            .expect("revoke contextual candidates populated");
+        assert_eq!(revoke_values[0].value, "config.local.mcp");
+        assert_eq!(revoke_values[0].description, "Currently granted permission");
+        assert_eq!(revoke_values[1].value, "instructions");
+        let popup = model.completion_popup().expect("revoke completion popup builds");
+        assert!(popup.candidates.iter().any(|candidate| candidate.insert_text.starts_with("config.local.mcp")));
+
+        model.input = "/trust grant ".to_string();
+        model.cursor = model.input.chars().count();
+        model.note_input_change();
+        let grant_values = model.completion_context.contextual_candidates.get(key)
+            .expect("grant contextual candidates populated");
+        assert!(grant_values.iter().all(|candidate| candidate.description != "Currently granted permission"));
+        assert!(grant_values.iter().any(|candidate| candidate.value == "config.*.execute"));
+    }
 }

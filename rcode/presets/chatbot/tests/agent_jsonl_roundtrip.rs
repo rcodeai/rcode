@@ -1675,9 +1675,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
             )
             .await
             .expect("initial root turn completes");
-        assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(completed.outcome.turn.status, TurnCompletionStatus::Completed);
         assert_eq!(
-            completed.outcome.final_content.as_deref(),
+            completed.outcome.turn.final_content.as_deref(),
             Some(CHILD_RESUME_ROOT_SPAWN_DONE)
         );
         assert_eq!(
@@ -1858,9 +1858,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
         )
         .await
         .expect("child retry root turn completes");
-    assert_eq!(retried_turn.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(retried_turn.outcome.turn.status, TurnCompletionStatus::Completed);
     assert_eq!(
-        retried_turn.outcome.final_content.as_deref(),
+        retried_turn.outcome.turn.final_content.as_deref(),
         Some(CHILD_RESUME_ROOT_RETRY_DONE)
     );
     {
@@ -1994,9 +1994,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
         )
         .await
         .expect("child continuation root turn completes");
-    assert_eq!(continued_turn.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(continued_turn.outcome.turn.status, TurnCompletionStatus::Completed);
     assert_eq!(
-        continued_turn.outcome.final_content.as_deref(),
+        continued_turn.outcome.turn.final_content.as_deref(),
         Some(CHILD_RESUME_ROOT_CONTINUE_DONE)
     );
     {
@@ -2125,9 +2125,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
         )
         .await
         .expect("child refusal root turn completes");
-    assert_eq!(refused_turn.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(refused_turn.outcome.turn.status, TurnCompletionStatus::Completed);
     assert_eq!(
-        refused_turn.outcome.final_content.as_deref(),
+        refused_turn.outcome.turn.final_content.as_deref(),
         Some(CHILD_RESUME_ROOT_REFUSE_DONE)
     );
     {

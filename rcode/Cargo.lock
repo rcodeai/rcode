@@ -2916,6 +2916,7 @@ dependencies = [
  "rcode-protocol",
  "rcode-skills-contract",
  "rcode-system-prompt-contract",
+ "rcode-workspace-trust-contract",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3068,6 +3069,7 @@ dependencies = [
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
+ "rcode-workspace-trust-contract",
  "serde",
  "serde_json",
  "syntect",
@@ -3087,6 +3089,7 @@ dependencies = [
  "rcode-config-loader",
  "rcode-core",
  "rcode-protocol",
+ "rcode-workspace-trust-contract",
  "serde",
  "serde_json",
  "tempfile",
@@ -3313,6 +3316,32 @@ name = "rcode-vault-contract"
 version = "0.1.0"
 dependencies = [
  "secrecy",
+]
+
+[[package]]
+name = "rcode-workspace-trust"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rcode-config-contract",
+ "rcode-core",
+ "rcode-protocol",
+ "rcode-system-prompt-contract",
+ "rcode-workspace-trust-contract",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "rcode-workspace-trust-contract"
+version = "0.1.0"
+dependencies = [
+ "rcode-core",
 ]
 
 [[package]]

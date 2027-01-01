@@ -1197,6 +1197,31 @@ pub struct SessionCloseOutcome {
     pub closed: bool,
 }
 
+/// Direct-only outcome of a fresh `SessionController::create_session`.
+///
+/// Carries the exact persisted `SessionMeta` and its coarse creation workspace trust summary
+/// inline; never persisted, placed in metadata, or published on the event bus.
+///
+/// Spec: PROTO-API-06, PROTO-API-12
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateResult {
+    pub meta: SessionMeta,
+    pub workspace_trust_summary: String,
+}
+
+/// Direct-only outcome of `SessionController::submit_turn_and_wait`.
+///
+/// `workspace_trust_summary` is `Some` only when this same call implicitly auto-created a
+/// genuinely new session, and omitted from serialization when `None`.
+///
+/// Spec: PROTO-API-06, PROTO-API-12
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSubmitResult {
+    pub turn: TurnCompletedEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_trust_summary: Option<String>,
+}
+
 /// Exact live execution target for turn injection.
 ///
 /// A fresh opaque `execution_id` identifies each root or child run, including retries and
@@ -1294,7 +1319,8 @@ pub trait SessionController: Send + Sync {
     }
     /// Creates a new live session with an optional main role, rejecting unknown or ineligible
     /// roles before creation. When the implementation mints the `SessionId`, it uses the
-    /// UUIDv4 `session-<uuid>` form (`PROTO-API-01`).
+    /// UUIDv4 `session-<uuid>` form (`PROTO-API-01`). `outcome.meta` is the persisted metadata and
+    /// `outcome.workspace_trust_summary` is the fresh creation's direct-only summary.
     ///
     /// Spec: PROTO-API-06
     async fn create_session(
@@ -1305,7 +1331,7 @@ pub trait SessionController: Send + Sync {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>>;
+    ) -> CoreResult<OperationResult<SessionCreateResult>>;
     /// Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only
     /// through a shared `SessionStore` are absent until `attach_session`.
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>>;
@@ -1472,7 +1498,9 @@ pub trait SessionController: Send + Sync {
         })
     }
     /// Submits one input through the ordinary turn admission path and awaits that accepted job's
-    /// actual typed terminal result.
+    /// actual typed terminal result. `outcome.turn` is the terminal `TurnCompletedEvent` and
+    /// `outcome.workspace_trust_summary` is `Some` only when this call implicitly auto-created
+    /// the session.
     async fn submit_turn_and_wait(
         &self,
         operation: OperationContext,
@@ -1482,11 +1510,12 @@ pub trait SessionController: Send + Sync {
         images: Vec<crate::ImageInput>,
         source_frontend: String,
         admission: Option<Arc<dyn TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>>;
+    ) -> CoreResult<OperationResult<TurnSubmitResult>>;
     /// Explicitly retries only the latest proven interrupted request of an idle live session,
-    /// without appending new input. Uses the same direct submission correlation, lifecycle,
-    /// operation and result as `submit_turn_and_wait`; never creates, attaches, or queues behind
-    /// other work. Default reports unsupported.
+    /// without appending new input. Uses the same direct submission correlation, lifecycle, and
+    /// operation ID handling as `submit_turn_and_wait`, returning `TurnCompletedEvent` directly
+    /// with no `TurnSubmitResult` wrapper and no workspace trust summary; never creates, attaches,
+    /// or queues behind other work. Default reports unsupported.
     ///
     /// Spec: PROTO-API-06
     async fn retry_turn(

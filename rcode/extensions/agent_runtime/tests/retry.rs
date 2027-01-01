@@ -140,7 +140,7 @@ async fn retry_turn_rejects_busy_worker_without_queueing() {
         .await
         .expect("active turn join")
         .expect("active submit result");
-    assert_eq!(active.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(active.outcome.turn.status, TurnCompletionStatus::Completed);
     wait_idle(&harness.controller, &session.session_id).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -170,7 +170,7 @@ async fn retry_turn_rejects_completed_request_without_duplicate_input() {
     let completed = within(harness.controller.submit_turn_and_wait(common::operation_context(), &session.session_id, TurnId::new("completed-turn"), "hello".to_string(), Vec::new(), "test".to_string(), None))
     .await
     .expect("direct submit");
-    assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(completed.outcome.turn.status, TurnCompletionStatus::Completed);
     let before = harness
         .controller
         .load_session_messages(&session.session_id)
@@ -249,7 +249,7 @@ async fn interrupt_first_turn(
         .await
         .expect("first turn join")
         .expect("first turn result");
-    assert_eq!(first.outcome.status, TurnCompletionStatus::Cancelled);
+    assert_eq!(first.outcome.turn.status, TurnCompletionStatus::Cancelled);
     assert_eq!(provider.call_count(), 1);
     (session.session_id, turn_id)
 }

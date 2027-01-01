@@ -346,6 +346,10 @@ struct TestController {
     retry_failure: Mutex<Option<String>>,
     retry_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     retried_sessions: Mutex<Vec<SessionId>>,
+    creation_trust_summary: Mutex<String>,
+    turn_submit_outcome: Mutex<Option<rcode_protocol::TurnSubmitResult>>,
+    status_paths_directory: Mutex<Option<PathBuf>>,
+    create_return_gate: Mutex<Option<oneshot::Receiver<()>>>,
 }
 #[async_trait]
 impl SessionController for TestController {
@@ -357,7 +361,7 @@ impl SessionController for TestController {
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<rcode_protocol::SessionCreateResult>> {
         let operation_id = operation.operation_id().clone();
         let created = {
             let mut created = self.created.lock().expect("created lock");
@@ -419,9 +423,24 @@ impl SessionController for TestController {
             Some(created_meta.session_id.clone()),
         )
         .await?;
+        let gate = self
+            .create_return_gate
+            .lock()
+            .expect("create return gate lock")
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         Ok(OperationResult {
             operation_id,
-            outcome: created_meta,
+            outcome: rcode_protocol::SessionCreateResult {
+                meta: created_meta,
+                workspace_trust_summary: self
+                    .creation_trust_summary
+                    .lock()
+                    .expect("creation trust summary lock")
+                    .clone(),
+            },
         })
     }
 
@@ -794,6 +813,27 @@ impl SessionController for TestController {
         Ok(Some(status))
     }
 
+    fn live_status_paths(&self, session_id: &SessionId) -> Option<rcode_protocol::StatusPaths> {
+        let directory = self
+            .status_paths_directory
+            .lock()
+            .expect("status paths directory lock")
+            .clone()?;
+        let scope_id = self
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .get(session_id)
+            .map(|status| status.scope_id)
+            .unwrap_or_else(|| self.scope.id());
+        Some(rcode_protocol::StatusPaths {
+            scope_id,
+            directory: Some(directory),
+            workspace_root: None,
+            base_directory: None,
+        })
+    }
+
     async fn cancel_turn(
         &self,
         operation: OperationContext,
@@ -820,12 +860,26 @@ impl SessionController for TestController {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        _turn_id: TurnId,
+        turn_id: TurnId,
         _input: String,
         _images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
-        _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<rcode_protocol::TurnCompletedEvent>> {
+        admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
+    ) -> CoreResult<OperationResult<rcode_protocol::TurnSubmitResult>> {
+        if let Some(outcome) = self
+            .turn_submit_outcome
+            .lock()
+            .expect("turn submit outcome lock")
+            .take()
+        {
+            if let Some(admission) = admission.as_ref() {
+                admission.accepted(session_id, &turn_id);
+            }
+            return Ok(OperationResult {
+                operation_id: operation.operation_id().clone(),
+                outcome,
+            });
+        }
         complete_test_operation(
             &self.scope,
             operation,
@@ -1708,6 +1762,10 @@ fn replay_controller(
         retry_failure: Mutex::new(None),
         retry_gate: Mutex::new(None),
         retried_sessions: Mutex::new(Vec::new()),
+        creation_trust_summary: Mutex::new("none".to_string()),
+        turn_submit_outcome: Mutex::new(None),
+        status_paths_directory: Mutex::new(None),
+        create_return_gate: Mutex::new(None),
     })
 }
 
@@ -2112,6 +2170,10 @@ impl Harness {
             retry_failure: Mutex::new(None),
             retry_gate: Mutex::new(None),
             retried_sessions: Mutex::new(Vec::new()),
+            creation_trust_summary: Mutex::new("none".to_string()),
+            turn_submit_outcome: Mutex::new(None),
+            status_paths_directory: Mutex::new(None),
+        create_return_gate: Mutex::new(None),
         });
         let controller_service: Arc<dyn SessionController> = controller.clone();
         scope.register_service::<dyn SessionController>(controller_service).expect("controller registers");
@@ -2478,7 +2540,7 @@ impl SharedCommand for TestNewCommand {
                     "session.create",
                     Some(operation_message_kinds::SESSION_CREATE),
                     ActivityStatus::Succeeded,
-                    Some(created.outcome.session_id.clone()),
+                    Some(created.outcome.meta.session_id.clone()),
                 )
                 .await?;
             }
@@ -9017,6 +9079,590 @@ async fn committed_child_injection_refreshes_selected_inspector_only_for_that_ch
     assert_eq!(
         ui.subagent_revision,
         before + 2,
-        "root commit does not refresh a selected child inspector"
+        "root commit does not refresh the selected inspector"
     );
+}
+
+struct TrustNewCommand {
+    spec: CommandSpec,
+    feedback: CommandFeedback,
+    include_extra: bool,
+}
+
+#[async_trait]
+impl SharedCommand for TrustNewCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Action
+    }
+
+    fn feedback(&self) -> CommandFeedback {
+        self.feedback
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        _context: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        let operation = operation.ok_or_else(fixture_error)?;
+        let (title, directory, role) =
+            rcode_command_contract::new_session_arguments(invocation);
+        let controller = scope.require_service::<dyn SessionController>()?;
+        let created = controller
+            .create_session(
+                operation.nested(),
+                title,
+                Vec::new(),
+                BTreeMap::new(),
+                directory,
+                role,
+            )
+            .await?;
+        complete_test_operation(
+            scope,
+            operation,
+            "session.create",
+            Some(operation_message_kinds::SESSION_CREATE),
+            ActivityStatus::Succeeded,
+            Some(created.outcome.meta.session_id.clone()),
+        )
+        .await?;
+        let outcome = created.outcome;
+        let mut output = CommandOutput::presented(
+            Presentation::message(workspace_trust_notice_text(
+                &outcome.workspace_trust_summary,
+            )),
+            false,
+        );
+        if self.include_extra {
+            output.extra.insert(
+                "created_session_id".to_string(),
+                Value::String(outcome.meta.session_id.0.clone()),
+            );
+        }
+        Ok(output)
+    }
+}
+
+fn install_test_session_store(scope: &Scope) {
+    let store: Arc<dyn SessionStore> = Arc::new(TestStore {
+        sessions: Mutex::new(Vec::new()),
+    });
+    scope
+        .register_service::<dyn SessionStore>(store)
+        .expect("session store service registers");
+}
+
+fn trust_new_registry(
+    include_extra: bool,
+    feedback: CommandFeedback,
+) -> Arc<CommandRegistry> {
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(TrustNewCommand {
+            spec: rcode_command_contract::new_command_spec(),
+            feedback,
+            include_extra,
+        }))
+        .expect("trust /new command registers");
+    registry
+}
+
+fn trust_write_count(log: &Arc<Mutex<SurfaceLog>>, line: &str) -> usize {
+    log.lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .filter(|write| write.as_str() == line)
+        .count()
+}
+
+async fn deliver_created_on_root(
+    ui: &mut Ui,
+    session: &SessionMeta,
+    operation_id: Option<OperationId>,
+) {
+    ui.handle_event(BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+        meta: session.clone(),
+        scope_id: ui.scope.id(),
+        operation_id,
+    })))
+    .await
+    .expect("session.created event accepted");
+}
+
+#[tokio::test]
+async fn creation_trust_create_session_order_a_focus_first_then_summary_once() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let controller = replay_controller(&scope, None, Vec::new());
+    install_test_session_store(&scope);
+    let summary = "instructions, config.shared.mcp";
+    *controller
+        .creation_trust_summary
+        .lock()
+        .expect("summary lock") = summary.to_string();
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        controller.clone(),
+        &SessionId::new("session-a"),
+        Arc::clone(&log),
+        false,
+        None,
+    );
+    let mut presentations = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)
+        .expect("presentation topic subscribes");
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation messages subscribe");
+
+    let (gate_tx, gate_rx) = oneshot::channel();
+    *controller
+        .create_return_gate
+        .lock()
+        .expect("create gate lock") = Some(gate_rx);
+    let state = Arc::clone(&ui.state);
+    let operation = test_operation(&scope);
+    let operation_id = operation.operation_id().clone();
+    let created_id = SessionId::new("session-created-1");
+    let mut create_future =
+        Box::pin(ui.create_session(None, None, None, operation));
+
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            biased;
+            _ = create_future.as_mut() => panic!("direct result returned before gate release"),
+            _ = async {
+                while lock(&state).focused.as_ref() != Some(&created_id) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("correlated session.created focus processes before direct result return");
+    assert_eq!(
+        trust_write_count(&log, &workspace_trust_notice_text(summary)),
+        0,
+        "zero trust summary before direct result arrives"
+    );
+
+    gate_tx.send(()).expect("gate receiver alive");
+    create_future.await.expect("direct create succeeds");
+
+    let line = workspace_trust_notice_text(summary);
+    assert_eq!(trust_write_count(&log, &line), 1);
+    assert_eq!(
+        lock(&state).focused.as_ref(),
+        Some(&created_id)
+    );
+    {
+        let log = lock(&log);
+        let index = log
+            .presentation_outputs
+            .iter()
+            .position(|(content, _)| content == &line)
+            .expect("trust line presented");
+        assert_eq!(log.presentation_targets[index], PresentationTarget::Message);
+        assert_eq!(log.presentations[index].0.as_ref(), Some(&created_id));
+    }
+    let receipt = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("creation operation.message arrives")
+        .expect("operation message channel open");
+    assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_CREATE);
+    assert_eq!(receipt.payload.operation_id.as_ref(), Some(&operation_id));
+    for extra in messages
+        .drain_observer_snapshot()
+        .expect("OPERATION_MESSAGE is Broadcast so observer drain returns Some")
+    {
+        assert_ne!(extra.payload.kind, operation_message_kinds::SESSION_CREATE);
+    }
+
+    ui.seed_and_commit_focus(&SessionId::new("session-a"))
+        .await
+        .expect("refocus away succeeds");
+    ui.seed_and_commit_focus(&created_id)
+        .await
+        .expect("refocus succeeds");
+    assert_eq!(
+        trust_write_count(&log, &line),
+        1,
+        "later refocus never re-announces"
+    );
+    assert!(presentations
+        .drain_observer_snapshot()
+        .expect("FRONTEND_PRESENTATION is Broadcast so observer drain returns Some")
+        .is_empty(), "no FRONTEND_PRESENTATION broadcast");
+}
+
+#[tokio::test]
+async fn creation_trust_create_session_order_b_summary_first_then_focus_once() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let controller = replay_controller(&scope, None, Vec::new());
+    install_test_session_store(&scope);
+    *controller
+        .created_event_mode
+        .lock()
+        .expect("event mode lock") = CreationEventMode::Missing;
+    let summary = "all";
+    *controller
+        .creation_trust_summary
+        .lock()
+        .expect("summary lock") = summary.to_string();
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let initial = SessionId::new("session-a");
+    let mut ui = replay_ui(
+        &scope,
+        controller,
+        &initial,
+        Arc::clone(&log),
+        false,
+        None,
+    );
+    let line = workspace_trust_notice_text(summary);
+
+    ui.create_session(None, None, None, test_operation(&scope))
+        .await
+        .expect("direct create returns");
+    let created_id = SessionId::new("session-created-1");
+    assert_eq!(lock(&ui.state).focused.as_ref(), Some(&initial));
+    assert!(ui.pending_creation_trust.contains_key(&created_id));
+    assert_eq!(
+        trust_write_count(&log, &line),
+        0,
+        "no summary before session.created or focus"
+    );
+
+    let created_meta = meta("session-created-1", None);
+    deliver_created_on_root(&mut ui, &created_meta, None).await;
+    assert_eq!(lock(&ui.state).focused.as_ref(), Some(&initial));
+    assert_eq!(
+        trust_write_count(&log, &line),
+        0,
+        "unfocused session.created alone renders nothing"
+    );
+
+    ui.seed_and_commit_focus(&created_id)
+        .await
+        .expect("focus target commits");
+    assert_eq!(trust_write_count(&log, &line), 1);
+    assert!(!ui.pending_creation_trust.contains_key(&created_id));
+
+    ui.seed_and_commit_focus(&initial).await.expect("refocus initial");
+    ui.seed_and_commit_focus(&created_id).await.expect("refocus created");
+    assert_eq!(trust_write_count(&log, &line), 1);
+}
+
+#[tokio::test]
+async fn new_shared_command_trust_presentation_once_with_extra_and_correlated_event() {
+    for (feedback, include_extra) in [
+        (CommandFeedback::Direct, true),
+        (CommandFeedback::OperationMessage, false),
+    ] {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let controller = replay_controller(&scope, None, Vec::new());
+        install_test_session_store(&scope);
+        *controller
+            .created_event_mode
+            .lock()
+            .expect("event mode lock") = CreationEventMode::Missing;
+        let summary = "config.shared.*";
+        *controller
+            .creation_trust_summary
+            .lock()
+            .expect("summary lock") = summary.to_string();
+        let registry = trust_new_registry(include_extra, feedback);
+        scope
+            .register_service::<CommandRegistry>(registry.clone())
+            .expect("registry registers");
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let initial = SessionId::new("session-a");
+        let mut ui = replay_ui(
+            &scope,
+            controller,
+            &initial,
+            Arc::clone(&log),
+            false,
+            None,
+        );
+        ui.refresh_command_view().expect("command view refreshes");
+        let mut messages = scope
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("operation messages subscribe");
+        let prepared = registry.prepare("/new beta").expect("prepare /new");
+        ui.dispatch_prepared_command(
+            prepared,
+            "/new".to_string(),
+            registry,
+            None,
+            CommandConfirmation::None,
+        )
+        .await
+        .expect("/new shared command dispatches");
+
+        let line = workspace_trust_notice_text(summary);
+        assert_eq!(
+            trust_write_count(&log, &line),
+            0,
+            "intercepted trust presentation is never rendered immediately or before focus"
+        );
+        let receipt = tokio::time::timeout(WAIT, messages.recv())
+            .await
+            .expect("single session.create operation.message arrives")
+            .expect("operation message channel open");
+        assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_CREATE);
+        let op_id = receipt
+            .payload
+            .operation_id
+            .clone()
+            .expect("operation message has operation id");
+        for extra in messages
+            .drain_observer_snapshot()
+            .expect("OPERATION_MESSAGE is Broadcast so observer drain returns Some")
+        {
+            assert_ne!(extra.payload.kind, operation_message_kinds::SESSION_CREATE);
+        }
+
+        let created_id = SessionId::new("session-created-1");
+        if include_extra {
+            assert!(ui.pending_creation_trust.contains_key(&created_id));
+        } else {
+            assert!(ui.pending_creation_trust.is_empty());
+            assert!(ui.unpaired_new_trust.contains_key(&op_id));
+        }
+
+        let created_meta = meta("session-created-1", None);
+        deliver_created_on_root(
+            &mut ui,
+            &created_meta,
+            if include_extra { None } else { Some(op_id) },
+        )
+        .await;
+        assert_eq!(lock(&ui.state).focused.as_ref(), Some(&initial));
+        assert_eq!(trust_write_count(&log, &line), 0);
+
+        ui.seed_and_commit_focus(&created_id)
+            .await
+            .expect("focus commits after summary");
+        assert_eq!(trust_write_count(&log, &line), 1);
+        ui.seed_and_commit_focus(&initial).await.expect("refocus away");
+        ui.seed_and_commit_focus(&created_id).await.expect("refocus back");
+        assert_eq!(trust_write_count(&log, &line), 1);
+    }
+}
+
+#[tokio::test]
+async fn submit_turn_and_wait_implicit_auto_create_summary_only_when_some() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let controller = replay_controller(&scope, None, Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let session_id = SessionId::new("auto-session");
+    let mut ui = replay_ui(
+        &scope,
+        controller.clone(),
+        &session_id,
+        Arc::clone(&log),
+        false,
+        None,
+    );
+    let session_scope = scope.fork();
+    ui.handle_event_in_scope(
+        10,
+        BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+            meta: meta("auto-session", None),
+            scope_id: session_scope.id(),
+            operation_id: None,
+        })),
+        session_scope.id(),
+        session_scope.lineage(),
+    )
+    .await
+    .expect("session.created binds scope");
+    ui.seed_and_commit_focus(&session_id).await.expect("focuses session");
+
+    let turn_id = TurnId::new("turn-auto-1");
+    let completed = rcode_protocol::TurnCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        turn_id: turn_id.clone(),
+        status: TurnCompletionStatus::Completed,
+        final_content: Some("ok".to_string()),
+        error: None,
+        total_usage: rcode_protocol::TokenUsage::default(),
+        turn_metrics: None,
+        operation_id: None,
+    };
+    *controller
+        .turn_submit_outcome
+        .lock()
+        .expect("turn outcome lock") = Some(rcode_protocol::TurnSubmitResult {
+        turn: completed.clone(),
+        workspace_trust_summary: Some("instructions".to_string()),
+    });
+    lock(&ui.staged_images).insert(
+        session_id.clone(),
+        vec![(1, ImageInput::Bytes {
+            mime_type: None,
+            bytes: vec![1].into(),
+        })],
+    );
+    ui.submit_prompt("image prompt".to_string())
+        .await
+        .expect("staged prompt submits");
+    let outcome = tokio::time::timeout(WAIT, ui.retry_completions.recv())
+        .await
+        .expect("turn worker completes")
+        .expect("retry channel open");
+    ui.handle_retry_outcome(outcome)
+        .await
+        .expect("turn outcome handled");
+
+    let line = workspace_trust_notice_text("instructions");
+    assert_eq!(trust_write_count(&log, &line), 1);
+    assert!(lock(&ui.staged_images).get(&session_id).is_none());
+
+    *controller
+        .turn_submit_outcome
+        .lock()
+        .expect("turn outcome lock") = Some(rcode_protocol::TurnSubmitResult {
+        turn: rcode_protocol::TurnCompletedEvent {
+            turn_id: TurnId::new("turn-existing"),
+            ..completed
+        },
+        workspace_trust_summary: None,
+    });
+    lock(&ui.staged_images).insert(
+        session_id.clone(),
+        vec![(2, ImageInput::Bytes {
+            mime_type: None,
+            bytes: vec![1].into(),
+        })],
+    );
+    ui.submit_prompt("second image".to_string())
+        .await
+        .expect("second staged prompt submits");
+    let outcome = tokio::time::timeout(WAIT, ui.retry_completions.recv())
+        .await
+        .expect("second turn worker completes")
+        .expect("retry channel open");
+    ui.handle_retry_outcome(outcome)
+        .await
+        .expect("second turn outcome handled");
+    assert_eq!(
+        trust_write_count(&log, &line),
+        1,
+        "pre-existing session None summary never announces"
+    );
+}
+
+#[tokio::test]
+async fn creation_trust_pending_dropped_before_focus_on_close_scope_change_or_delete() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let controller = replay_controller(&scope, None, Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let initial = SessionId::new("session-a");
+    let mut ui = replay_ui(
+        &scope,
+        controller,
+        &initial,
+        Arc::clone(&log),
+        false,
+        None,
+    );
+    let line = workspace_trust_notice_text("all");
+
+    // Close before focus: live/known but unfocused incarnation closes authoritatively.
+    let close_scope = scope.fork();
+    let close_id = SessionId::new("closing-unfocused");
+    ui.handle_event_in_scope(
+        10,
+        BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+            meta: meta("closing-unfocused", None),
+            scope_id: close_scope.id(),
+            operation_id: None,
+        })),
+        close_scope.id(),
+        close_scope.lineage(),
+    )
+    .await
+    .expect("close-target session created");
+    ui.record_creation_trust_summary(close_id.clone(), line.clone());
+    assert!(ui.pending_creation_trust.contains_key(&close_id));
+    ui.handle_event_in_scope(
+        50,
+        BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
+            session_id: close_id.clone(),
+            reason: "closed before focus".to_string(),
+            operation_id: None,
+        })),
+        close_scope.id(),
+        close_scope.lineage(),
+    )
+    .await
+    .expect("session.closed accepted");
+    assert!(!ui.pending_creation_trust.contains_key(&close_id));
+
+    // Newer lifecycle generation replacement drops old incarnation summary.
+    let old_scope = scope.fork();
+    let new_scope = scope.fork();
+    let replaced_id = SessionId::new("replaced-session");
+    ui.live_session_scopes.insert(
+        replaced_id.clone(),
+        LiveSessionScope::new(old_scope.id(), 10),
+    );
+    ui.record_creation_trust_summary(replaced_id.clone(), line.clone());
+    assert!(ui.pending_creation_trust.contains_key(&replaced_id));
+    ui.bind_live_session_scope(&replaced_id, new_scope.id(), 20)
+        .await
+        .expect("newer scope binds");
+    assert!(!ui.pending_creation_trust.contains_key(&replaced_id));
+
+    // Delete before focus removes pending entry as well.
+    let delete_scope = scope.fork();
+    let delete_id = SessionId::new("deleted-unfocused");
+    ui.handle_event_in_scope(
+        15,
+        BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+            meta: meta("deleted-unfocused", None),
+            scope_id: delete_scope.id(),
+            operation_id: None,
+        })),
+        delete_scope.id(),
+        delete_scope.lineage(),
+    )
+    .await
+    .expect("delete-target session created");
+    ui.record_creation_trust_summary(delete_id.clone(), line.clone());
+    ui.handle_event_in_scope(
+        60,
+        BusEvent::SessionDeleted(Arc::new(SessionDeletedEvent {
+            session_id: delete_id.clone(),
+            operation_id: None,
+        })),
+        scope.id(),
+        scope.lineage(),
+    )
+    .await
+    .expect("session.deleted accepted");
+    assert!(!ui.pending_creation_trust.contains_key(&delete_id));
+
+    assert_eq!(trust_write_count(&log, &line), 0);
+
+    let mut popup = CommandOutput::presented(
+        Presentation::popup("[workspace] Trust: all"),
+        false,
+    );
+    assert!(take_new_trust_presentation(&mut popup).is_none());
+    assert!(popup.presentation.is_some());
 }

@@ -1671,19 +1671,22 @@ impl SessionController for RecordingController {
         metadata: BTreeMap<String, String>,
         directory: Option<std::path::PathBuf>,
         role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
+    ) -> CoreResult<OperationResult<SessionCreateResult>> {
         *self.created.lock().expect("created lock") += 1;
         self.created_roles.lock().expect("created roles lock").push(role);
         Ok(operation_result(
             operation,
-            SessionMeta {
-                session_id: SessionId::new("session-created"),
-                title,
-                directory,
-                created_at_ms: 1,
-                tags,
-                metadata,
-                extra: Map::new(),
+            SessionCreateResult {
+                meta: SessionMeta {
+                    session_id: SessionId::new("session-created"),
+                    title,
+                    directory,
+                    created_at_ms: 1,
+                    tags,
+                    metadata,
+                    extra: Map::new(),
+                },
+                workspace_trust_summary: "none".to_string(),
             },
         ))
     }
@@ -1796,20 +1799,23 @@ impl SessionController for RecordingController {
         _images: Vec<ImageInput>,
         _source_frontend: String,
         _admission: Option<Arc<dyn TurnAdmissionObserver>>,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+    ) -> CoreResult<OperationResult<TurnSubmitResult>> {
         let operation_id = operation.operation_id().clone();
         Ok(OperationResult {
             operation_id: operation_id.clone(),
-            outcome: TurnCompletedEvent {
-                session_id: session_id.clone(),
-                agent_id: AgentId::new("agent-root"),
-                turn_id,
-                operation_id: Some(operation_id),
-                status: TurnCompletionStatus::Completed,
-                final_content: Some("completed".to_string()),
-                error: None,
-                total_usage: TokenUsage::default(),
-                turn_metrics: None,
+            outcome: TurnSubmitResult {
+                turn: TurnCompletedEvent {
+                    session_id: session_id.clone(),
+                    agent_id: AgentId::new("agent-root"),
+                    turn_id,
+                    operation_id: Some(operation_id),
+                    status: TurnCompletionStatus::Completed,
+                    final_content: Some("completed".to_string()),
+                    error: None,
+                    total_usage: TokenUsage::default(),
+                    turn_metrics: None,
+                },
+                workspace_trust_summary: None,
             },
         })
     }
@@ -1834,7 +1840,8 @@ fn session_controller_creates_closes_and_cancels_turns() {
     ))
     .expect("create session");
     assert_eq!(created.operation_id, operation_id);
-    let created = created.outcome;
+    assert_eq!(created.outcome.workspace_trust_summary, "none");
+    let created = created.outcome.meta;
     assert_eq!(created.session_id, SessionId::new("session-created"));
     assert_eq!(created.title.as_deref(), Some("demo"));
     assert_eq!(*recording.created.lock().expect("created lock"), 1);
@@ -1985,7 +1992,74 @@ fn session_controller_direct_results_keep_typed_outcomes_and_operation_ids() {
     ))
     .expect("submit turn");
     assert_eq!(completed.operation_id, operation_id);
-    assert_eq!(completed.outcome.operation_id, Some(operation_id));
+    assert_eq!(completed.outcome.turn.operation_id, Some(operation_id));
+    assert_eq!(completed.outcome.workspace_trust_summary, None);
+}
+
+#[test]
+fn session_create_and_turn_submit_results_carry_direct_only_summaries() {
+    let session_meta = meta(&SessionId::new("session-trust"));
+    assert!(!serde_json::to_value(&session_meta)
+        .expect("serialize SessionMeta")
+        .as_object()
+        .expect("SessionMeta map")
+        .contains_key("workspace_trust_summary"));
+
+    let created = SessionCreateResult {
+        meta: session_meta.clone(),
+        workspace_trust_summary: "none".to_string(),
+    };
+    let created_value = serde_json::to_value(&created).expect("serialize SessionCreateResult");
+    assert_eq!(created_value.get("meta"), Some(&serde_json::to_value(&session_meta).expect("serialize meta")));
+    assert_eq!(created_value.get("workspace_trust_summary"), Some(&json!("none")));
+    assert_eq!(
+        serde_json::from_value::<SessionCreateResult>(created_value).expect("deserialize SessionCreateResult"),
+        created
+    );
+
+    let turn = TurnCompletedEvent {
+        session_id: session_meta.session_id.clone(),
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-trust"),
+        status: TurnCompletionStatus::Completed,
+        final_content: Some("done".to_string()),
+        error: None,
+        total_usage: TokenUsage::default(),
+        turn_metrics: None,
+        operation_id: None,
+    };
+    assert!(!serde_json::to_value(&turn)
+        .expect("serialize TurnCompletedEvent")
+        .as_object()
+        .expect("TurnCompletedEvent map")
+        .contains_key("workspace_trust_summary"));
+
+    let auto_created = TurnSubmitResult {
+        turn: turn.clone(),
+        workspace_trust_summary: Some("trusted".to_string()),
+    };
+    let auto_value = serde_json::to_value(&auto_created).expect("serialize auto-created TurnSubmitResult");
+    assert_eq!(auto_value.get("workspace_trust_summary"), Some(&json!("trusted")));
+    assert_eq!(auto_value.get("turn"), Some(&serde_json::to_value(&turn).expect("serialize turn")));
+    assert_eq!(
+        serde_json::from_value::<TurnSubmitResult>(auto_value).expect("deserialize TurnSubmitResult"),
+        auto_created
+    );
+
+    let existing = TurnSubmitResult {
+        turn,
+        workspace_trust_summary: None,
+    };
+    let existing_value = serde_json::to_value(&existing).expect("serialize existing TurnSubmitResult");
+    assert!(existing_value
+        .as_object()
+        .expect("TurnSubmitResult map")
+        .get("workspace_trust_summary")
+        .is_none());
+    assert_eq!(
+        serde_json::from_value::<TurnSubmitResult>(existing_value).expect("deserialize TurnSubmitResult"),
+        existing
+    );
 }
 
 #[test]

@@ -325,8 +325,6 @@ pub struct SourceFlags {
     pub environment_override: bool,
     pub extension_override: bool,
     pub temporary_overlay: bool,
-    pub session_override: bool,
-    pub agent_override: bool,
 }
 
 /// A fail-closed value disclosure (`CQC-API-02`, `CQC-ACC-08`).
@@ -545,8 +543,6 @@ impl EvidenceSet {
             combined.environment_override |= source.environment_override;
             combined.extension_override |= source.extension_override;
             combined.temporary_overlay |= source.temporary_overlay;
-            combined.session_override |= source.session_override;
-            combined.agent_override |= source.agent_override;
         }
         Disclosure::Known(combined)
     }

@@ -3483,7 +3483,7 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
             )
             .await
             .expect("create session with model metadata")
-            .outcome;
+            .outcome.meta;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness
             .submit(&session.session_id, "task-role", "parent task")
@@ -3791,7 +3791,7 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
             )
             .await
             .expect("create session with inherited thinking level")
-            .outcome;
+            .outcome.meta;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
         let source = OperationSource::cli(true);
@@ -4074,7 +4074,7 @@ async fn configured_roles_and_child_overrides_follow_session_selection_precedenc
             )
             .await
             .expect("create session with selection")
-            .outcome;
+            .outcome.meta;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness
             .submit(&session.session_id, "precedence-one", "parent task one")

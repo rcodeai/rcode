@@ -540,12 +540,14 @@ mod unix {
             .expect("session.create retains its typed operation envelope");
         assert!(!operation_id.is_empty());
         let outcome = &result["outcome"];
-        let session_id = outcome["session_id"]
+        let meta = &outcome["meta"];
+        let session_id = meta["session_id"]
             .as_str()
-            .expect("typed SessionMeta result retains session_id");
+            .expect("typed SessionCreateResult meta retains session_id");
         assert!(!session_id.is_empty());
-        assert_eq!(outcome["title"].as_str(), Some(private_title));
-        assert_eq!(outcome["metadata"]["custom"].as_str(), Some("preserved"));
+        assert_eq!(meta["title"].as_str(), Some(private_title));
+        assert_eq!(meta["metadata"]["custom"].as_str(), Some("preserved"));
+        assert!(meta.get("workspace_trust_summary").is_none());
 
         let first_message = first
             .operation_message(first_notifications, operation_id)
@@ -728,13 +730,21 @@ mod unix {
             .as_str()
             .expect("turn.submit retains its typed operation envelope");
         let turn_outcome = &turn_result["outcome"];
-        assert_eq!(turn_outcome["operation_id"].as_str(), Some(turn_operation_id));
-        assert_eq!(turn_outcome["session_id"].as_str(), Some(auto_created_marker));
-        assert_eq!(turn_outcome["status"].as_str(), Some("completed"));
+        let turn_event = &turn_outcome["turn"];
+        assert_eq!(turn_event["operation_id"].as_str(), Some(turn_operation_id));
+        assert_eq!(turn_event["session_id"].as_str(), Some(auto_created_marker));
+        assert_eq!(turn_event["status"].as_str(), Some("completed"));
         assert_eq!(
-            turn_outcome["final_content"].as_str(),
+            turn_event["final_content"].as_str(),
             Some("auto-created turn reply")
         );
+        assert!(
+            turn_outcome["workspace_trust_summary"]
+                .as_str()
+                .is_some_and(|summary| !summary.is_empty()),
+            "implicit session creation returns its trust summary inline: {turn}"
+        );
+        assert!(turn_event.get("workspace_trust_summary").is_none());
 
         let (successful_close, close_notifications) = first
             .request(
@@ -981,9 +991,9 @@ mod unix {
             response["result"]["operation_id"].as_str().is_some(),
             "session.create returns an operation envelope: {response}"
         );
-        response["result"]["outcome"]["session_id"]
+        response["result"]["outcome"]["meta"]["session_id"]
             .as_str()
-            .expect("session.create outcome includes session_id")
+            .expect("session.create outcome meta includes session_id")
             .to_owned()
     }
 
@@ -1032,14 +1042,14 @@ mod unix {
             .as_str()
             .expect("turn.submit response includes an operation ID")
             .to_owned();
-        let outcome = &response["result"]["outcome"];
+        let outcome = &response["result"]["outcome"]["turn"];
         assert_eq!(outcome["operation_id"].as_str(), Some(operation_id.as_str()), "{response}");
         assert_eq!(outcome["session_id"].as_str(), Some(session_id), "{response}");
         assert_eq!(outcome["status"].as_str(), Some("completed"), "{response}");
         assert_eq!(outcome["final_content"].as_str(), Some(expected_reply), "{response}");
         let turn_id = outcome["turn_id"]
             .as_str()
-            .expect("turn.submit outcome includes turn_id")
+            .expect("turn.submit outcome turn includes turn_id")
             .to_owned();
         (turn_id, operation_id)
     }
@@ -1493,7 +1503,7 @@ mod unix {
             encode_request(1, "session.create", json!({ "title": "RPC default", "metadata": {} }));
         let default = daemon.request(&default_request, 1).await;
         let default_operation = assert_operation_envelope(&default).to_owned();
-        let default_session_id = default["result"]["outcome"]["session_id"]
+        let default_session_id = default["result"]["outcome"]["meta"]["session_id"]
             .as_str()
             .expect("default session.create outcome includes session_id")
             .to_owned();
@@ -1508,7 +1518,7 @@ mod unix {
         );
         let explicit = daemon.request(&explicit_request, 2).await;
         let explicit_operation = assert_operation_envelope(&explicit).to_owned();
-        let explicit_session_id = explicit["result"]["outcome"]["session_id"]
+        let explicit_session_id = explicit["result"]["outcome"]["meta"]["session_id"]
             .as_str()
             .expect("explicit session.create outcome includes session_id")
             .to_owned();
@@ -1692,9 +1702,9 @@ mod unix {
         }))
         .expect("encode session.create request");
         let created = daemon.request(&create, 2).await;
-        let session_id = created["result"]["outcome"]["session_id"]
+        let session_id = created["result"]["outcome"]["meta"]["session_id"]
             .as_str()
-            .expect("session.create operation result includes session_id")
+            .expect("session.create operation result meta includes session_id")
             .to_owned();
 
         let setup_barrier_start = daemon.stdout_lines.len();
@@ -3430,7 +3440,7 @@ mod unix {
             .as_str()
             .expect("accepted real PNG turn returns an operation envelope")
             .to_owned();
-        let outcome = &accepted["result"]["outcome"];
+        let outcome = &accepted["result"]["outcome"]["turn"];
         assert_eq!(outcome["operation_id"].as_str(), Some(operation_id.as_str()));
         assert_eq!(outcome["session_id"].as_str(), Some(PNG_SESSION_ID));
         assert_eq!(outcome["status"].as_str(), Some("completed"));

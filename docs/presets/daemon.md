@@ -179,7 +179,7 @@ Read methods return their listed result shape directly. Business actions return 
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | `{ status: "ok", config_version, metrics }`; `metrics` is an `AgentMetrics` object or `null`. |
-| `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. Full `SessionMeta` includes `extra[\"session_settings_v1\"]`, including captured `model_presets`, any selected role, and its prompt as Ordinary metadata; omitted `role` creates an unroled session. |
+| `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionCreateResult>`: `outcome.meta` is the created `SessionMeta` (with its canonical absolute `directory` and no summary field; full `extra[\"session_settings_v1\"]` includes captured `model_presets`, any selected role, and its prompt as Ordinary metadata) and sibling `outcome.workspace_trust_summary` is the fresh session's coarse summary string, delivered only inline in this response and never broadcast. Creation does not change the daemon process working directory; omitted `role` creates an unroled session. |
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories, metadata, and `extra` are included when present, including any selected main role. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
@@ -196,8 +196,8 @@ Read methods return their listed result shape directly. Business actions return 
 | `balance.rebalance` | Optional `provider` (virtual group ID); omission selects all groups. | `OperationResult` with disjoint `moved`, `pending` and `unchanged` counts. Under `least_sessions`, idle moves may apply immediately and busy moves defer to a safe boundary. Under `cache_aware`, moves queue as process-local intents that take effect only on each segment's next safe unpinned adopted request. |
 | `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
 | `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
-| `turn.submit` | Required `session_id` and `input` (strings); optional `images` (array of `{ mime_type: string, data_base64: string }`). `mime_type` must be exactly `image/png`, `image/jpeg`, or `image/webp`; `data_base64` is standard padded base64, never paths or URLs. | `OperationResult<TurnCompletedEvent>` from the actual terminal execution, including its terminal status, content/error, usage, optional metrics, and matching operation correlation. The daemon transports images without decoding them; the runtime normalizes them and may reject the submission. |
-| `turn.retry` | Strict `{ session_id: string }`; no other fields. | `OperationResult<TurnCompletedEvent>` with the same terminal result and operation semantics as `turn.submit`, using a fresh turn ID and no new input. Only an idle live session whose latest request is a proven interrupted request is eligible; other requests are rejected without dispatch, and no session is created or attached. |
+| `turn.submit` | Required `session_id` and `input` (strings); optional `images` (array of `{ mime_type: string, data_base64: string }`). `mime_type` must be exactly `image/png`, `image/jpeg`, or `image/webp`; `data_base64` is standard padded base64, never paths or URLs. | `OperationResult<TurnSubmitResult>`: `outcome.turn` is the plain `TurnCompletedEvent` from the actual terminal execution (status, content/error, usage, optional metrics, operation correlation, never a summary field) and sibling `outcome.workspace_trust_summary` is present only when this call implicitly auto-created the session (omitted for pre-existing or attached sessions). The daemon transports images without decoding them; the runtime normalizes them and may reject the submission. |
+| `turn.retry` | Strict `{ session_id: string }`; no other fields. | `OperationResult<TurnCompletedEvent>` directly (no `TurnSubmitResult` wrapper and no summary field) with a fresh turn ID and no new input. Only an idle live session whose latest request is a proven interrupted request is eligible; other requests are rejected without dispatch, and no session is created or attached. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | `OperationResult<{ accepted: boolean }>`; `accepted` reports cancellation request admission, not terminal completion. |
 | `turn.injection.targets` | Strict `{ session_id: string }`. | Live `InjectionTarget[]` for the exact session; open targets only, with no implicit attach. |
 | `turn.injection.list` | Strict flat target `{ session_id, agent_id, execution_id }`. | Pending `PendingInjection[]` in delivery order, system FIFO then user FIFO. |
@@ -907,12 +907,12 @@ The session ID and timestamps below are illustrative; the server supplies the ac
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"session.create","params":{"title":"Notes","metadata":{"client":"example"},"directory":"/workspace/notes"}}
-{"jsonrpc":"2.0","id":1,"result":{"operation_id":"op-create-1","outcome":{"session_id":"sess-1","title":"Notes","directory":"/workspace/notes","created_at_ms":1764806400000,"metadata":{"client":"example"}}}}
+{"jsonrpc":"2.0","id":1,"result":{"operation_id":"op-create-1","outcome":{"meta":{"session_id":"sess-1","title":"Notes","directory":"/workspace/notes","created_at_ms":1764806400000,"metadata":{"client":"example"}},"workspace_trust_summary":"none"}}}
 ```
 
-The response returns the session directly. It does not implicitly subscribe the connection or guarantee delivery of a `session.created` notification.
+The response returns `OperationResult<SessionCreateResult>` inline: `outcome.meta` is the plain `SessionMeta` and `outcome.workspace_trust_summary` is the fresh creation's coarse summary for this caller only. It does not implicitly subscribe the connection, alter `events.subscribe` state, or guarantee delivery of a `session.created` notification. Neither `session.list` nor `session.attach` adds a summary field.
 
-Add `"role": "scout"` to select a configured main role; omit it for an unroled session. For example, `{"title":"Review","role":"scout"}` creates a session with that frozen role selection, and the result keeps the same `OperationResult<SessionMeta>` shape.
+Add `"role": "scout"` to select a configured main role; omit it for an unroled session. For example, `{"title":"Review","role":"scout"}` creates a session with that frozen role selection, and the result keeps the same `OperationResult<SessionCreateResult>` shape.
 
 **Subscribe to a live session**
 
@@ -956,11 +956,11 @@ Subscribe explicitly before they occur; the daemon does not replay them to late 
 
 **Submit a turn**
 
-The single response contains the actual terminal result. If the connection previously subscribed to `session.turn.completed`, the daemon may separately send the real owner-published event; the response is not a notification receipt.
+The single response contains the actual terminal result in `outcome.turn` (a plain `TurnCompletedEvent`). For a pre-existing session like `sess-1`, `outcome.workspace_trust_summary` is omitted; it appears alongside `outcome.turn` only when this `turn.submit` implicitly auto-created a fresh session, and `session.turn.completed` notifications never carry it. If the connection previously subscribed to `session.turn.completed`, the daemon may separately send the real owner-published event; the response is not a notification receipt.
 
 ```json
 {"jsonrpc":"2.0","id":4,"method":"turn.submit","params":{"session_id":"sess-1","input":"Say hello."}}
-{"jsonrpc":"2.0","id":4,"result":{"operation_id":"op-turn-1","outcome":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","final_content":"Hello!","error":null,"total_usage":{"input_tokens":5,"output_tokens":2},"operation_id":"op-turn-1"}}}
+{"jsonrpc":"2.0","id":4,"result":{"operation_id":"op-turn-1","outcome":{"turn":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","final_content":"Hello!","error":null,"total_usage":{"input_tokens":5,"output_tokens":2},"operation_id":"op-turn-1"}}}}
 ```
 
 With an active matching subscription, the daemon may also send separate owner-published notifications, for example:

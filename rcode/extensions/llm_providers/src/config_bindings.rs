@@ -445,8 +445,6 @@ fn complete_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<Sour
         combined.environment_override |= source.environment_override;
         combined.extension_override |= source.extension_override;
         combined.temporary_overlay |= source.temporary_overlay;
-        combined.session_override |= source.session_override;
-        combined.agent_override |= source.agent_override;
     }
     Disclosure::Known(combined)
 }
