@@ -78,6 +78,7 @@ struct State {
     seg_committed: HashMap<SegBindingKey, u64>,
     intents: HashMap<SegBindingKey, PendingIntent>,
     seg_tokens: HashMap<u64, SegIdentity>,
+    seg_retained: HashMap<SegIdentity, (u64, bool)>,
     active_segments: HashMap<SegIdentity, (String, usize)>,
     attempt_load: HashMap<String, usize>,
     pinned_segments: HashSet<SegIdentity>,
@@ -135,6 +136,11 @@ fn retry(group: &Group) -> InvocationRetryPolicy {
 }
 fn primary_mapping_blocked_calc(in_group: bool, primary: Option<&RoutePreference>, group: &Group, model: &str) -> bool {
     in_group && primary.is_some_and(|p| config::model(group, model, &p.member).ok().flatten().is_none())
+}
+fn seg_identity_live(state: &State, seg: &SegIdentity) -> bool {
+    state.incarnations.get(&seg.session).copied() == Some(seg.incarnation)
+        && state.group_epochs.get(&seg.group).copied() == Some(seg.group_gen)
+        && state.current_epoch.get(&(seg.session.clone(), seg.agent.clone(), seg.group.clone(), seg.incarnation)).copied() == Some(seg.epoch)
 }
 fn load(state: &State, group: &str, member: &str) -> usize {
     let mut sessions = HashSet::new();
@@ -199,6 +205,7 @@ impl Balancer {
         state.seg_committed.retain(|k, _| k.seg.group != id);
         state.intents.retain(|k, _| k.seg.group != id);
         state.seg_tokens.retain(|_, seg| seg.group != id);
+        state.seg_retained.retain(|seg, _| seg.group != id);
         state.active_segments.retain(|seg, _| seg.group != id);
         state.pinned_segments.retain(|seg| seg.group != id);
         state.current_epoch.retain(|(_, _, g, _), _| g != id);
@@ -246,6 +253,7 @@ impl Balancer {
         state.seg_committed.retain(|k, _| &k.seg.session != session || k.seg.incarnation == incarnation);
         state.intents.retain(|k, _| &k.seg.session != session || k.seg.incarnation == incarnation);
         state.seg_tokens.retain(|_, seg| &seg.session != session || seg.incarnation == incarnation);
+        state.seg_retained.retain(|seg, _| &seg.session != session || seg.incarnation == incarnation);
         state.active_segments.retain(|seg, _| &seg.session != session || seg.incarnation == incarnation);
         state.pinned_segments.retain(|seg| &seg.session != session || seg.incarnation == incarnation);
     }
@@ -292,6 +300,7 @@ impl Balancer {
         state.seg_committed.retain(|k, _| &k.seg.session != session);
         state.intents.retain(|k, _| &k.seg.session != session);
         state.seg_tokens.retain(|_, seg| &seg.session != session);
+        state.seg_retained.retain(|seg, _| &seg.session != session);
         state.active_segments.retain(|seg, _| &seg.session != session);
         state.pinned_segments.retain(|seg| &seg.session != session);
     }
@@ -356,6 +365,21 @@ impl Balancer {
     pub(crate) fn segment_preference(&self, session: &SessionId, group: &str, incarnation: ScopeId, member: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.segments.keys().any(|k| &k.seg.session == session && k.seg.group == group && k.seg.incarnation == incarnation && state.segments.get(k).is_some_and(|b| b.member == member))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seg_token_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).seg_tokens.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_segment_loads(&self, group: &str) -> BTreeMap<String, usize> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut loads = BTreeMap::new();
+        for (seg, (member, _)) in &state.active_segments {
+            if seg.group == group { *loads.entry(member.clone()).or_insert(0) += 1; }
+        }
+        loads
     }
 
     pub(crate) fn register_admin_move(&self, proposal: &RoutePreferenceMove) {
@@ -491,6 +515,7 @@ impl ProviderRouter for Balancer {
                 state.segments.retain(|k, _| !(k.seg.session == request.session_id && k.seg.agent == request.agent_id && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch < request.segment_epoch));
                 state.intents.retain(|k, _| !(k.seg.session == request.session_id && k.seg.agent == request.agent_id && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch < request.segment_epoch));
                 state.seg_tokens.retain(|_, seg| !(seg.session == request.session_id && seg.agent == request.agent_id && seg.group == *id && seg.incarnation == request.session_incarnation && seg.epoch < request.segment_epoch));
+                state.seg_retained.retain(|seg, _| !(seg.session == request.session_id && seg.agent == request.agent_id && seg.group == *id && seg.incarnation == request.session_incarnation && seg.epoch < request.segment_epoch));
             }
             state.pinned_segments.remove(&seg_id);
         } else {
@@ -608,9 +633,6 @@ impl ProviderRouter for Balancer {
         let key = (request.session_id.clone(), id.clone(), preference_model.clone());
         state.next = state.next.checked_add(1).ok_or_else(unavailable)?;
         let token = state.next;
-        if segment_scoped {
-            state.seg_tokens.insert(token, seg_id.clone());
-        }
         state.reservations.insert(token, Reservation {
             key, member: member.clone(), logical_model: logical_model.clone(), incarnation: request.session_incarnation,
             outstanding: true, native_pinned: request.native_pinned, segment_scoped,
@@ -645,27 +667,48 @@ impl ProviderRouter for Balancer {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Removing the entry releases only still-outstanding reservation weight; Attempt guards own transferred units.
         let Some(reservation) = state.reservations.remove(&selection.reservation) else { return; };
-        let Some(revision) = committed.filter(|_| !reservation.native_pinned) else { return; };
-        if reservation.segment_scoped {
-            let Some(seg_id) = reservation.seg_id else { return; };
-            let epoch_key = (seg_id.session.clone(), seg_id.agent.clone(), seg_id.group.clone(), seg_id.incarnation);
-            // Spec: PROTO-API-05 — sole segment adoption point with incarnation, epoch and group-generation fences.
-            if state.incarnations.get(&seg_id.session).copied() != Some(seg_id.incarnation)
-                || state.group_epochs.get(&seg_id.group).copied() != Some(seg_id.group_gen)
-                || state.current_epoch.get(&epoch_key).copied() != Some(seg_id.epoch) { return; }
-            let key = SegBindingKey { seg: seg_id, model: reservation.binding_model };
-            if state.seg_committed.get(&key).is_some_and(|old| revision <= *old) { return; }
-            let prior = state.segments.get(&key).map(|b| b.member.clone());
-            state.seg_committed.insert(key.clone(), revision);
-            state.segments.insert(key.clone(), SegmentBinding { member: reservation.member.clone(), logical_model: reservation.logical_model, native_segment: true });
-            let consume = state.intents.get(&key).is_some_and(|intent| {
-                intent.incarnation == key.seg.incarnation && intent.group_gen == key.seg.group_gen
-                    && intent.generation == registry_generation
-                    && selection.physical_provider == intent.desired
-                    && prior.as_deref().map_or(true, |p| p == intent.expected || p == intent.desired)
-            });
-            if consume { state.intents.remove(&key); }
-        } else if state.committed.get(&reservation.key).map_or(true, |version| revision > *version) {
+        let committed_seg = if reservation.segment_scoped && !reservation.native_pinned {
+            (|state: &mut State| -> bool {
+                let Some(revision) = committed else { return false; };
+                let Some(seg_id) = reservation.seg_id.clone() else { return false; };
+                let epoch_key = (seg_id.session.clone(), seg_id.agent.clone(), seg_id.group.clone(), seg_id.incarnation);
+                // Spec: PROTO-API-05 — sole segment adoption point with incarnation, epoch and group-generation fences.
+                if state.incarnations.get(&seg_id.session).copied() != Some(seg_id.incarnation)
+                    || state.group_epochs.get(&seg_id.group).copied() != Some(seg_id.group_gen)
+                    || state.current_epoch.get(&epoch_key).copied() != Some(seg_id.epoch) { return false; }
+                let key = SegBindingKey { seg: seg_id, model: reservation.binding_model.clone() };
+                if state.seg_committed.get(&key).is_some_and(|old| revision <= *old) { return false; }
+                let prior = state.segments.get(&key).map(|b| b.member.clone());
+                state.seg_committed.insert(key.clone(), revision);
+                state.segments.insert(key.clone(), SegmentBinding { member: reservation.member.clone(), logical_model: reservation.logical_model.clone(), native_segment: true });
+                // Only a newest committed rebind transfers live active-segment attribution; stale settles never touch it.
+                if let Some((member, _)) = state.active_segments.get_mut(&key.seg) { *member = reservation.member.clone(); }
+                let consume = state.intents.get(&key).is_some_and(|intent| {
+                    intent.incarnation == key.seg.incarnation && intent.group_gen == key.seg.group_gen
+                        && intent.generation == registry_generation
+                        && selection.physical_provider == intent.desired
+                        && prior.as_deref().map_or(true, |p| p == intent.expected || p == intent.desired)
+                });
+                if consume { state.intents.remove(&key); }
+                true
+            })(&mut state)
+        } else { false };
+        // O(1) per-settle token retirement: retain only one live adoption token per segment identity (committed adoption wins).
+        if reservation.segment_scoped && !reservation.native_pinned {
+            if let Some(seg_id) = reservation.seg_id.filter(|seg| seg_identity_live(&state, seg)) {
+                match state.seg_retained.get(&seg_id).copied() {
+                    Some((_, true)) if !committed_seg => {
+                        // Keep the committed adoption token; never let settle(None)/stale settle evict it or touch other tokens.
+                    }
+                    _ => {
+                        if let Some((old_token, _)) = state.seg_retained.insert(seg_id.clone(), (selection.reservation, committed_seg)) {
+                            if old_token != selection.reservation { state.seg_tokens.remove(&old_token); }
+                        }
+                        state.seg_tokens.insert(selection.reservation, seg_id);
+                    }
+                }
+            }
+        } else if let Some(revision) = committed.filter(|_| !reservation.native_pinned).filter(|rev| state.committed.get(&reservation.key).map_or(true, |version| rev > version)) {
             state.committed.insert(reservation.key.clone(), revision);
             if let Some(seg_id) = reservation.seg_id.clone() {
                 let mirror_key = SegBindingKey { seg: seg_id, model: reservation.binding_model.clone() };
@@ -690,7 +733,15 @@ impl ProviderRouter for Balancer {
             RouteLoadScope::Segment => {
                 let identity = state.reservations.get(&selection.reservation).and_then(|r| r.seg_id.clone())
                     .or_else(|| state.seg_tokens.get(&selection.reservation).cloned())?;
-                state.active_segments.entry(identity.clone()).and_modify(|(_, count)| *count += 1).or_insert((selection.physical_provider.clone(), 1));
+                if !seg_identity_live(&state, &identity) { return None; }
+                // Fresh entry (active count was zero) restores attribution from the committed binding when present.
+                let member = state.segments.get(&SegBindingKey { seg: identity.clone(), model: selection.preference.model.clone() })
+                    .or_else(|| state.segments.get(&SegBindingKey { seg: identity.clone(), model: None }))
+                    .map(|b| b.member.clone())
+                    .unwrap_or_else(|| selection.physical_provider.clone());
+                state.active_segments.entry(identity.clone())
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert((member, 1));
                 Some(Arc::new(LoadGuard { state: Arc::downgrade(&self.state), kind: LoadGuardKind::Segment(identity) }))
             }
         }

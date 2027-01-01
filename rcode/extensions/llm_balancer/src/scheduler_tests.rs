@@ -736,3 +736,192 @@ async fn settlement_revision_fencing_and_captured_policy_survive_config_change()
     assert!(balancer.resolve(&root, &only_a).await.is_err());
     assert!(balancer.resolve(&root, &req(root.id(), "session", "agent", "regular", &["b"])).await.is_ok());
 }
+
+// Spec: BAL-API-03, BAL-API-04, PROTO-API-05 — same-epoch failover transfers active-segment attribution to the rebound member.
+#[tokio::test]
+async fn same_epoch_failover_transfers_segment_attribution_from_predecessor_guard() {
+    let e = env(serde_json::json!({"members": ["a", "b"]}), &[("a", Some("acct-a")), ("b", Some("acct-b"))]);
+    let inc = e.root.id();
+
+    // Initial committed segment on a, acquired with Runtime's Attempt -> settle -> Segment sequence.
+    let first = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a"])).await.unwrap();
+    assert_eq!(first.physical_provider, "a");
+    let att_first = e.balancer.retain_load(&first, RouteLoadScope::Attempt).unwrap();
+    e.balancer.settle(&first, Some(1));
+    let seg_guard = e.balancer.retain_load(&first, RouteLoadScope::Segment).unwrap();
+    drop(att_first);
+
+    // Independent active segment on b (2 distinct identities active overall).
+    let sb = e.balancer.resolve(&e.root, &req(inc, "s2", "other-agent", "regular", &["b"])).await.unwrap();
+    let att_sb = e.balancer.retain_load(&sb, RouteLoadScope::Attempt).unwrap();
+    e.balancer.settle(&sb, Some(1));
+    let other_guard = e.balancer.retain_load(&sb, RouteLoadScope::Segment).unwrap();
+    drop(att_sb);
+
+    // Same-epoch member failover: replacement Segment guard is captured before the old guard is replaced.
+    let mut failover_req = req(inc, "s", "agent", "regular", &["a", "b"]);
+    failover_req.excluded_members = vec!["a".into()];
+    let rebound = e.balancer.resolve(&e.root, &failover_req).await.unwrap();
+    assert_eq!(rebound.physical_provider, "b");
+    assert!(rebound.segment_scoped);
+    let att_rebound = e.balancer.retain_load(&rebound, RouteLoadScope::Attempt).unwrap();
+    e.balancer.settle(&rebound, Some(2));
+    let next_guard = e.balancer.retain_load(&rebound, RouteLoadScope::Segment).unwrap();
+    drop(att_rebound);
+
+    let loads = e.balancer.segment_base_loads("group");
+    assert_eq!(loads.get("a").copied().unwrap_or(0), 0, "rebound segment must not stay attributed to failed member");
+    assert_eq!(loads.get("b"), Some(&2), "distinct rebound segment and other segment both attribute to b once each");
+
+    // Replacing the guard drops the predecessor guard after replacement acquisition; attribution must stay on b.
+    let seg_guard = { drop(seg_guard); next_guard };
+    let loads = e.balancer.segment_base_loads("group");
+    assert_eq!(loads.get("a").copied().unwrap_or(0), 0);
+    assert_eq!(loads.get("b"), Some(&2));
+
+    drop(other_guard);
+    assert_eq!(e.balancer.segment_base_loads("group").get("b"), Some(&1));
+    drop(seg_guard);
+    assert!(e.balancer.segment_base_loads("group").is_empty(), "dropping last Segment guard removes active contribution");
+
+    // Dropping guards leaves current-epoch remembered binding on b intact.
+    let sticky = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a", "b"])).await.unwrap();
+    assert_eq!(sticky.physical_provider, "b");
+    e.balancer.settle(&sticky, None);
+}
+
+// Spec: PROTO-API-05, BAL-API-03 — seg_tokens retain only the latest adoption identity per segment and retire superseded tokens on settle.
+#[tokio::test]
+async fn seg_tokens_retire_superseded_tokens_without_accumulating() {
+    let e = env(serde_json::json!({"members": ["a", "b"]}), &[("a", Some("acct-a")), ("b", Some("acct-b"))]);
+    let inc = e.root.id();
+
+    // Repeated failed/abandoned candidates (settle(None)) never accumulate tokens for the same segment identity,
+    // and each latest settled selection still supports Segment guard adoption.
+    for i in 1..=32u32 {
+        let s = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a", "b"])).await.unwrap();
+        assert!(e.balancer.seg_token_count() <= 1, "resolve never inserts seg_tokens; at most prior retained token exists");
+        e.balancer.settle(&s, None);
+        assert_eq!(e.balancer.seg_token_count(), 1, "iteration {i}: superseded token retired at terminal settle");
+        let g = e.balancer.retain_load(&s, RouteLoadScope::Segment).expect("latest settled token supports guard adoption");
+        drop(g);
+        assert!(e.balancer.segment_base_loads("group").is_empty());
+    }
+
+    // Repeated same-epoch commits likewise keep exactly one token for the segment identity.
+    for rev in 1..=32u64 {
+        let s = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a", "b"])).await.unwrap();
+        assert_eq!(e.balancer.seg_token_count(), 1);
+        let att = e.balancer.retain_load(&s, RouteLoadScope::Attempt).unwrap();
+        e.balancer.settle(&s, Some(rev));
+        drop(att);
+        let guard = e.balancer.retain_load(&s, RouteLoadScope::Segment).expect("post-settle guard adoption succeeds");
+        drop(guard);
+        assert_eq!(e.balancer.seg_token_count(), 1);
+    }
+
+    e.balancer.session_closed_index(&SessionId::new("s"), inc);
+    assert_eq!(e.balancer.seg_token_count(), 0);
+}
+
+// Spec: PROTO-API-05, BAL-API-03 — out-of-order overlapping settles never evict committed adoption or revert attribution via stale retain.
+#[tokio::test]
+async fn overlapping_out_of_order_settles_preserve_committed_adoption_and_attribution() {
+    let e = env(serde_json::json!({"members": ["a", "b"]}), &[("a", Some("acct-a")), ("b", Some("acct-b"))]);
+    let inc = e.root.id();
+
+    let old = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a"])).await.unwrap();
+    let mut req_b = req(inc, "s", "agent", "regular", &["a", "b"]);
+    req_b.excluded_members = vec!["a".into()];
+    let new = e.balancer.resolve(&e.root, &req_b).await.unwrap();
+    assert_eq!(old.physical_provider, "a");
+    assert_eq!(new.physical_provider, "b");
+    assert_eq!(e.balancer.seg_token_count(), 0, "outstanding reservations live in reservations, not seg_tokens");
+
+    // While old is outstanding, Segment guard acquisition resolves identity from its live reservation.
+    let old_guard = e.balancer.retain_load(&old, RouteLoadScope::Segment).unwrap();
+    assert_eq!(e.balancer.active_segment_loads("group").get("a"), Some(&1));
+
+    // Commit new on b (Runtime handoff order) while old guard is still alive.
+    let att_new = e.balancer.retain_load(&new, RouteLoadScope::Attempt).unwrap();
+    e.balancer.settle(&new, Some(10));
+    let new_guard = e.balancer.retain_load(&new, RouteLoadScope::Segment).unwrap();
+    drop(att_new);
+    assert_eq!(e.balancer.active_segment_loads("group").get("b"), Some(&1), "rebound identity counts once on b even with both guards alive");
+    drop(old_guard);
+    assert_eq!(e.balancer.active_segment_loads("group").get("b"), Some(&1));
+    assert_eq!(e.balancer.active_segment_loads("group").get("a").copied().unwrap_or(0), 0);
+
+    // A still-outstanding stale selection retains Segment guard: must NOT move active attribution back to a.
+    let stale_retain = e.balancer.retain_load(&old, RouteLoadScope::Segment).unwrap();
+    assert_eq!(e.balancer.active_segment_loads("group").get("b"), Some(&1));
+    assert_eq!(e.balancer.active_segment_loads("group").get("a").copied().unwrap_or(0), 0);
+    drop(stale_retain);
+
+    // Late failed settle(None) from old candidate must NOT evict new's committed adoption token.
+    e.balancer.settle(&old, None);
+    assert_eq!(e.balancer.seg_token_count(), 1);
+    drop(new_guard);
+    assert!(e.balancer.active_segment_loads("group").is_empty());
+    let re_adopted = e.balancer.retain_load(&new, RouteLoadScope::Segment).expect("committed adoption token survives late settle(None)");
+    assert_eq!(e.balancer.active_segment_loads("group").get("b"), Some(&1));
+    drop(re_adopted);
+
+    // Stale lower-revision commit from another outstanding candidate likewise leaves token and attribution alone.
+    let stale_commit = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a"])).await.unwrap();
+    e.balancer.settle(&stale_commit, Some(5));
+    assert_eq!(e.balancer.seg_token_count(), 1);
+    assert!(e.balancer.active_segment_loads("group").is_empty());
+    assert!(e.balancer.retain_load(&new, RouteLoadScope::Segment).is_some());
+    let sticky = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a", "b"])).await.unwrap();
+    assert_eq!(sticky.physical_provider, "b");
+    e.balancer.settle(&sticky, None);
+}
+
+// Spec: PROTO-API-05, BAL-API-03 — retired-epoch tokens/load never resurrect; zero-count attribution restores committed member.
+#[tokio::test]
+async fn stale_epoch_settle_and_retain_never_resurrect_tokens_or_load() {
+    let e = env(serde_json::json!({"members": ["a", "b"]}), &[("a", Some("acct-a")), ("b", Some("acct-b"))]);
+    let inc = e.root.id();
+
+    let initial = e.balancer.resolve(&e.root, &req(inc, "s", "agent", "regular", &["a"])).await.unwrap();
+    e.balancer.settle(&initial, Some(1));
+    assert_eq!(e.balancer.seg_token_count(), 1);
+    // Old-epoch outstanding candidate left unsettled across epoch advance.
+    let mut b_req = req(inc, "s", "agent", "regular", &["a", "b"]);
+    b_req.excluded_members = vec!["a".into()];
+    let old_pending = e.balancer.resolve(&e.root, &b_req).await.unwrap();
+    assert_eq!(old_pending.physical_provider, "b");
+
+    let mut epoch1_req = b_req.clone();
+    epoch1_req.segment_epoch = 1;
+    let current = e.balancer.resolve(&e.root, &epoch1_req).await.unwrap();
+    e.balancer.settle(&current, Some(2));
+    assert_eq!(e.balancer.seg_token_count(), 1, "epoch advance retired epoch-0 tokens");
+
+    // Late settle (both None and stale Some) of retired-epoch reservation must not re-insert cleaned tokens.
+    e.balancer.settle(&old_pending, None);
+    assert_eq!(e.balancer.seg_token_count(), 1);
+    assert!(e.balancer.retain_load(&old_pending, RouteLoadScope::Segment).is_none());
+
+    // Old-epoch reservation still outstanding cannot retain Segment load via reservation lookup either.
+    let mut old_epoch_req = req(inc, "s", "agent", "regular", &["a"]);
+    old_epoch_req.segment_epoch = 0;
+    let old_again = e.balancer.resolve(&e.root, &old_epoch_req).await.unwrap();
+    assert!(e.balancer.retain_load(&old_again, RouteLoadScope::Segment).is_none());
+    assert!(e.balancer.active_segment_loads("group").is_empty());
+    e.balancer.settle(&old_again, Some(999));
+    assert_eq!(e.balancer.seg_token_count(), 1);
+
+    // Current-epoch non-binding selection with zero live guards restores active attribution to committed member b.
+    let mut alt_req = req(inc, "s", "agent", "regular", &["a"]);
+    alt_req.segment_epoch = 1;
+    let alt_a = e.balancer.resolve(&e.root, &alt_req).await.unwrap();
+    assert_eq!(alt_a.physical_provider, "a");
+    let g = e.balancer.retain_load(&alt_a, RouteLoadScope::Segment).unwrap();
+    assert_eq!(e.balancer.active_segment_loads("group").get("b"), Some(&1), "zero-count restore uses committed binding member, not old selection member");
+    assert_eq!(e.balancer.active_segment_loads("group").get("a").copied().unwrap_or(0), 0);
+    drop(g);
+    assert!(e.balancer.active_segment_loads("group").is_empty());
+    e.balancer.settle(&alt_a, None);
+}
