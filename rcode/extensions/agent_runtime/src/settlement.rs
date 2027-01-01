@@ -14,7 +14,7 @@ use rcode_protocol::{
     keys, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, BgTaskAck, BgTaskFuture,
     DialogMessage, OperationMessage, Role, SessionLease, ToolCallRequest, ToolCallResult,
     ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, TurnCompletionStatus,
-    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
+    WorkspacePolicy, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -2111,6 +2111,12 @@ async fn drive_entry(
                             .get_inherited(&keys::TOOL_HANDOFF_RECEIPT)
                             .ok()
                             .flatten();
+                        let max_output_chars = entry
+                            .scope
+                            .get_inherited::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                            .ok()
+                            .flatten()
+                            .map(|policy| policy.max_output_chars);
                         let mut failure = None;
                         for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
                             let ack = background_ack(entry, owner);
@@ -2149,6 +2155,17 @@ async fn drive_entry(
                                 .and_then(|receipt| receipt.outcome(&call.id))
                             {
                                 if result.call_id == call.id && result.name == call.name {
+                                    let mut result = result;
+                                    // Enforce the captured output ceiling when persisting a
+                                    // harvested receipt; already-bounded outputs never re-clip.
+                                    if let Some(max_output_chars) = max_output_chars {
+                                        if let Some((boundary, _)) =
+                                            result.output.char_indices().nth(max_output_chars)
+                                        {
+                                            result.output.truncate(boundary);
+                                            result.truncated = true;
+                                        }
+                                    }
                                     let (write, sealed) = build_handoff_result_write(
                                         entry,
                                         owner,
@@ -4723,6 +4740,56 @@ mod tests {
         drive_entry(&entry, true, true).await.expect("idempotent");
         assert_eq!(lease.messages().len(), 2);
         assert!(receiver.recv().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_settlement_caps_harvested_receipt_output_to_captured_policy() {
+        let (entry, _metrics, lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        entry.scope.set_local(
+            &keys::WORKSPACE_POLICY,
+            WorkspacePolicy {
+                ancestor_roots: Vec::<std::path::PathBuf>::new().into(),
+                base_directory: None,
+                workspace_root: std::path::PathBuf::from("/tmp"),
+                default_timeout_ms: 1_000,
+                max_output_chars: 100,
+                shell: rcode_protocol::ShellPolicy::default(),
+                files: rcode_protocol::FilePolicy::default(),
+                virtual_files: Default::default(),
+            },
+        );
+        let receipt = rcode_protocol::ToolHandoffReceipt::new();
+        entry
+            .scope
+            .set_local(&keys::TOOL_HANDOFF_RECEIPT, receipt.clone());
+        let raw_output = "é😀".repeat(300);
+        assert!(receipt.try_settle(ToolCallResult {
+            call_id: "first-call".to_string(),
+            name: "tool".to_string(),
+            output: raw_output.clone(),
+            is_error: true,
+            truncated: false,
+            images: Vec::new(),
+        }));
+
+        drive_entry(&entry, true, true)
+            .await
+            .expect("settle interrupted batch");
+
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content.chars().count(), 100);
+        assert_eq!(messages[0].content, raw_output[..messages[0].content.len()]);
+        assert_eq!(
+            messages[0].extra.get(TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(true)),
+            "capping persisted receipt output preserves raw error classification"
+        );
+        // The shared one-shot receipt itself is not rewritten by persistence.
+        assert_eq!(
+            receipt.outcome("first-call").expect("receipt kept").output,
+            raw_output
+        );
     }
 
     #[tokio::test]

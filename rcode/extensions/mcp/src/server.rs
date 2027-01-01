@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_BACKOFF_SECS: u64 = 30;
-const DATASTORE_POLL_SECS: u64 = 5;
 
 pub struct McpSupervisor {
     shared: Arc<McpShared>,
@@ -24,6 +23,14 @@ pub struct McpSupervisor {
     stop_tx: tokio::sync::watch::Sender<bool>,
     done_tx: tokio::sync::watch::Sender<bool>,
     coordinator: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    drain_lock: tokio::sync::Mutex<()>,
+    cleanups: std::sync::Mutex<CleanupTasks>,
+}
+
+#[derive(Default)]
+struct CleanupTasks {
+    draining: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 struct DoneGuard(tokio::sync::watch::Sender<bool>);
@@ -81,6 +88,8 @@ impl McpSupervisor {
             stop_tx,
             done_tx,
             coordinator: tokio::sync::Mutex::new(None),
+            drain_lock: tokio::sync::Mutex::new(()),
+            cleanups: std::sync::Mutex::new(CleanupTasks::default()),
         })
     }
 
@@ -93,15 +102,17 @@ impl McpSupervisor {
     pub fn local_disable_first(&self, server_id: &str) {
         if let Some(conn) = self.shared.local_disable_first(server_id) {
             self.discovery.clear_server(server_id);
-            if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::spawn(async move {
-                    conn.close().await;
-                });
+            let mut cleanups = self.cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !cleanups.draining {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    cleanups.handles.push(runtime.spawn(async move {
+                        conn.close().await;
+                    }));
+                }
             }
         } else {
             self.discovery.clear_server(server_id);
         }
-        self.wake_reconcile();
     }
 
     pub async fn run(&self, scope: Scope) -> CoreResult<()> {
@@ -156,11 +167,29 @@ impl McpSupervisor {
     }
 
     pub async fn drain_producers(&self) {
+        let _drain = self.drain_lock.lock().await;
         self.shared.set_stop_ingress();
         let _ = self.stop_tx.send(true);
+        self.wake_reconcile();
         let handle = self.coordinator.lock().await.take();
         if let Some(handle) = handle {
             let _ = handle.await;
+        }
+        {
+            let mut cleanups = self.cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            cleanups.draining = true;
+        }
+        loop {
+            let handles = {
+                let mut cleanups = self.cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut cleanups.handles)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
         }
         for conn in self.shared.take_all_live_connections() {
             conn.close().await;
@@ -183,13 +212,52 @@ impl McpSupervisor {
     }
 }
 
+type WorkerEntry = (CancellationToken, tokio::task::JoinHandle<()>);
+
+async fn reconcile_coordinator_workers(
+    shared: &Arc<McpShared>,
+    discovery: &Arc<Discovery>,
+    scope: &Scope,
+    stop_rx: &tokio::sync::watch::Receiver<bool>,
+    workers: &mut BTreeMap<String, WorkerEntry>,
+    desired_ids: &std::collections::BTreeSet<String>,
+) {
+    let stale: Vec<String> = workers
+        .iter()
+        .filter(|(id, (_, handle))| !desired_ids.contains(*id) || handle.is_finished())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in stale {
+        if let Some((token, handle)) = workers.remove(&id) {
+            token.cancel();
+            let _ = handle.await;
+        }
+        discovery.clear_server(&id);
+    }
+    for id in desired_ids {
+        if workers.contains_key(id) {
+            continue;
+        }
+        let worker_token = CancellationToken::new();
+        let handle = tokio::spawn(run_server_worker(
+            Arc::clone(shared),
+            Arc::clone(discovery),
+            id.clone(),
+            scope.clone(),
+            worker_token.clone(),
+            stop_rx.clone(),
+        ));
+        workers.insert(id.clone(), (worker_token, handle));
+    }
+}
+
 async fn run_coordinator(
     shared: Arc<McpShared>,
     discovery: Arc<Discovery>,
     scope: Scope,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut workers: BTreeMap<String, (CancellationToken, tokio::task::JoinHandle<()>)> = BTreeMap::new();
+    let mut workers: BTreeMap<String, WorkerEntry> = BTreeMap::new();
     let mut wake_rx = shared.subscribe_wake();
     loop {
         if *stop_rx.borrow() || shared.is_stop_ingress() || scope.cancellation().is_cancelled() {
@@ -198,37 +266,15 @@ async fn run_coordinator(
         let (_, config) = shared.config_snapshot();
         let desired_ids: std::collections::BTreeSet<String> =
             config.servers.keys().map(|id| id.as_str().to_string()).collect();
-        let removed: Vec<String> = workers
-            .keys()
-            .filter(|id| !desired_ids.contains(*id))
-            .cloned()
-            .collect();
-        for id in removed {
-            if let Some((token, handle)) = workers.remove(&id) {
-                token.cancel();
-                let _ = handle.await;
-            }
-            discovery.clear_server(&id);
-        }
-        for id in desired_ids {
-            if workers.contains_key(&id) {
-                continue;
-            }
-            let worker_token = CancellationToken::new();
-            let worker_scope = scope.clone();
-            let worker_shared = Arc::clone(&shared);
-            let worker_discovery = Arc::clone(&discovery);
-            let worker_stop_rx = stop_rx.clone();
-            let handle = tokio::spawn(run_server_worker(
-                worker_shared,
-                worker_discovery,
-                id.clone(),
-                worker_scope,
-                worker_token.clone(),
-                worker_stop_rx,
-            ));
-            workers.insert(id, (worker_token, handle));
-        }
+        reconcile_coordinator_workers(
+            &shared,
+            &discovery,
+            &scope,
+            stop_rx,
+            &mut workers,
+            &desired_ids,
+        )
+        .await;
 
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -242,7 +288,6 @@ async fn run_coordinator(
                 }
             }
             _ = scope.cancellation().cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(DATASTORE_POLL_SECS)) => {}
         }
     }
 
@@ -266,8 +311,19 @@ async fn reconcile_datastore_entry(
     shared: &Arc<McpShared>,
     scope: &Scope,
     server_id: &str,
-    digest: &str,
 ) {
+    if shared.is_stop_ingress() {
+        return;
+    }
+    let sequence = shared.server_operation_sequence(server_id);
+    let _operation = sequence.lock().await;
+    if shared.is_stop_ingress() {
+        return;
+    }
+    // Capture epoch and identity after acquiring the sequence, immediately before the read.
+    let Some(digest) = shared.server_identity_digest(server_id) else {
+        return;
+    };
     let epoch = shared.server_fence_epoch(server_id);
     let Some(store) = scope.service::<dyn DataStore>() else {
         return;
@@ -277,7 +333,7 @@ async fn reconcile_datastore_entry(
     }
     let ns = enable_namespace();
     match store.get(DataScope::Local, &ns, server_id).await {
-        Ok(Some(entry)) => match classify_record(&entry.value, digest) {
+        Ok(Some(entry)) => match classify_record(&entry.value, &digest) {
             DataStoreRecordState::Enabled(record_digest) => {
                 shared.apply_verified_datastore_state(
                     server_id,
@@ -359,16 +415,18 @@ async fn run_server_worker(
         }
 
         // 1. Reconcile verified DataStore opt-in record for current config identity.
-        let Some(current_digest) = shared.server_identity_digest(&server_id) else {
-            discovery.clear_server(&server_id);
-            break;
-        };
-        if !shared.is_stop_ingress() {
-            reconcile_datastore_entry(&shared, &scope, &server_id, &current_digest).await;
+        // The coordinator alone removes/replaces workers; a transient remove+readd that
+        // coalesces before coordinator observation must not strand a finished worker handle.
+        let configured_digest = shared.server_identity_digest(&server_id);
+        if configured_digest.is_some() && !shared.is_stop_ingress() {
+            reconcile_datastore_entry(&shared, &scope, &server_id).await;
         }
 
-        // 2. Disabled/fenced servers clear any published map and wait for verified wake.
-        if !shared.is_server_enabled(&server_id) || shared.is_stop_ingress() {
+        // 2. Unconfigured/disabled/fenced servers clear published state and wait for wake.
+        if configured_digest.is_none()
+            || !shared.is_server_enabled(&server_id)
+            || shared.is_stop_ingress()
+        {
             if !unpublished_once || shared.current_connection(&server_id).is_some() {
                 discovery.clear_server(&server_id);
                 unpublished_once = true;
@@ -382,7 +440,6 @@ async fn run_server_worker(
                 changed = wake_rx.changed() => {
                     if changed.is_err() { break 'worker; }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(DATASTORE_POLL_SECS)) => {}
             }
             continue 'worker;
         }
@@ -435,6 +492,7 @@ async fn run_server_worker(
                         attempt_cancel.cancel();
                         break 'worker;
                     }
+                    reconcile_datastore_entry(&shared, &scope, &server_id).await;
                     if session_stale(&shared, &server_id, connection_epoch, &digest) {
                         attempt_cancel.cancel();
                         continue 'worker;
@@ -459,9 +517,14 @@ async fn run_server_worker(
         ) {
             attempt_cancel.cancel();
             shared.remove_live_connection(&server_id, generation, attempt_id);
-            let _ = tokio::time::timeout(Duration::from_secs(5), conn.close()).await;
+            conn.close().await;
             continue 'worker;
         }
+
+        // Subscribe and mark the pre-discovery baseline BEFORE the first tools/list so a
+        // list_changed emitted before/during that list remains pending for the session loop.
+        let mut list_rx = conn.subscribe_list_changed();
+        let _ = list_rx.borrow_and_update();
 
         let published = tokio::select! {
             result = discovery.discover_and_publish(&server_id, &digest, generation, attempt_id, conn.as_ref(), attempt_cancel.clone()) => result.ok().unwrap_or(false),
@@ -474,7 +537,7 @@ async fn run_server_worker(
             attempt_cancel.cancel();
             shared.remove_live_connection(&server_id, generation, attempt_id);
             discovery.clear_server(&server_id);
-            let _ = tokio::time::timeout(Duration::from_secs(10), conn.close()).await;
+            conn.close().await;
             if worker_cancel.is_cancelled() || *stop_rx.borrow() || shared.is_stop_ingress() {
                 break 'worker;
             }
@@ -488,7 +551,6 @@ async fn run_server_worker(
 
         backoff_secs = 1;
         let mut closed_rx = conn.subscribe_closed();
-        let mut list_rx = conn.subscribe_list_changed();
         let mut clean_restart = false;
 
         'session: loop {
@@ -527,6 +589,11 @@ async fn run_server_worker(
                     if changed.is_err() {
                         break 'session;
                     }
+                    if session_stale(&shared, &server_id, connection_epoch, &digest) {
+                        clean_restart = true;
+                        break 'session;
+                    }
+                    reconcile_datastore_entry(&shared, &scope, &server_id).await;
                     if session_stale(&shared, &server_id, connection_epoch, &digest) {
                         clean_restart = true;
                         break 'session;
@@ -586,7 +653,7 @@ async fn run_server_worker(
         attempt_cancel.cancel();
         shared.remove_live_connection(&server_id, generation, attempt_id);
         discovery.clear_server(&server_id);
-        let _ = tokio::time::timeout(Duration::from_secs(15), conn.close()).await;
+        conn.close().await;
 
         if worker_cancel.is_cancelled() || *stop_rx.borrow() || shared.is_stop_ingress() || scope.cancellation().is_cancelled() {
             break 'worker;
@@ -602,8 +669,370 @@ async fn run_server_worker(
     // Worker exit cleanup (disable/removal/quiesce): clear published map and close any held slot.
     if let Some(conn) = shared.take_live_connection(&server_id) {
         discovery.clear_server(&server_id);
-        let _ = tokio::time::timeout(Duration::from_secs(10), conn.close()).await;
+        conn.close().await;
     } else {
         discovery.clear_server(&server_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::McpCommand;
+    use crate::config::{parse_mcp_config, McpConfig};
+    use crate::state::enable_value;
+    use rcode_core::{ConfigDocument, ConfigResolutionContext, CoreError};
+    use rcode_protocol::{
+        CommandContext, CommandInvocation, DataApplied, DataCommit, DataEntry, DataNamespace,
+        DataMutationOutcome, DeferredToolSet, SessionDataAccess, SessionDataCapability, SessionId,
+        SharedCommand, ToolRegistry,
+    };
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct SnapshotStore {
+        entries: Mutex<HashMap<String, (serde_json::Value, u64)>>,
+        block_next_get: AtomicBool,
+        get_count: std::sync::atomic::AtomicUsize,
+        get_started: tokio::sync::Notify,
+        release_get: tokio::sync::Notify,
+    }
+
+    fn out_err() -> CoreError {
+        CoreError::External { extension: "mock".to_string(), message: "unused".to_string() }
+    }
+
+    #[async_trait::async_trait]
+    impl DataStore for SnapshotStore {
+        fn data_root(&self) -> CoreResult<rcode_protocol::DataRoot> {
+            rcode_protocol::DataRoot::new(PathBuf::from("/tmp/rcode-mcp-worker-test"))
+        }
+
+        async fn extension_dir(&self, _scope: DataScope, _extension: &str) -> CoreResult<PathBuf> {
+            Err(out_err())
+        }
+
+        async fn get(&self, _scope: DataScope, _namespace: &DataNamespace, key: &str) -> CoreResult<Option<DataEntry>> {
+            self.get_count.fetch_add(1, Ordering::SeqCst);
+            let snapshot = self.entries.lock().unwrap().get(key).map(|(value, revision)| DataEntry {
+                value: value.clone(),
+                revision: *revision,
+            });
+            if self.block_next_get.swap(false, Ordering::SeqCst) {
+                self.get_started.notify_one();
+                self.release_get.notified().await;
+            }
+            Ok(snapshot)
+        }
+
+        async fn contains(&self, _scope: DataScope, _namespace: &DataNamespace, key: &str) -> CoreResult<bool> {
+            Ok(self.entries.lock().unwrap().contains_key(key))
+        }
+
+        async fn keys(&self, _scope: DataScope, _namespace: &DataNamespace) -> CoreResult<Vec<String>> {
+            Ok(self.entries.lock().unwrap().keys().cloned().collect())
+        }
+
+        async fn set(&self, _scope: DataScope, _namespace: &DataNamespace, key: &str, expectation: DataExpectation, value: serde_json::Value) -> CoreResult<DataMutationOutcome> {
+            let mut entries = self.entries.lock().unwrap();
+            let prior = entries.get(key).cloned();
+            let conflict = match expectation {
+                DataExpectation::Absent => prior.is_some(),
+                DataExpectation::Revision(expected) => prior.as_ref().map(|(_, rev)| *rev) != Some(expected),
+                DataExpectation::Any => false,
+            };
+            if conflict {
+                return Ok(DataMutationOutcome::Conflict {
+                    current: prior.map(|(value, revision)| DataEntry { value, revision }),
+                });
+            }
+            let revision = prior.as_ref().map(|(_, rev)| rev + 1).unwrap_or(1);
+            entries.insert(key.to_string(), (value.clone(), revision));
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Set(DataEntry { value, revision }),
+            }))
+        }
+
+        async fn remove(&self, _scope: DataScope, _namespace: &DataNamespace, key: &str, _expectation: DataExpectation) -> CoreResult<DataMutationOutcome> {
+            if self.entries.lock().unwrap().remove(key).is_some() {
+                Ok(DataMutationOutcome::Applied(DataCommit { applied: DataApplied::Removed }))
+            } else {
+                Ok(DataMutationOutcome::Unchanged)
+            }
+        }
+
+        async fn clear(&self, _scope: DataScope, _namespace: &DataNamespace) -> CoreResult<DataMutationOutcome> {
+            self.entries.lock().unwrap().clear();
+            Ok(DataMutationOutcome::Applied(DataCommit { applied: DataApplied::Cleared { removed: 0 } }))
+        }
+
+        fn current_session_data(&self, _scope: &Scope) -> CoreResult<Arc<dyn SessionDataCapability>> {
+            Err(out_err())
+        }
+
+        async fn open_session_data(&self, _scope: &Scope, _session_id: &SessionId) -> CoreResult<Box<dyn SessionDataAccess>> {
+            Err(out_err())
+        }
+    }
+
+    fn harness(store: Arc<SnapshotStore>) -> (Scope, Arc<McpShared>, Arc<McpSupervisor>) {
+        let document: ConfigDocument = serde_json::json!({
+            "mcp": {"servers": {"srv": {"transport": "stdio", "command": "srv-bin"}}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let config: McpConfig = parse_mcp_config(&document, &ConfigResolutionContext::new(None), None).unwrap();
+        let scope = Scope::new_root(document);
+        scope.register_service::<dyn DataStore>(store).unwrap();
+        let shared = Arc::new(McpShared::new(config, 1));
+        let discovery = Discovery::new(
+            Arc::clone(&shared),
+            DeferredToolSet::new(),
+            Arc::new(ToolRegistry::new()),
+            scope.clone(),
+        );
+        let supervisor = McpSupervisor::new(Arc::clone(&shared), discovery);
+        (scope, shared, supervisor)
+    }
+
+    #[tokio::test]
+    async fn pre_enable_absent_observation_cannot_overwrite_newer_enable() {
+        let store = Arc::new(SnapshotStore::default());
+        store.block_next_get.store(true, Ordering::SeqCst);
+        let (scope, shared, supervisor) = harness(Arc::clone(&store));
+        let reconcile = tokio::spawn({
+            let scope = scope.clone();
+            let shared = Arc::clone(&shared);
+            async move { reconcile_datastore_entry(&shared, &scope, "srv").await }
+        });
+        store.get_started.notified().await;
+
+        let command = Arc::new(McpCommand::new(Arc::clone(&shared), Arc::clone(&supervisor)));
+        let enable = tokio::spawn({
+            let scope = scope.clone();
+            async move {
+                let invocation = CommandInvocation {
+                    command_name: "/mcp".to_string(),
+                    arguments: vec![
+                        rcode_protocol::CommandArgument { name: "action".into(), value: "enable".into(), raw_span: rcode_protocol::CommandByteSpan { start: 0, end: 0 } },
+                        rcode_protocol::CommandArgument { name: "id".into(), value: "srv".into(), raw_span: rcode_protocol::CommandByteSpan { start: 0, end: 0 } },
+                    ],
+                    options: Vec::new(),
+                };
+                command.execute(&scope, None, &CommandContext::default(), &invocation).await.unwrap()
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!enable.is_finished(), "enable CAS waits for in-flight worker observation sequence");
+        store.release_get.notify_one();
+        reconcile.await.unwrap();
+        let enabled = enable.await.unwrap();
+        assert!(!enabled.is_error, "{}", enabled.content);
+        assert!(shared.is_server_enabled("srv"));
+        let entry = store.entries.lock().unwrap().get("srv").cloned().unwrap();
+        assert_eq!(entry.0, enable_value(&shared.server_identity_digest("srv").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn drain_producers_joins_tracked_cleanup_futures() {
+        let (_scope, _shared, supervisor) = harness(Arc::new(SnapshotStore::default()));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let release = Arc::clone(&release);
+            let finished = Arc::clone(&finished);
+            async move {
+                release.notified().await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        });
+        supervisor.cleanups.lock().unwrap().handles.push(task);
+
+        let drain = tokio::spawn({
+            let supervisor = Arc::clone(&supervisor);
+            async move { supervisor.drain_producers().await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!drain.is_finished(), "DrainProducers must wait for tracked cleanup");
+        assert!(!finished.load(Ordering::SeqCst));
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), drain).await.expect("drain completed").unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(supervisor.cleanups.lock().unwrap().handles.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn worker_list_changed_helper_process_entry() {
+        use std::io::{BufRead, Write};
+        if std::env::var_os("RCODE_MCP_WORKER_LIST_HELPER").is_none() {
+            return;
+        }
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        let mut list_calls = 0usize;
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            match msg.get("method").and_then(serde_json::Value::as_str).unwrap_or("") {
+                "initialize" => {
+                    let response = serde_json::json!({
+                        "jsonrpc":"2.0", "id":msg["id"],
+                        "result":{"protocolVersion":"2025-11-25","capabilities":{}}
+                    });
+                    writeln!(stdout, "{response}").unwrap();
+                    stdout.flush().unwrap();
+                }
+                "tools/list" => {
+                    list_calls += 1;
+                    let tool_name = if list_calls == 1 { "initial_tool" } else { "refreshed_tool" };
+                    if list_calls == 1 {
+                        // Delivered before the first list response on the same stdio stream.
+                        let notification = serde_json::json!({
+                            "jsonrpc":"2.0", "method":"notifications/tools/list_changed"
+                        });
+                        writeln!(stdout, "{notification}").unwrap();
+                        stdout.flush().unwrap();
+                    }
+                    let response = serde_json::json!({
+                        "jsonrpc":"2.0", "id":msg["id"],
+                        "result":{"tools":[{"name":tool_name,"inputSchema":{"type":"object","properties":{}}}]}
+                    });
+                    writeln!(stdout, "{response}").unwrap();
+                    stdout.flush().unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_changed_during_initial_discovery_triggers_refresh() {
+        let exe = std::env::current_exe().unwrap();
+        let document: ConfigDocument = serde_json::json!({
+            "mcp": {"servers": {"srv": {
+                "transport": "stdio",
+                "command": exe.to_string_lossy(),
+                "args": ["--exact", "server::tests::worker_list_changed_helper_process_entry", "--nocapture", "--ignored"],
+                "env": {"RCODE_MCP_WORKER_LIST_HELPER": "1"},
+                "protocol_version": "2025-11-25",
+                "timeout_ms": 5000
+            }}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let config = parse_mcp_config(&document, &ConfigResolutionContext::new(None), None).unwrap();
+        let scope = Scope::new_root(document);
+        let store = Arc::new(SnapshotStore::default());
+        scope.register_service::<dyn DataStore>(store.clone()).unwrap();
+        let shared = Arc::new(McpShared::new(config, 1));
+        let digest = shared.server_identity_digest("srv").unwrap();
+        store.entries.lock().unwrap().insert("srv".to_string(), (enable_value(&digest), 1));
+        let discovery = Arc::new(Discovery::new(
+            Arc::clone(&shared),
+            DeferredToolSet::new(),
+            Arc::new(ToolRegistry::new()),
+            scope.clone(),
+        ));
+        let worker_cancel = CancellationToken::new();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(run_server_worker(
+            Arc::clone(&shared),
+            Arc::clone(&discovery),
+            "srv".to_string(),
+            scope,
+            worker_cancel.clone(),
+            stop_rx,
+        ));
+
+        let saw_refresh = tokio::time::timeout(Duration::from_secs(5), async {
+            while discovery.find_server_tool("srv", "refreshed_tool").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+
+        worker_cancel.cancel();
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+        assert!(saw_refresh, "list_changed delivered before initial tools/list response must not be swallowed");
+    }
+
+    #[tokio::test]
+    async fn transient_remove_readd_does_not_strand_worker_or_coordinator_handle() {
+        let store = Arc::new(SnapshotStore::default());
+        let (scope, shared, supervisor) = harness(Arc::clone(&store));
+        let original_config = shared.config_snapshot().1.as_ref().clone();
+        let worker_cancel = CancellationToken::new();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(run_server_worker(
+            Arc::clone(&shared),
+            Arc::clone(&supervisor.discovery),
+            "srv".to_string(),
+            scope.clone(),
+            worker_cancel.clone(),
+            stop_rx.clone(),
+        ));
+        while store.get_count.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(shared.apply_config(McpConfig::default()));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!worker.is_finished(), "worker must leave config removal to coordinator");
+        assert!(shared.apply_config(original_config));
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished());
+        worker_cancel.cancel();
+        let _ = stop_tx.send(true);
+        let _ = worker.await;
+
+        let dead_handle = tokio::spawn(async {});
+        while !dead_handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut workers = BTreeMap::from([(
+            "srv".to_string(),
+            (CancellationToken::new(), dead_handle),
+        )]);
+        let mut desired: std::collections::BTreeSet<String> =
+            ["srv".to_string()].into_iter().collect();
+        let (coord_stop_tx, coord_stop_rx) = tokio::sync::watch::channel(false);
+        reconcile_coordinator_workers(
+            &shared,
+            &supervisor.discovery,
+            &scope,
+            &coord_stop_rx,
+            &mut workers,
+            &desired,
+        )
+        .await;
+        tokio::task::yield_now().await;
+        assert!(!workers.get("srv").unwrap().1.is_finished(), "coordinator replaces a finished worker for a still-desired id");
+        desired.clear();
+        reconcile_coordinator_workers(
+            &shared,
+            &supervisor.discovery,
+            &scope,
+            &coord_stop_rx,
+            &mut workers,
+            &desired,
+        )
+        .await;
+        assert!(workers.is_empty());
+        let _ = coord_stop_tx.send(true);
     }
 }

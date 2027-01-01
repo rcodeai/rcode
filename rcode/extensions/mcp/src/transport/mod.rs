@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 pub(crate) const MAX_FRAME_BYTES: usize = 8_388_608;
 pub(crate) const PROTOCOL_2025: &str = "2025-11-25";
@@ -543,11 +544,19 @@ enum ConnectionInner {
     Http(http::HttpTransport),
 }
 
+/// Shared once-only close operation. An independent supervised task owns the
+/// connection inner and runs teardown to completion; the retained `JoinHandle`
+/// tracks its lifetime and every `close` caller only awaits `done_rx`.
+struct CloseShared {
+    done_rx: watch::Receiver<bool>,
+    _task: JoinHandle<()>,
+}
+
 /// Live client connection for one MCP server attempt `(config_generation, attempt_id)`.
 ///
 /// Spec: MCP-API-02, MCP-API-05, MCP-INV-03, MCP-INV-06..08
 pub struct McpConnection {
-    inner: ConnectionInner,
+    inner: Arc<ConnectionInner>,
     permit_token: Arc<()>,
     revision: Revision,
     config_generation: u64,
@@ -558,6 +567,7 @@ pub struct McpConnection {
     teardown: CancellationToken,
     closed: Arc<AtomicBool>,
     closed_tx: watch::Sender<bool>,
+    close_done: Mutex<Option<Arc<CloseShared>>>,
 }
 
 impl fmt::Debug for McpConnection {
@@ -612,7 +622,7 @@ impl McpConnection {
                     teardown.clone(),
                 )
                 .map_err(|_| TransportError::Closed)?;
-                let inner = ConnectionInner::Stdio(transport);
+                let inner = Arc::new(ConnectionInner::Stdio(transport));
                 if revision == Revision::R2025 {
                     run_handshake(&inner, &cancel).await?;
                 }
@@ -628,6 +638,7 @@ impl McpConnection {
                     teardown,
                     closed,
                     closed_tx,
+                    close_done: Mutex::new(None),
                 }))
             }
             TransportConfig::Http(http_cfg) => {
@@ -640,11 +651,11 @@ impl McpConnection {
                 )
                 .await?;
                 let credential_digest = transport.credential_digest();
-                let inner = ConnectionInner::Http(transport);
+                let inner = Arc::new(ConnectionInner::Http(transport));
                 if revision == Revision::R2025 {
                     run_handshake(&inner, &cancel).await?;
                 }
-                if let ConnectionInner::Http(http) = &inner {
+                if let ConnectionInner::Http(http) = inner.as_ref() {
                     http.start_background_streams();
                 }
                 Ok(Arc::new(Self {
@@ -659,6 +670,7 @@ impl McpConnection {
                     teardown,
                     closed,
                     closed_tx,
+                    close_done: Mutex::new(None),
                 }))
             }
         }
@@ -677,7 +689,7 @@ impl McpConnection {
     }
 
     pub fn session_id(&self) -> Option<String> {
-        match &self.inner {
+        match self.inner.as_ref() {
             ConnectionInner::Stdio(_) => None,
             ConnectionInner::Http(http) => http.session_id(),
         }
@@ -719,7 +731,7 @@ impl McpConnection {
         if cancel.is_cancelled() || self.teardown.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
-        let result = match &self.inner {
+        let result = match self.inner.as_ref() {
             ConnectionInner::Stdio(s) => {
                 s.exchange(method, None, params, false, &cancel, noop_guard).await
             }
@@ -753,7 +765,7 @@ impl McpConnection {
             return Err(pre_handoff());
         }
         let deadline = deadline_after_ms(self.timeout_ms);
-        let inner = match &self.inner {
+        let inner = match self.inner.as_ref() {
             ConnectionInner::Stdio(s) => match s.reserve(cancel, deadline).await {
                 Ok(reservation) => SendPermitInner::Stdio(reservation),
                 Err(_) => return Err(pre_handoff()),
@@ -809,7 +821,7 @@ impl McpConnection {
         if tokio::time::Instant::now() >= deadline {
             return Err(pre_handoff_err);
         }
-        let result = match (&self.inner, permit.inner) {
+        let result = match (self.inner.as_ref(), permit.inner) {
             (ConnectionInner::Stdio(s), SendPermitInner::Stdio(reservation)) => {
                 s.call_tool_reserved(reservation, params, &cancel, deadline, pre_handoff)
                     .await
@@ -855,24 +867,51 @@ impl McpConnection {
             .await
     }
 
-    /// Bounded, idempotent teardown. Cancels in-flight RPCs and streams first;
-    /// `2025-11-25` HTTP best-effort `DELETE` only when the server issued a
-    /// session id; stdio child kill + `wait` reaping. `2026-07-28` never sends
-    /// `GET` or `DELETE`.
+    /// Bounded, idempotent teardown sharing one completion across callers.
+    /// The first caller performs teardown; concurrent callers await that same
+    /// cleanup's completion rather than returning on the closing flag. Cancels
+    /// in-flight RPCs and streams first; `2025-11-25` HTTP best-effort `DELETE`
+    /// only when the server issued a session id; stdio child kill + `wait`
+    /// reaping. `2026-07-28` never sends `GET` or `DELETE`.
     ///
     /// Spec: MCP-API-02, MCP-EXC-02
     pub async fn close(&self) {
-        let already_closed = self.closed.swap(true, Ordering::SeqCst);
-        let _ = self.closed_tx.send(true);
-        self.teardown.cancel();
-        match &self.inner {
-            // Stdio teardown is idempotent and always reaps/aborts, including
-            // after reader EOF or an uncertain write poisoned the connection.
-            ConnectionInner::Stdio(s) => s.close().await,
-            ConnectionInner::Http(h) => {
-                if !already_closed {
-                    h.close().await;
+        let shared = {
+            let mut slot = lock_std(&self.close_done);
+            match slot.as_ref() {
+                Some(shared) => shared.clone(),
+                None => {
+                    let (done_tx, done_rx) = watch::channel(false);
+                    let inner = self.inner.clone();
+                    let teardown = self.teardown.clone();
+                    let closed = self.closed.clone();
+                    let closed_tx = self.closed_tx.clone();
+                    // Independent task owns cleanup: dropping any caller's
+                    // `close()` future never interrupts DELETE/reap/stream joins.
+                    let task = tokio::spawn(async move {
+                        closed.store(true, Ordering::SeqCst);
+                        let _ = closed_tx.send(true);
+                        teardown.cancel();
+                        match inner.as_ref() {
+                            ConnectionInner::Stdio(s) => s.close().await,
+                            ConnectionInner::Http(h) => h.close().await,
+                        }
+                        let _ = done_tx.send(true);
+                    });
+                    let shared = Arc::new(CloseShared {
+                        done_rx,
+                        _task: task,
+                    });
+                    *slot = Some(shared.clone());
+                    shared
                 }
+            }
+        };
+
+        let mut done_rx = shared.done_rx.clone();
+        while !*done_rx.borrow_and_update() {
+            if done_rx.changed().await.is_err() {
+                break;
             }
         }
     }

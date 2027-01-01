@@ -94,6 +94,7 @@ impl McpCommand {
 enum EnableVerdict {
     Confirmed,
     NotConfirmed,
+    Superseded,
 }
 
 fn record_is_desired(value: &Value, digest: &str) -> bool {
@@ -210,20 +211,54 @@ impl SharedCommand for McpCommand {
                     return Ok(output(format!("MCP server {id_str} enable is not confirmed: DataStore is not active."), true));
                 }
                 let timeout_ms = self.command_timeout_ms(id_str);
-                let verdict = tokio::time::timeout(
+                let epoch = self.shared.server_fence_epoch(id_str);
+                let sequence = self.shared.server_operation_sequence(id_str);
+                let shared = std::sync::Arc::clone(&self.shared);
+                let digest_for_task = digest.clone();
+                let id_for_task = id_str.to_string();
+                let (verdict, memory_applied) = tokio::time::timeout(
                     Duration::from_millis(timeout_ms),
-                    enable_cas(store.as_ref(), id_str, &digest),
+                    async move {
+                        let _operation = sequence.lock().await;
+                        if shared.is_stop_ingress()
+                            || shared.server_fence_epoch(&id_for_task) != epoch
+                            || shared.server_identity_digest(&id_for_task).as_deref()
+                                != Some(digest_for_task.as_str())
+                        {
+                            return (EnableVerdict::Superseded, false);
+                        }
+                        let verdict = enable_cas(store.as_ref(), &id_for_task, &digest_for_task).await;
+                        if matches!(verdict, EnableVerdict::Confirmed) {
+                            // Confirm inside the same per-server sequence as the DataStore CAS.
+                            let applied = shared.confirm_local_enable_if_current(
+                                &id_for_task,
+                                &digest_for_task,
+                                epoch,
+                            );
+                            return (verdict, applied);
+                        }
+                        (verdict, false)
+                    },
                 )
                 .await
-                .unwrap_or(EnableVerdict::NotConfirmed);
+                .unwrap_or((EnableVerdict::NotConfirmed, false));
 
                 match verdict {
                     EnableVerdict::Confirmed => {
-                        self.shared.confirm_local_enable(id_str, &digest);
-                        self.supervisor.wake_reconcile();
+                        if !memory_applied {
+                            // Superseded confirmed write leaves the newer fence untouched.
+                            self.supervisor.wake_reconcile();
+                        }
                         Ok(output(
                             format!("MCP server {id_str} enabled in local DataStore; connection proceeds asynchronously."),
                             false,
+                        ))
+                    }
+                    EnableVerdict::Superseded => {
+                        self.supervisor.wake_reconcile();
+                        Ok(output(
+                            format!("MCP server {id_str} enable is not confirmed: superseded by a newer disable, identity change, or shutdown."),
+                            true,
                         ))
                     }
                     EnableVerdict::NotConfirmed => {
@@ -245,10 +280,12 @@ impl SharedCommand for McpCommand {
                     ));
                 };
                 let timeout_ms = self.command_timeout_ms(id_str);
-                let removed = tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    disable_remove(store.as_ref(), id_str),
-                )
+                let sequence = self.shared.server_operation_sequence(id_str);
+                let key = id_str.to_string();
+                let removed = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+                    let _operation = sequence.lock().await;
+                    disable_remove(store.as_ref(), &key).await
+                })
                 .await
                 .unwrap_or(false);
                 self.supervisor.wake_reconcile();
@@ -287,6 +324,9 @@ mod tests {
         entries: Mutex<HashMap<String, (Value, u64)>>,
         set_durability_failure: AtomicBool,
         remove_durability_failure: AtomicBool,
+        block_set: AtomicBool,
+        set_started: tokio::sync::Notify,
+        release_set: tokio::sync::Notify,
     }
 
     impl MockStore {
@@ -336,6 +376,10 @@ mod tests {
             expectation: DataExpectation,
             value: Value,
         ) -> CoreResult<DataMutationOutcome> {
+            if self.block_set.load(Ordering::SeqCst) {
+                self.set_started.notify_one();
+                self.release_set.notified().await;
+            }
             let mut entries = self.entries.lock().unwrap();
             let prior = entries.get(key).cloned();
             match expectation {
@@ -408,10 +452,15 @@ mod tests {
     struct Harness {
         scope: Scope,
         shared: std::sync::Arc<McpShared>,
-        command: McpCommand,
+        command: std::sync::Arc<McpCommand>,
+        store: std::sync::Arc<MockStore>,
     }
 
     fn harness() -> Harness {
+        harness_with_store(std::sync::Arc::new(MockStore::new()))
+    }
+
+    fn harness_with_store(store: std::sync::Arc<MockStore>) -> Harness {
         let document: ConfigDocument = serde_json::json!({
             "mcp": {"servers": {"srv": {"transport": "stdio", "command": "srv-bin"}}}
         })
@@ -421,7 +470,7 @@ mod tests {
         let config: McpConfig = parse_mcp_config(&document, &ConfigResolutionContext::new(None), None).unwrap();
         let scope = Scope::new_root(document);
         scope
-            .register_service::<dyn DataStore>(std::sync::Arc::new(MockStore::new()))
+            .register_service::<dyn DataStore>(store.clone())
             .unwrap();
         let shared = std::sync::Arc::new(McpShared::new(config, 1));
         let discovery = Discovery::new(
@@ -431,8 +480,8 @@ mod tests {
             scope.clone(),
         );
         let supervisor = crate::server::McpSupervisor::new(std::sync::Arc::clone(&shared), discovery);
-        let command = McpCommand::new(std::sync::Arc::clone(&shared), supervisor);
-        Harness { scope, shared, command }
+        let command = std::sync::Arc::new(McpCommand::new(std::sync::Arc::clone(&shared), supervisor));
+        Harness { scope, shared, command, store }
     }
 
     fn invocation(action: &str, id: &str) -> CommandInvocation {
@@ -547,6 +596,85 @@ mod tests {
         assert!(warned.is_error);
         assert!(warned.content.contains("not confirmed"));
         assert!(!shared.is_server_enabled("srv"));
+        let epoch = shared.server_fence_epoch("srv");
+        let digest = shared.server_identity_digest("srv").unwrap();
+        assert!(shared.apply_verified_datastore_state("srv", DataStoreRecordState::Enabled(&digest), epoch));
+        assert!(shared.apply_verified_datastore_state("srv", DataStoreRecordState::Absent, epoch));
+        assert!(!shared.is_server_enabled("srv"), "failed disable stays off against passive rereads");
+    }
+
+    #[tokio::test]
+    async fn in_flight_enable_cannot_reenable_after_disable_fence() {
+        let store = std::sync::Arc::new(MockStore::new());
+        store.block_set.store(true, Ordering::SeqCst);
+        let h = harness_with_store(store.clone());
+        let initial_epoch = h.shared.server_fence_epoch("srv");
+
+        let enable = tokio::spawn({
+            let scope = h.scope.clone();
+            let command = std::sync::Arc::clone(&h.command);
+            async move {
+                command.execute(&scope, None, &CommandContext::default(), &invocation("enable", "srv")).await.unwrap()
+            }
+        });
+        store.set_started.notified().await;
+
+        let disable = tokio::spawn({
+            let scope = h.scope.clone();
+            let command = std::sync::Arc::clone(&h.command);
+            async move {
+                command.execute(&scope, None, &CommandContext::default(), &invocation("disable", "srv")).await.unwrap()
+            }
+        });
+        for _ in 0..100 {
+            if h.shared.server_fence_epoch("srv") != initial_epoch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(h.shared.server_fence_epoch("srv"), initial_epoch, "disable fence ran while enable CAS was in flight");
+        assert!(!h.shared.is_server_enabled("srv"));
+        store.release_set.notify_one();
+
+        let enable_out = enable.await.unwrap();
+        let disable_out = disable.await.unwrap();
+        assert!(!enable_out.is_error, "{}", enable_out.content);
+        assert!(!disable_out.is_error, "{}", disable_out.content);
+        assert!(!h.shared.is_server_enabled("srv"));
+        assert!(!store.has_key("srv"));
+    }
+
+    #[tokio::test]
+    async fn in_flight_enable_cannot_cross_identity_reset() {
+        let store = std::sync::Arc::new(MockStore::new());
+        store.block_set.store(true, Ordering::SeqCst);
+        let h = harness_with_store(store);
+        let initial_epoch = h.shared.server_fence_epoch("srv");
+
+        let enable = tokio::spawn({
+            let scope = h.scope.clone();
+            let command = std::sync::Arc::clone(&h.command);
+            async move {
+                command.execute(&scope, None, &CommandContext::default(), &invocation("enable", "srv")).await.unwrap()
+            }
+        });
+        h.store.set_started.notified().await;
+        let reset_config = parse_mcp_config(
+            &serde_json::json!({"mcp": {"servers": {"srv": {"transport": "stdio", "command": "other-bin"}}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            &ConfigResolutionContext::new(None),
+            None,
+        )
+        .unwrap();
+        assert!(h.shared.apply_config(reset_config));
+        assert_ne!(h.shared.server_fence_epoch("srv"), initial_epoch);
+        h.store.release_set.notify_one();
+
+        enable.await.unwrap();
+        assert!(!h.shared.is_server_enabled("srv"));
+        assert_eq!(h.shared.server_fence_epoch("srv"), initial_epoch.wrapping_add(1));
     }
 
     #[tokio::test]

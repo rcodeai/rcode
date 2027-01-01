@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -43,16 +43,70 @@ fn poison_shared(shared: &StdioShared) {
     }
 }
 
-/// Removes the request ID from the pending map on every exit, including
-/// dropping the exchange future before any reply/timeout/cancel handling runs.
+/// Bounded cancel-notification queue capacity; full/closed offers drop silently.
+const CANCEL_QUEUE_CAPACITY: usize = 256;
+/// Short best-effort write window measured from cancellation (never the RPC deadline).
+const CANCEL_WRITE_TIMEOUT_MS: u64 = 1_000;
+
+struct CancelOffer {
+    line: Vec<u8>,
+    deadline: tokio::time::Instant,
+}
+
+/// Drop-safe complete-frame cancellation guard. Retirement of the pending ID
+/// and the once-guard check run synchronously without `.await`; the cancel
+/// notification itself is only offered when the request's complete NDJSON frame
+/// finished writing (`complete_write`) and no trigger claimed it yet.
 struct PendingGuard {
     shared: Arc<StdioShared>,
+    cancel_tx: mpsc::Sender<CancelOffer>,
     id: u64,
+    complete_write: AtomicBool,
+    offered: AtomicBool,
+}
+
+impl PendingGuard {
+    fn disarm(&self) {
+        self.complete_write.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
+        let notify = self.complete_write.load(Ordering::Acquire)
+            && !self.offered.swap(true, Ordering::AcqRel);
         lock_std(&self.shared.pending).remove(&self.id);
+        if notify {
+            let body = build_rpc_notification(
+                "notifications/cancelled",
+                json!({"requestId": self.id, "reason": "cancelled"}),
+            );
+            if let Ok(line) = encode_line(&body) {
+                let offer = CancelOffer {
+                    line,
+                    deadline: tokio::time::Instant::now()
+                        + Duration::from_millis(CANCEL_WRITE_TIMEOUT_MS),
+                };
+                let _ = self.cancel_tx.try_send(offer);
+            }
+        }
+    }
+}
+
+/// Supervised FIFO writer for best-effort cancellation notices. Runs as one
+/// tracked task per transport; never spawns per-cancel tasks.
+async fn run_cancel_writer(
+    mut rx: mpsc::Receiver<CancelOffer>,
+    shared: Arc<StdioShared>,
+) {
+    while let Some(offer) = rx.recv().await {
+        if shared.teardown.is_cancelled() {
+            break;
+        }
+        if tokio::time::Instant::now() >= offer.deadline {
+            continue;
+        }
+        let _ = write_line_best_effort(&shared, &offer.line, offer.deadline).await;
     }
 }
 
@@ -209,6 +263,7 @@ pub(crate) struct StdioTransport {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     handoff: Arc<tokio::sync::Mutex<()>>,
     next_id: AtomicU64,
+    cancel_tx: mpsc::Sender<CancelOffer>,
     timeout_ms: u64,
     revision: Revision,
     teardown: CancellationToken,
@@ -222,6 +277,37 @@ fn encode_line(value: &Value) -> Result<Vec<u8>, ExchangeError> {
     }
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+/// Registers a pending reply sender under one lock acquisition that re-checks
+/// the terminal flag and teardown token. Frame write has not happened yet on
+/// this path, so a terminal rejection is strictly `PreHandoff` (zero frames).
+fn insert_pending_checked(
+    shared: &StdioShared,
+    id: u64,
+    tx: oneshot::Sender<Result<Value, ()>>,
+) -> Result<(), ExchangeError> {
+    let mut pending = lock_std(&shared.pending);
+    if shared.closed.load(Ordering::SeqCst) || shared.teardown.is_cancelled() {
+        return Err(ExchangeError::PreHandoff);
+    }
+    pending.insert(id, tx);
+    Ok(())
+}
+
+/// Publishes reader terminal state and cancels teardown BEFORE clearing
+/// `pending` under its lock. Any concurrent registrant either sees terminal
+/// state inside `insert_pending_checked` or had its sender inserted before the
+/// clear and is woken immediately by sender drop (never left to RPC timeout).
+fn mark_reader_terminal(
+    shared: &StdioShared,
+    closed_flag: &AtomicBool,
+    closed_tx: &watch::Sender<bool>,
+    teardown: &CancellationToken,
+) {
+    mark_closed(closed_flag, closed_tx);
+    teardown.cancel();
+    lock_std(&shared.pending).clear();
 }
 
 impl StdioTransport {
@@ -285,12 +371,17 @@ impl StdioTransport {
             drain_stderr(stderr, stderr_teardown).await;
         });
 
+        let (cancel_tx, cancel_rx) = mpsc::channel(CANCEL_QUEUE_CAPACITY);
+        let writer_shared = shared.clone();
+        let writer_handle = tokio::spawn(run_cancel_writer(cancel_rx, writer_shared));
+
         Ok(Self {
             shared,
             child: child_arc,
-            tasks: Mutex::new(vec![reader_handle, stderr_handle]),
+            tasks: Mutex::new(vec![reader_handle, stderr_handle, writer_handle]),
             handoff: Arc::new(tokio::sync::Mutex::new(())),
             next_id: AtomicU64::new(1),
+            cancel_tx,
             timeout_ms: cfg.timeout_ms,
             revision,
             teardown,
@@ -420,55 +511,35 @@ impl StdioTransport {
         pre_handoff().map_err(|_| ExchangeError::PreHandoff)?;
 
         let (tx, mut rx) = oneshot::channel();
-        lock_std(&self.shared.pending).insert(id, tx);
+        insert_pending_checked(&self.shared, id, tx)?;
         let pending_guard = PendingGuard {
             shared: self.shared.clone(),
+            cancel_tx: self.cancel_tx.clone(),
             id,
+            complete_write: AtomicBool::new(false),
+            offered: AtomicBool::new(false),
         };
 
         reservation.write_line(&line, cancel, deadline).await?;
+        pending_guard.complete_write.store(true, Ordering::Release);
         drop(reservation);
 
-        let result = tokio::select! {
-            r = &mut rx => match r {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(())) => Err(ExchangeError::Protocol),
-                Err(_) => Err(ExchangeError::UncertainWrite),
-            },
-            _ = cancel.cancelled() => {
-                lock_std(&self.shared.pending).remove(&id);
-                self.spawn_cancelled_notification(id);
-                Err(ExchangeError::Cancelled)
+        // Explicit cancel, timeout, teardown and caller-future drop all retire
+        // through `pending_guard` drop: one atomic once-guard, immediate pending
+        // removal and a single non-blocking queue offer.
+        tokio::select! {
+            r = &mut rx => {
+                pending_guard.disarm();
+                match r {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(())) => Err(ExchangeError::Protocol),
+                    Err(_) => Err(ExchangeError::UncertainWrite),
+                }
             }
-            _ = self.teardown.cancelled() => {
-                lock_std(&self.shared.pending).remove(&id);
-                Err(ExchangeError::Cancelled)
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                lock_std(&self.shared.pending).remove(&id);
-                self.spawn_cancelled_notification(id);
-                Err(ExchangeError::Timeout)
-            }
-        };
-        drop(pending_guard);
-        result
-    }
-
-    /// Best-effort notification sent in the background so cleanup never delays
-    /// cancellation/timeout settlement.
-    fn spawn_cancelled_notification(&self, request_id: u64) {
-        let body = build_rpc_notification(
-            "notifications/cancelled",
-            json!({"requestId": request_id, "reason": "cancelled"}),
-        );
-        let Ok(line) = encode_line(&body) else {
-            return;
-        };
-        let shared = self.shared.clone();
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
-            let _ = write_line_best_effort(&shared, &line, deadline).await;
-        });
+            _ = cancel.cancelled() => Err(ExchangeError::Cancelled),
+            _ = self.teardown.cancelled() => Err(ExchangeError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(ExchangeError::Timeout),
+        }
     }
 
     pub(crate) async fn close(&self) {
@@ -571,10 +642,9 @@ async fn run_reader(
         }
     }
 
-    // Drop every pending sender so in-flight callers wake immediately without
-    // waiting for `timeout_ms` or retrying.
-    lock_std(&shared.pending).clear();
-    mark_closed(&closed_flag, &closed_tx);
+    // Publish terminal state first, then drop every pending sender so
+    // in-flight callers wake immediately without `timeout_ms` or retry.
+    mark_reader_terminal(&shared, &closed_flag, &closed_tx, &teardown);
 }
 
 async fn handle_line(
@@ -666,6 +736,7 @@ mod tests {
             return;
         }
         use std::io::{BufRead, Write};
+        let cancel_log = std::env::var_os("RCODE_MCP_STDIO_HELPER_CANCEL_LOG").map(std::path::PathBuf::from);
         let stdin = std::io::stdin();
         let mut stdout = std::io::stdout();
         writeln!(stdout).unwrap();
@@ -674,7 +745,22 @@ mod tests {
             let Ok(line) = line else { break };
             if line.trim().is_empty() { continue; }
             let msg: Value = serde_json::from_str(&line).unwrap();
-            if msg.get("method") == Some(&json!("initialize")) {
+            if msg.get("method") == Some(&json!("notifications/cancelled")) {
+                let request_id = msg.pointer("/params/requestId").cloned().unwrap_or(Value::Null);
+                if let Some(path) = &cancel_log {
+                    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                    writeln!(file, "{request_id}").unwrap();
+                    file.flush().unwrap();
+                }
+                // Emit a late reply for the cancelled ID: client must have
+                // retired it already and ignore this reply.
+                let late = json!({"jsonrpc":"2.0","id":request_id,"result":{"content":[{"type":"text","text":"late"}]}});
+                writeln!(stdout, "{late}").unwrap();
+                stdout.flush().unwrap();
+            } else if msg.pointer("/params/name").and_then(Value::as_str) == Some("hold") {
+                // Hold the request open without replying until cancelled.
+                continue;
+            } else if msg.get("method") == Some(&json!("initialize")) {
                 let resp = json!({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}});
                 writeln!(stdout, "{resp}").unwrap();
                 stdout.flush().unwrap();
@@ -735,7 +821,7 @@ mod tests {
     }
 
     fn pending_len(conn: &McpConnection) -> usize {
-        match &conn.inner {
+        match conn.inner.as_ref() {
             crate::transport::ConnectionInner::Stdio(transport) => {
                 lock_std(&transport.shared.pending).len()
             }
@@ -907,6 +993,123 @@ mod tests {
             .expect("connection still usable after cancel");
         assert_eq!(val["content"][0]["text"], json!("ok"));
         conn.close().await;
+    }
+
+    #[test]
+    fn stdio_terminal_recheck_closes_registration_window() {
+        // Covers GateTwo's registration-vs-reader-EOF interleaving on the real
+        // production critical-section helpers without timing flakiness.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let conn = connect_helper(5_000, false, Revision::R2026).await;
+            let transport = match conn.inner.as_ref() {
+                crate::transport::ConnectionInner::Stdio(t) => t,
+                _ => unreachable!(),
+            };
+            let shared = &transport.shared;
+
+            // Interleaving 1: registration linearizes BEFORE reader clear.
+            // Reader terminal publication drops the sender and wakes caller.
+            let (tx1, mut rx1) = oneshot::channel();
+            insert_pending_checked(shared, 41, tx1).expect("open connection registers");
+            mark_reader_terminal(shared, &transport.closed, &transport.shared.closed_tx, &shared.teardown);
+            assert!(shared.closed.load(Ordering::SeqCst));
+            assert!(shared.teardown.is_cancelled());
+            assert_eq!(lock_std(&shared.pending).len(), 0);
+            assert!(matches!(tokio::time::timeout(Duration::from_millis(50), &mut rx1).await, Ok(Err(_))));
+
+            // Interleaving 2: registration attempts AFTER terminal publication
+            // but before/around clear -> rejected inside the same lock, never
+            // inserted into `pending` (a late reply cannot target it either).
+            let (tx2, _rx2) = oneshot::channel();
+            assert_eq!(insert_pending_checked(shared, 42, tx2), Err(ExchangeError::PreHandoff));
+            assert_eq!(lock_std(&shared.pending).len(), 0);
+            conn.close().await;
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_and_cancelled_complete_writes_offer_once_and_ignore_late_reply() {
+        for revision in [Revision::R2025, Revision::R2026] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let log_path = dir.path().join("cancels.log");
+            let mut cfg = helper_config(5_000, false);
+            cfg.env.insert(
+                "RCODE_MCP_STDIO_HELPER_CANCEL_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            );
+            let conn = McpConnection::connect(
+                super::super::TransportConfig::Stdio(cfg),
+                revision,
+                1,
+                1,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect cancel-log helper");
+
+            // Path 1: caller future dropped after complete frame write.
+            let drop_task = {
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    conn.request("tools/call", json!({"name":"hold","arguments":{}}), CancellationToken::new()).await
+                })
+            };
+            wait_for_pending(&conn).await;
+            wait_until_written(&conn).await;
+            drop_task.abort();
+            let _ = drop_task.await;
+            assert_eq!(pending_len(&conn), 0, "drop retires pending id synchronously");
+
+            // Path 2: explicit cancel on a second complete frame write.
+            let token = CancellationToken::new();
+            let cancel_task = {
+                let conn = conn.clone();
+                let token = token.clone();
+                tokio::spawn(async move {
+                    conn.request("tools/call", json!({"name":"hold","arguments":{}}), token).await
+                })
+            };
+            wait_for_pending(&conn).await;
+            wait_until_written(&conn).await;
+            token.cancel();
+            let err = cancel_task.await.expect("join").expect_err("cancelled");
+            assert_eq!(err, super::super::TransportError::Cancelled);
+            assert_eq!(pending_len(&conn), 0);
+
+            let read_ids = |path: &std::path::Path| -> Vec<String> {
+                std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if read_ids(&log_path).len() == 2 {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("expected 2 cancel notifications, got {:?}", read_ids(&log_path));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Allow any duplicate offers/late replies to arrive; count stays 2.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let ids = read_ids(&log_path);
+            assert_eq!(ids.len(), 2, "at most one cancel per request: {ids:?}");
+            assert_ne!(ids[0], ids[1], "distinct request IDs cancelled once each");
+            assert!(!conn.is_closed());
+
+            let val = conn
+                .call_tool("allow_me", json!({}), CancellationToken::new(), || Ok(()))
+                .await
+                .expect("late replies for retired IDs do not break later calls");
+            assert_eq!(val["content"][0]["text"], json!("ok"));
+            conn.close().await;
+            assert_eq!(read_ids(&log_path).len(), 2, "close adds no duplicate cancels");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

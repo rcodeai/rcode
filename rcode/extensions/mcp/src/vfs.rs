@@ -187,17 +187,28 @@ struct IndexPageJson<'a> {
     omitted: IndexOmittedJson,
 }
 
+#[derive(Serialize)]
+struct ContinuationOmittedJson {
+    page_budget: u64,
+}
+
+#[derive(Serialize)]
+struct ContinuationPageJson<'a> {
+    items: Vec<IndexItemJson<'a>>,
+    next: Option<&'a str>,
+    omitted: ContinuationOmittedJson,
+}
+
+/// Fixed-length stand-in matching a real 32-hex cursor token's serialized scalar length.
+const RESERVED_NEXT_TOKEN: &str = "00000000000000000000000000000000";
+
 fn render_index_page(
-    slice: &[PublishedTool],
-    take: usize,
+    entries: &[PublishedTool],
     next: Option<&str>,
-    ambiguous: u64,
-    invalid_schema: u64,
-    collision: u64,
-    filter_budget: u64,
+    global_counts: Option<crate::discovery::OmissionCounts>,
+    page_budget: u64,
 ) -> String {
-    let page_budget = (slice.len() - take) as u64;
-    let items: Vec<IndexItemJson<'_>> = slice[..take]
+    let items: Vec<IndexItemJson<'_>> = entries
         .iter()
         .map(|entry| IndexItemJson {
             server: &entry.server_id,
@@ -210,18 +221,25 @@ fn render_index_page(
             ref_uri: &entry.reference,
         })
         .collect();
-    let page = IndexPageJson {
-        items,
-        next,
-        omitted: IndexOmittedJson {
-            ambiguous,
-            invalid_schema,
-            collision,
-            filter_budget,
-            page_budget,
-        },
-    };
-    serde_json::to_string(&page).unwrap_or_else(|_| "{\"items\":[]}".to_owned())
+    match global_counts {
+        Some(counts) => serde_json::to_string(&IndexPageJson {
+            items,
+            next,
+            omitted: IndexOmittedJson {
+                ambiguous: counts.ambiguous,
+                invalid_schema: counts.invalid_schema,
+                collision: counts.collision,
+                filter_budget: counts.filter_budget,
+                page_budget,
+            },
+        }),
+        None => serde_json::to_string(&ContinuationPageJson {
+            items,
+            next,
+            omitted: ContinuationOmittedJson { page_budget },
+        }),
+    }
+    .unwrap_or_else(|_| "{\"items\":[],\"next\":null}".to_owned())
 }
 
 /// Shared VFS provider + selection authority backed by one `Discovery` evidence table.
@@ -310,71 +328,122 @@ impl McpVirtualFiles {
         }))
     }
 
+    /// Paginates ONE coherent caller-eligible snapshot (`MCP-API-04`, `MCP-ACC-06`).
     fn read_index(
         &self,
         discovery: &Arc<Discovery>,
+        scope: &Scope,
+        agent: &AgentContextState,
         cursor: Option<&str>,
     ) -> CoreResult<VirtualFileSnapshot> {
-        let (offset, omitted_base) = match cursor {
-            None => (0usize, discovery.global_counts()),
-            Some(token) => {
-                let Some((seq_vec, next_offset)) = discovery.cursor_record(token) else {
-                    return Err(fixed_error());
-                };
-                if seq_vec != discovery.publication_seq_vec() {
-                    return Err(fixed_error());
+        let overlay = ToolOverlay::merge_inherited(scope)?;
+        let caller_allows = |tool_name: &str| -> bool {
+            if let Some(allowlist) = &agent.allowed_tools {
+                if !allowlist.iter().any(|entry| entry.as_str() == tool_name) {
+                    return false;
                 }
-                (next_offset, crate::discovery::OmissionCounts::default())
             }
+            !overlay.is_hidden(tool_name)
         };
-        let items = discovery.index_items();
-        let page_size = discovery.shared.index_page_size();
-        let max_chars = discovery.shared.index_max_chars();
-        let start = offset.min(items.len());
-        let slice_end = start.saturating_add(page_size).min(items.len());
-        let slice = &items[start..slice_end];
-        let next_cursor = if slice_end < items.len() {
+        let snapshot = discovery.index_snapshot(cursor, &caller_allows)?;
+        let is_page_one = cursor.is_none();
+        let items = &snapshot.items;
+        let page_size = snapshot.page_size;
+        let max_chars = snapshot.max_chars;
+        let start = snapshot.offset.min(items.len());
+        let window_end = start.saturating_add(page_size).min(items.len());
+        let global_counts = if is_page_one { Some(snapshot.counts) } else { None };
+
+        let mut packed: Vec<PublishedTool> = Vec::new();
+        let mut consumed_end = start;
+        let mut page_budget: u64 = 0;
+        let mut index = start;
+        while index < window_end {
+            let candidate = &items[index];
+            let next_reservation = if index + 1 < items.len() {
+                Some(RESERVED_NEXT_TOKEN)
+            } else {
+                None
+            };
+            // Fresh-page singleton envelope (`page_budget: 0`): a candidate that fails even a
+            // fresh continuation singleton is genuinely oversized (never character-sliced).
+            let cont_singleton =
+                render_index_page(std::slice::from_ref(candidate), next_reservation, None, 0);
+            if cont_singleton.chars().count() > max_chars {
+                // Before consuming a skip, verify the FULL page with the incremented
+                // `page_budget` (e.g. 9 -> 10 decimal digit growth) still fits `max_chars`.
+                // Otherwise stop without consuming; the next fresh cursor page charges/skips
+                // it against a fresh envelope, charging it exactly once with zero overflow.
+                let after_skip_budget = page_budget.saturating_add(1);
+                let after_skip_next = if index + 1 < items.len() {
+                    Some(RESERVED_NEXT_TOKEN)
+                } else {
+                    None
+                };
+                let after_skip_text = render_index_page(
+                    &packed,
+                    after_skip_next,
+                    global_counts,
+                    after_skip_budget,
+                );
+                if after_skip_text.chars().count() > max_chars {
+                    break;
+                }
+                page_budget = after_skip_budget;
+                index += 1;
+                consumed_end = index;
+                continue;
+            }
+            if !is_page_one {
+                // Cursor page: already uses the continuation omitted shape. Carried items are
+                // never consumed and fit the fresh continuation singleton envelope above.
+                packed.push(candidate.clone());
+                let full = render_index_page(&packed, next_reservation, None, page_budget);
+                if full.chars().count() <= max_chars {
+                    index += 1;
+                    consumed_end = index;
+                    continue;
+                }
+                packed.pop();
+                break;
+            }
+            // Page 1: singleton judged against fresh page-1 global-omitted envelope; when it
+            // fits continuation only, perform the single bounded page-1 envelope transition
+            // carrying the item unconsumed at `consumed_end` (== `index`).
+            let p1_singleton = render_index_page(
+                std::slice::from_ref(candidate),
+                next_reservation,
+                global_counts,
+                0,
+            );
+            if p1_singleton.chars().count() > max_chars {
+                break;
+            }
+            packed.push(candidate.clone());
+            let full = render_index_page(&packed, next_reservation, global_counts, page_budget);
+            if full.chars().count() <= max_chars {
+                index += 1;
+                consumed_end = index;
+            } else {
+                packed.pop();
+                break;
+            }
+        }
+
+        let next_offset = consumed_end;
+        let next_token = if next_offset < items.len() {
             Some(fresh_hex_id())
         } else {
             None
         };
-        let next_seq_vec = discovery.publication_seq_vec();
-
-        let fits = |take: usize| -> bool {
-            let text = render_index_page(
-                slice,
-                take,
-                next_cursor.as_deref(),
-                omitted_base.ambiguous,
-                omitted_base.invalid_schema,
-                omitted_base.collision,
-                omitted_base.filter_budget,
-            );
-            text.chars().count() <= max_chars
-        };
-        let mut take = 0usize;
-        for candidate in 1..=slice.len() {
-            if fits(candidate) {
-                take = candidate;
-            } else {
-                break;
-            }
-        }
-        let text = render_index_page(
-            slice,
-            take,
-            next_cursor.as_deref(),
-            omitted_base.ambiguous,
-            omitted_base.invalid_schema,
-            omitted_base.collision,
-            omitted_base.filter_budget,
-        );
-        if let Some(token) = next_cursor {
+        let text = render_index_page(&packed, next_token.as_deref(), global_counts, page_budget);
+        if let Some(token) = next_token {
             discovery.insert_cursor(
                 token,
                 CursorRecord {
-                    publication_seq: next_seq_vec,
-                    next_offset: slice_end,
+                    publication_seq: snapshot.publication_seq.clone(),
+                    eligible_order_digest: snapshot.eligible_order_digest,
+                    next_offset,
                 },
             );
         }
@@ -428,8 +497,10 @@ impl VirtualFileProvider for McpVirtualFiles {
             return Ok(None);
         };
         match route {
-            VfsRoute::Index => self.read_index(&discovery, None).map(Some),
-            VfsRoute::IndexCursor(cursor) => self.read_index(&discovery, Some(cursor)).map(Some),
+            VfsRoute::Index => self.read_index(&discovery, scope, &agent, None).map(Some),
+            VfsRoute::IndexCursor(cursor) => {
+                self.read_index(&discovery, scope, &agent, Some(cursor)).map(Some)
+            }
             VfsRoute::Tool(ref_id) => self.detail_read(scope, request, ref_id, &agent, &discovery),
             VfsRoute::Schema(ref_id) => {
                 let Some((context, entry)) = discovery.find_by_ref(ref_id) else {
@@ -613,5 +684,332 @@ mod tests {
         let omitted = render_compact_detail("tool_x", None, true, "mcp://schemas/r", DETAIL_GENERIC_HINT);
         assert!(omitted.contains("\"truncated\":true"));
         assert!(!omitted.contains("\"schema\":{"));
+    }
+
+    mod index_tests {
+        use super::*;
+        use crate::config::{McpConfig, McpProtocolVersion, McpServerConfig, McpServerId, McpServerTransport, ToolPolicy};
+        use crate::discovery::OmissionCounts;
+        use rcode_protocol::{AgentId, ContextMode, DeferredToolSet, SessionId, ToolRegistry, TurnId};
+        use serde_json::{json, Value};
+
+        struct VfsHarness {
+            discovery: Arc<Discovery>,
+            provider: McpVirtualFiles,
+            scope: Scope,
+            agent: AgentContextState,
+            turn: TurnState,
+        }
+
+        fn seed_counts() -> OmissionCounts {
+            OmissionCounts {
+                ambiguous: 3,
+                invalid_schema: 4,
+                collision: 5,
+                filter_budget: 6,
+            }
+        }
+
+        fn make_harness(
+            page_size: usize,
+            max_chars: usize,
+            specs: &[(&str, &str)],
+        ) -> VfsHarness {
+            let mut config = McpConfig::default();
+            config.index_page_size = page_size;
+            config.index_max_chars = max_chars;
+            config.servers.insert(
+                McpServerId::parse("s1").unwrap(),
+                McpServerConfig {
+                    transport: McpServerTransport::StreamableHttp {
+                        url: "http://127.0.0.1:9/mcp".into(),
+                        headers: BTreeMap::new(),
+                        auth: None,
+                    },
+                    tool_policy: ToolPolicy::Allow,
+                    tool_mode: None,
+                    timeout_ms: 1_000,
+                    protocol_version: McpProtocolVersion::default(),
+                },
+            );
+            let shared = Arc::new(crate::state::McpShared::new(config, 1));
+            let digest = shared.server_identity_digest("s1").unwrap();
+            shared.confirm_local_enable("s1", &digest);
+
+            let scope = Scope::new_root(serde_json::Map::new());
+            let agent = AgentContextState {
+                session_id: SessionId("sess-vfs".into()),
+                agent_id: AgentId("agent-vfs".into()),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+                role: None,
+            };
+            let turn = TurnState {
+                session_id: agent.session_id.clone(),
+                agent_id: agent.agent_id.clone(),
+                turn_id: TurnId("turn-vfs".into()),
+                iteration: 0,
+                provider: String::new(),
+                model: String::new(),
+                started_at_ms: 0,
+            };
+            scope.set_local(&keys::AGENT_CONTEXT, agent.clone());
+            scope.set_local(&keys::TURN_STATE, turn.clone());
+
+            let discovery = Discovery::new(
+                Arc::clone(&shared),
+                DeferredToolSet::new(),
+                Arc::new(ToolRegistry::new()),
+                scope.clone(),
+            );
+            discovery.seed_test_publication("s1", specs, seed_counts());
+            let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+            VfsHarness { discovery, provider, scope, agent, turn }
+        }
+
+        impl VfsHarness {
+            fn request_for(&self, agent: &AgentContextState, path: &str) -> VirtualFileRequest {
+                VirtualFileRequest {
+                    agent: agent.clone(),
+                    turn: self.turn.clone(),
+                    intent: FileOperation::Read,
+                    path: path.to_owned(),
+                    detail_max_chars: None,
+                }
+            }
+
+            async fn read_ok(&self, agent: &AgentContextState, path: &str) -> Value {
+                let snap = self
+                    .provider
+                    .read(&self.scope, &self.request_for(agent, path))
+                    .await
+                    .expect("index read ok")
+                    .expect("index snapshot present");
+                serde_json::from_str(&snap.text).expect("valid page json")
+            }
+        }
+
+        use std::collections::BTreeMap;
+
+        #[tokio::test]
+        async fn index_filters_caller_allowlist_and_overlay_before_pagination_without_touching_omitted() {
+            let h = make_harness(
+                10,
+                16_000,
+                &[("a", "alpha desc"), ("b", "SECRET_DESC_B"), ("c", "gamma desc")],
+            );
+            let full = h.read_ok(&h.agent, "index").await;
+            let full_names: Vec<&str> = full["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+            assert_eq!(full_names, vec!["a", "b", "c"]);
+            assert_eq!(full["next"], Value::Null);
+            assert_eq!(full["omitted"]["ambiguous"], 3);
+            assert_eq!(full["omitted"]["invalid_schema"], 4);
+            assert_eq!(full["omitted"]["collision"], 5);
+            assert_eq!(full["omitted"]["filter_budget"], 6);
+            assert_eq!(full["omitted"]["page_budget"], 0);
+            for item in full["items"].as_array().unwrap() {
+                assert!(item.get("schema").is_none());
+            }
+
+            let mut narrowed = h.agent.clone();
+            narrowed.allowed_tools = Some(vec!["a".into(), "c".into()]);
+            h.scope.set_local(&keys::AGENT_CONTEXT, narrowed.clone());
+            let mut overlay = ToolOverlay::new();
+            overlay.hide("c");
+            h.scope.set_local(&keys::TOOL_OVERLAY, overlay);
+
+            let snap = h
+                .provider
+                .read(&h.scope, &h.request_for(&narrowed, "index"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!snap.text.contains("SECRET_DESC_B"));
+            assert!(!snap.text.contains("gamma desc"));
+            let filtered: Value = serde_json::from_str(&snap.text).unwrap();
+            assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+            assert_eq!(filtered["items"][0]["name"], "a");
+            assert_eq!(filtered["omitted"]["ambiguous"], 3);
+            assert_eq!(filtered["omitted"]["page_budget"], 0);
+        }
+
+        #[tokio::test]
+        async fn cursor_rejects_eligibility_digest_or_publication_change_and_omits_globals() {
+            let h = make_harness(1, 16_000, &[("a", "alpha"), ("b", "beta"), ("c", "gamma")]);
+            let p1 = h.read_ok(&h.agent, "index").await;
+            assert_eq!(p1["items"][0]["name"], "a");
+            let token = p1["next"].as_str().unwrap().to_owned();
+
+            let p2 = h.read_ok(&h.agent, &format!("index/{token}")).await;
+            assert_eq!(p2["items"][0]["name"], "b");
+            assert_eq!(p2["omitted"], json!({"page_budget": 0}));
+            assert_eq!(p2["omitted"].as_object().unwrap().len(), 1);
+
+            // Eligibility-order change (overlay hide) with identical publication_seq -> FixedError.
+            let mut overlay = ToolOverlay::new();
+            overlay.hide("b");
+            h.scope.set_local(&keys::TOOL_OVERLAY, overlay);
+            let err = h
+                .provider
+                .read(&h.scope, &h.request_for(&h.agent, &format!("index/{token}")))
+                .await;
+            assert!(err.is_err(), "eligibility digest mismatch must fail closed");
+
+            // Restoring the exact eligible order makes the unchanged-publication cursor valid again.
+            h.scope.set_local(&keys::TOOL_OVERLAY, ToolOverlay::new());
+            let ok_again = h
+                .provider
+                .read(&h.scope, &h.request_for(&h.agent, &format!("index/{token}")))
+                .await;
+            assert!(ok_again.is_ok());
+
+            // Publication sequence change at same eligible entries -> FixedError.
+            h.discovery.seed_test_publication("s1", &[("a", "alpha"), ("b", "beta"), ("c", "gamma")], seed_counts());
+            let stale_pub = h
+                .provider
+                .read(&h.scope, &h.request_for(&h.agent, &format!("index/{token}")))
+                .await;
+            assert!(stale_pub.is_err(), "publication_seq mismatch must fail closed");
+            let unknown = h
+                .provider
+                .read(&h.scope, &h.request_for(&h.agent, &format!("index/{}", "0".repeat(32))))
+                .await;
+            assert!(unknown.is_err());
+
+            // Never selects.
+            let v = h.provider.read(&h.scope, &h.request_for(&h.agent, "index")).await.unwrap().unwrap().version;
+            assert!(!h.provider.confirm_detail_read(&h.scope, &h.request_for(&h.agent, "index"), &v).unwrap());
+        }
+
+        #[tokio::test]
+        async fn oversized_singleton_charged_once_and_carried_item_recovered() {
+            // Use an oversized tool NAME (>256-char descriptions are omitted from index items).
+            let long_name = format!("big_{}", "x".repeat(500));
+            let probe = make_harness(10, 16_000, &[("a", "same"), (long_name.as_str(), "small"), ("c", "same")]);
+            let counts = seed_counts();
+            let pa = probe.discovery.find_server_tool("s1", "a").unwrap().1;
+            let pbig = probe.discovery.find_server_tool("s1", long_name.as_str()).unwrap().1;
+            // Budget fits one singleton (with page-1 envelope and token reservation) but not two.
+            let budget = render_index_page(std::slice::from_ref(&pa), Some(RESERVED_NEXT_TOKEN), Some(counts), 0).chars().count();
+            let two = render_index_page(
+                &[pa.clone(), probe.discovery.find_server_tool("s1", "c").unwrap().1],
+                None,
+                Some(counts),
+                1,
+            );
+            assert!(two.chars().count() > budget);
+            assert!(
+                render_index_page(std::slice::from_ref(&pbig), Some(RESERVED_NEXT_TOKEN), None, 0)
+                    .chars()
+                    .count()
+                    > budget,
+                "oversized item must exceed the continuation singleton envelope"
+            );
+
+            let h = make_harness(10, budget, &[("a", "same"), (long_name.as_str(), "small"), ("c", "same")]);
+            let p1_snap = h.provider.read(&h.scope, &h.request_for(&h.agent, "index")).await.unwrap().unwrap();
+            assert!(p1_snap.text.chars().count() <= budget);
+            let p1: Value = serde_json::from_str(&p1_snap.text).unwrap();
+            assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+            assert_eq!(p1["items"][0]["name"], "a");
+            assert_eq!(p1["omitted"]["page_budget"], 1, "oversized singleton charged on skipping page");
+            let token = p1["next"].as_str().expect("continuation after consumed prefix").to_owned();
+
+            let p2_snap = h.provider.read(&h.scope, &h.request_for(&h.agent, &format!("index/{token}"))).await.unwrap().unwrap();
+            assert!(p2_snap.text.chars().count() <= budget);
+            let p2: Value = serde_json::from_str(&p2_snap.text).unwrap();
+            assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+            assert_eq!(p2["items"][0]["name"], "c", "carried item emitted on continuation, never skipped");
+            assert_eq!(p2["omitted"], json!({"page_budget": 0}), "oversized item never charged twice");
+            assert_eq!(p2["next"], Value::Null);
+        }
+
+        #[tokio::test]
+        async fn page_one_envelope_transition_carries_item_unconsumed_then_emits_it() {
+            let probe = make_harness(10, 16_000, &[("alpha", "same")]);
+            let entry = probe.discovery.find_server_tool("s1", "alpha").unwrap().1;
+            let cont_len = render_index_page(std::slice::from_ref(&entry), None, None, 0).chars().count();
+            let p1_len = render_index_page(std::slice::from_ref(&entry), None, Some(seed_counts()), 0).chars().count();
+            assert!(cont_len < p1_len, "continuation singleton must be smaller than page-1 envelope");
+            drop(probe);
+
+            let h = make_harness(10, cont_len, &[("alpha", "same")]);
+            let s1 = h.provider.read(&h.scope, &h.request_for(&h.agent, "index")).await.unwrap().unwrap();
+            assert!(s1.text.chars().count() <= cont_len);
+            let page1: Value = serde_json::from_str(&s1.text).unwrap();
+            assert_eq!(page1["items"].as_array().unwrap().len(), 0, "page-1 emits empty items without charging");
+            assert_eq!(page1["omitted"]["page_budget"], 0);
+            let token = page1["next"].as_str().expect("continuation cursor on envelope transition").to_owned();
+
+            let s2 = h.provider.read(&h.scope, &h.request_for(&h.agent, &format!("index/{token}"))).await.unwrap().unwrap();
+            assert!(s2.text.chars().count() <= cont_len);
+            let page2: Value = serde_json::from_str(&s2.text).unwrap();
+            assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page2["items"][0]["name"], "alpha");
+            assert_eq!(page2["omitted"], json!({"page_budget": 0}));
+            assert_eq!(page2["next"], Value::Null);
+        }
+
+        #[tokio::test]
+        async fn page_budget_nine_to_ten_growth_never_overflows_or_double_charges() {
+            let mut names: Vec<String> = vec!["a".to_owned()];
+            for i in 0..10 {
+                names.push(format!("m_{i:02}_{}", "x".repeat(400)));
+            }
+            names.push("zz_tail".to_owned());
+            let specs_owned: Vec<(String, &str)> =
+                names.iter().cloned().map(|n| (n, "same")).collect();
+            let specs: Vec<(&str, &str)> = specs_owned.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+
+            let probe = make_harness(64, 16_000, &specs);
+            let pa = probe.discovery.find_server_tool("s1", "a").unwrap().1;
+            // Exact page-1 serialized length with one packed item, 32-char next token, and
+            // page_budget 9 (same digit width as 0); page_budget 10 adds one scalar.
+            let budget = render_index_page(
+                std::slice::from_ref(&pa),
+                Some(RESERVED_NEXT_TOKEN),
+                Some(seed_counts()),
+                9,
+            )
+            .chars()
+            .count();
+            drop(probe);
+
+            let h = make_harness(64, budget, &specs);
+            let mut next_cursor: Option<String> = None;
+            let mut page_count = 0usize;
+            let mut total_skips = 0u64;
+            let mut emitted_names: Vec<String> = Vec::new();
+            loop {
+                page_count += 1;
+                assert!(page_count <= 6, "pagination must terminate without stuck loops");
+                let path = match &next_cursor {
+                    None => "index".to_owned(),
+                    Some(token) => format!("index/{token}"),
+                };
+                let snap = h.provider.read(&h.scope, &h.request_for(&h.agent, &path)).await.unwrap().unwrap();
+                assert!(snap.text.chars().count() <= budget, "page never exceeds index_max_chars");
+                let page: Value = serde_json::from_str(&snap.text).unwrap();
+                if page_count == 1 {
+                    // Ninth skip fits; tenth would grow page_budget 9 -> 10 and must be deferred.
+                    assert_eq!(page["omitted"]["page_budget"], 9);
+                    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+                } else {
+                    assert_eq!(page["omitted"].as_object().unwrap().len(), 1);
+                }
+                total_skips += page["omitted"]["page_budget"].as_u64().unwrap();
+                for item in page["items"].as_array().unwrap() {
+                    emitted_names.push(item["name"].as_str().unwrap().to_owned());
+                }
+                match page["next"].as_str() {
+                    Some(token) => next_cursor = Some(token.to_owned()),
+                    None => break,
+                }
+            }
+            assert_eq!(total_skips, 10, "each oversized item charged exactly once across pages");
+            assert_eq!(emitted_names, vec!["a".to_owned(), "zz_tail".to_owned()]);
+        }
     }
 }

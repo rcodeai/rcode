@@ -59,6 +59,7 @@ pub(crate) struct LiveConnectionSlot {
 pub struct McpShared {
     live: RwLock<LiveConfig>,
     servers: Mutex<HashMap<String, ServerEnableState>>,
+    operation_sequences: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     connections: Mutex<HashMap<String, LiveConnectionSlot>>,
     vault: RwLock<Option<Arc<dyn Vault>>>,
     data_root: RwLock<Option<Arc<DataRoot>>>,
@@ -186,6 +187,7 @@ impl McpShared {
                 next_connection_epoch,
             }),
             servers: Mutex::new(HashMap::new()),
+            operation_sequences: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
             vault: RwLock::new(None),
             data_root: RwLock::new(None),
@@ -503,6 +505,18 @@ impl McpShared {
         lock(&self.servers).get(server_id).map(|state| state.fence_epoch).unwrap_or(0)
     }
 
+    /// Async per-server sequence for DataStore mutations/observations and their memory commits
+    /// (`MCP-API-06`, `MCP-INV-01`). Never hold this across a synchronous fence inversion.
+    pub(crate) fn server_operation_sequence(
+        &self,
+        server_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.operation_sequences)
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Applies a verified DataStore observation only when no local fence/config edit raced the read.
     /// Local-first `/mcp disable` stays off even if a failed remove left `enabled:true` persisted.
     // Spec: MCP-API-06, MCP-INV-01
@@ -529,8 +543,6 @@ impl McpShared {
             }
             DataStoreRecordState::Absent => {
                 state.verified_digest = None;
-                // Once removal is observed in DataStore, local fence has no residual disagreement.
-                state.local_disabled = false;
             }
             _ => {
                 state.verified_digest = None;
@@ -547,21 +559,42 @@ impl McpShared {
     /// Confirmed local enable (`Applied`/equal `Unchanged` or matching Conflict re-read) only.
     // Spec: MCP-API-06
     pub fn confirm_local_enable(&self, server_id: &str, digest: &str) {
-        {
+        let epoch = self.server_fence_epoch(server_id);
+        self.confirm_local_enable_if_current(server_id, digest, epoch);
+    }
+
+    /// Applies explicit enable memory confirmation only while its captured fence epoch and
+    /// identity remain current (`MCP-API-06`, `MCP-ACC-10`).
+    pub(crate) fn confirm_local_enable_if_current(
+        &self,
+        server_id: &str,
+        digest: &str,
+        expected_epoch: u64,
+    ) -> bool {
+        let applied = {
             let _fence = self.mutation_fence();
             if self.is_stop_ingress() || self.server_identity_digest(server_id).as_deref() != Some(digest) {
-                return;
+                false
+            } else {
+                let mut states = lock(&self.servers);
+                let state = states.entry(server_id.to_string()).or_default();
+                if state.fence_epoch != expected_epoch {
+                    false
+                } else {
+                    state.local_disabled = false;
+                    state.verified_digest = Some(digest.to_string());
+                    true
+                }
             }
-            let mut states = lock(&self.servers);
-            let state = states.entry(server_id.to_string()).or_default();
-            state.local_disabled = false;
-            state.verified_digest = Some(digest.to_string());
+        };
+        if applied {
+            self.wake_reconcile();
         }
-        self.wake_reconcile();
+        applied
     }
 
     /// Local-first disable fence (`/mcp disable`) executed synchronously before any DataStore `.await`.
-    /// Returns the removed live connection slot (if any) so the caller can close it asynchronously.
+    /// Returns the removed live connection (already cancelled); supervisor/worker join its close.
     // Spec: MCP-API-06, MCP-API-02
     pub fn local_disable_first(&self, server_id: &str) -> Option<Arc<McpConnection>> {
         let removed = {
@@ -575,7 +608,6 @@ impl McpShared {
             }
             lock(&self.connections).remove(server_id)
         };
-        self.wake_reconcile();
         removed.map(|slot| {
             slot.cancel.cancel();
             slot.connection
@@ -847,6 +879,9 @@ mod tests {
         let current_epoch = shared.server_fence_epoch("s");
         assert!(shared.apply_verified_datastore_state("s", DataStoreRecordState::Enabled(&digest), current_epoch));
         assert!(!shared.is_server_enabled("s"), "local_disabled persists after failed remove");
+        assert!(shared.apply_verified_datastore_state("s", DataStoreRecordState::Absent, current_epoch));
+        assert!(shared.apply_verified_datastore_state("s", DataStoreRecordState::Enabled(&digest), current_epoch));
+        assert!(!shared.is_server_enabled("s"), "passive Absent/Enabled reads never clear local disable");
         shared.confirm_local_enable("s", &digest);
         assert!(shared.is_server_enabled("s"));
     }

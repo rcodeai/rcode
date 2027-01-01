@@ -271,6 +271,10 @@ Trace exposes only bounded 2048-character decision pages with nullable count, si
 
 `rcode-tool-runtime` registers the built-in `artifact://ID` read-only provider for private tool results (`PROTO-API-16`). Unmatched reads default to `allow`; explicit rules still override it, and every recall observes current VFS policy and mandatory owner checks. When `tool_runtime.enable_result_read = false`, `artifact://` reads are denied before lookup, including through forwarding. See [Private tool results](#private-tool-results).
 
+When `rcode-mcp` is composed, `mcp://index` pages against `index_max_chars` with 256-FIFO cursors bound to publication and caller eligibility order. Items overflowing remaining space but fitting alone carry forward whole without a `page_budget` charge, with one allowed page-one envelope transition. Only items too large for a fresh continuation page are omitted whole and charged once on that page. Later pages report only local `omitted.page_budget`; stale or mismatched cursors fail with `FixedError` and require re-reading `mcp://index` (`MCP-API-04`).
+
+For MCP stdio servers, `notifications/cancelled` is offered at most once per request and only after its complete NDJSON frame was written—never for unsent, partial, or uncertain writes. Explicit cancel, timeout, caller-future drop, and teardown share one non-blocking once-guard and retire the pending ID immediately, ignoring late replies. Drop performs no `.await` or blocking wait, makes one bounded best-effort queue offer, and never replays a request (`MCP-INV-06`).
+
 A trailing `*` on a rule path declares literal prefix matching, and a terminal `\*` matches one literal trailing `*`. Without either, the whole opaque suffix must match exactly. Only those terminal forms are special; all other `*` characters, backslashes, slashes, and characters are literal. No globbing, wildcards, decoding, normalization, or trailing-slash inference applies.
 
 Use TOML literal strings (single quotes) so `\*` stays one backslash and `*`:

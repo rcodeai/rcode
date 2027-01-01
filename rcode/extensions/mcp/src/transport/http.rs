@@ -594,6 +594,29 @@ fn subscription_id_of(message: &Value) -> Option<&Value> {
         .or_else(|| message.pointer("/params/subscriptionId"))
 }
 
+/// Tracks the server-confirmed `subscriptions/listen` ID. Only an explicit ID
+/// in `notifications/subscriptions/acknowledged` confirms; never substitutes
+/// the client request ID before confirmation or on an ID-less ack.
+#[derive(Default)]
+struct ListenConfirmation {
+    confirmed_id: Option<Value>,
+}
+
+impl ListenConfirmation {
+    fn observe_ack(&mut self, message: &Value) {
+        if let Some(id) = subscription_id_of(message) {
+            self.confirmed_id = Some(id.clone());
+        }
+    }
+
+    fn matches_list_changed(&self, message: &Value) -> bool {
+        match (&self.confirmed_id, subscription_id_of(message)) {
+            (Some(expected), Some(actual)) => actual == expected,
+            _ => false,
+        }
+    }
+}
+
 async fn run_get_stream(
     poster: Arc<HttpPoster>,
     list_tx: watch::Sender<u64>,
@@ -670,7 +693,7 @@ async fn run_listen_stream(
         return;
     }
 
-    let mut confirmed_id: Option<Value> = None;
+    let mut confirmation = ListenConfirmation::default();
     let mut stream = SseStream::new(resp);
     loop {
         let next = tokio::select! {
@@ -684,19 +707,9 @@ async fn run_listen_stream(
                 };
                 let method = msg.get("method").and_then(Value::as_str);
                 if method == Some("notifications/subscriptions/acknowledged") {
-                    confirmed_id = Some(
-                        subscription_id_of(&msg)
-                            .cloned()
-                            .unwrap_or_else(|| Value::from(listen_id)),
-                    );
+                    confirmation.observe_ack(&msg);
                 } else if method == Some("notifications/tools/list_changed") {
-                    let sid = subscription_id_of(&msg);
-                    let matched = match (&confirmed_id, sid) {
-                        (Some(expected), Some(actual)) => actual == expected,
-                        (None, Some(actual)) => actual == &Value::from(listen_id),
-                        (_, None) => false,
-                    };
-                    if matched {
+                    if confirmation.matches_list_changed(&msg) {
                         list_tx.send_modify(|v| *v = v.wrapping_add(1));
                     }
                 } else if msg.get("method").is_none()
@@ -734,6 +747,208 @@ mod tests {
         for bad in ["", "has\rnewline", "has\nnewline", "nul\0byte", "ctrl\u{1}x"] {
             assert!(!validate_secret_text(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn listen_confirmation_requires_explicit_server_id_without_request_fallback() {
+        let mut confirmation = ListenConfirmation::default();
+        let early = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":7}}});
+        assert!(
+            !confirmation.matches_list_changed(&early),
+            "pre-confirmation list_changed must not match request id"
+        );
+
+        // Ack omitting the subscription ID never falls back to request id 7.
+        let bare_ack = json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{}});
+        confirmation.observe_ack(&bare_ack);
+        assert!(!confirmation.matches_list_changed(&early));
+
+        // Explicit server-confirmed ID matches only exact notifications.
+        let ack = json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"sub-abc"}}});
+        confirmation.observe_ack(&ack);
+        let right = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"subscriptionId":"sub-abc"}});
+        assert!(confirmation.matches_list_changed(&right));
+        assert!(!confirmation.matches_list_changed(&early));
+
+        // A later ID-less ack does not clear or fall back from the confirmed ID.
+        confirmation.observe_ack(&bare_ack);
+        assert!(confirmation.matches_list_changed(&right));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_http_close_callers_share_one_delete_completion() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_finished = Arc::new(AtomicBool::new(false));
+        let delete_count = Arc::new(AtomicUsize::new(0));
+        let fin_flag = delete_finished.clone();
+        let del_count = delete_count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fin_flag = fin_flag.clone();
+                let del_count = del_count.clone();
+                tokio::spawn(async move {
+                    let Some((http_method, _headers, raw_body)) = read_one_http(&mut stream).await else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match (http_method.as_str(), method) {
+                        (_, "initialize") => {
+                            let res = json!({"jsonrpc":"2.0","id":body["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}});
+                            let text = res.to_string();
+                            let head = response_head("200 OK", "application/json", "Mcp-Session-Id: sess-close\r\n", text.len());
+                            let _ = stream.write_all(format!("{head}{text}").as_bytes()).await;
+                        }
+                        ("DELETE", _) => {
+                            del_count.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let head = response_head("200 OK", "application/json", "", 0);
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                fin_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {
+                            let head = response_head("202 Accepted", "application/json", "", 0);
+                            let _ = stream.write_all(head.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = HttpConfig {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+            auth: None,
+            timeout_ms: 4_000,
+        };
+        let conn = McpConnection::connect(
+            TransportConfig::Http(cfg),
+            Revision::R2025,
+            1,
+            1,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("2025 connect");
+
+        let c1 = conn.clone();
+        let c2 = conn.clone();
+        let t1 = tokio::spawn(async move { c1.close().await });
+        tokio::task::yield_now().await;
+        let t2 = tokio::spawn(async move { c2.close().await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let _ = tokio::join!(t1, t2);
+        })
+        .await
+        .expect("concurrent closes complete within DELETE budget");
+
+        assert!(delete_finished.load(Ordering::SeqCst), "second close must await in-flight DELETE completion");
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1, "only one DELETE sent");
+        conn.close().await;
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1, "repeat close is idempotent");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_close_waiter_still_finishes_cleanup_and_later_callers_join_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_started = Arc::new(AtomicBool::new(false));
+        let delete_finished = Arc::new(AtomicBool::new(false));
+        let delete_count = Arc::new(AtomicU64::new(0));
+        let start_flag = delete_started.clone();
+        let fin_flag = delete_finished.clone();
+        let del_count = delete_count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let start_flag = start_flag.clone();
+                let fin_flag = fin_flag.clone();
+                let del_count = del_count.clone();
+                tokio::spawn(async move {
+                    let Some((http_method, _headers, raw_body)) = read_one_http(&mut stream).await else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match (http_method.as_str(), method) {
+                        (_, "initialize") => {
+                            let res = json!({"jsonrpc":"2.0","id":body["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}});
+                            let text = res.to_string();
+                            let head = response_head("200 OK", "application/json", "Mcp-Session-Id: sess-drop\r\n", text.len());
+                            let _ = stream.write_all(format!("{head}{text}").as_bytes()).await;
+                        }
+                        ("DELETE", _) => {
+                            del_count.fetch_add(1, Ordering::SeqCst);
+                            start_flag.store(true, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let head = response_head("200 OK", "application/json", "", 0);
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                fin_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {
+                            let head = response_head("202 Accepted", "application/json", "", 0);
+                            let _ = stream.write_all(head.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = HttpConfig {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+            auth: None,
+            timeout_ms: 4_000,
+        };
+        let conn = McpConnection::connect(
+            TransportConfig::Http(cfg),
+            Revision::R2025,
+            1,
+            1,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("2025 connect");
+
+        // First close caller initiates cleanup; abort it mid-DELETE.
+        let c1 = conn.clone();
+        let t1 = tokio::spawn(async move { c1.close().await });
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !delete_started.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < start_deadline, "DELETE never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A second caller joins the same in-flight completion before t1 drops.
+        let c2 = conn.clone();
+        let t2 = tokio::spawn(async move { c2.close().await });
+        tokio::task::yield_now().await;
+        t1.abort();
+        let _ = t1.await;
+        assert!(!delete_finished.load(Ordering::SeqCst), "cleanup still in progress after caller drop");
+
+        // Joined waiter AND a brand-new close caller both return only after the
+        // original DELETE finished; no duplicate DELETE was issued.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            t2.await.expect("t2 not panicked");
+            conn.close().await;
+        })
+        .await
+        .expect("cleanup completes after initiator future dropped");
+        assert!(delete_finished.load(Ordering::SeqCst));
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -850,7 +1065,7 @@ mod tests {
                             let _ = stream.write_all(head.as_bytes()).await;
                         }
                         (_, "subscriptions/listen") => {
-                            let sub_id = id.clone();
+                            let sub_id = json!("srv-confirmed-sub-1");
                             let ack = json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":sub_id}}});
                             let wrong = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":999_999}}});
                             let right = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":sub_id}}});

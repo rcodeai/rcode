@@ -185,6 +185,12 @@ fn before_hook_rewrote_call(
     input.id != id || input.name != name || !hook_arguments_equal(&input.arguments, arguments)
 }
 
+/// Enforces the captured output ceiling on a recovered handoff-receipt outcome without
+/// reclassifying it or altering its settled error flag (`TOOL-API-03`, `MCP-ERR-01`).
+fn cap_handoff_outcome(outcome: ToolCallResult, max_output_chars: usize) -> ToolCallResult {
+    output::cap_result(outcome, max_output_chars)
+}
+
 /// Records whether the post-hook result is the exact authoritative wait output.
 ///
 /// The decision is made before the post-hook output cap so a hook that rewrites or expands
@@ -2592,7 +2598,7 @@ impl ToolRuntimeExecutor {
                         .as_ref()
                         .and_then(|receipt| receipt.outcome(&settlement_call_id))
                     {
-                        let mut outcome = outcome.clone();
+                        let mut outcome = cap_handoff_outcome(outcome, max_output_chars);
                         outcome.call_id = settlement_call_id.clone();
                         outcome.name = settlement_call_name.clone();
                         let status = if outcome.is_error {
@@ -2850,7 +2856,8 @@ impl ToolRuntimeExecutor {
                         .as_ref()
                         .and_then(|receipt| receipt.outcome(&settlement_call_id))
                     {
-                        let mut outcome = outcome.clone();
+                        let mut outcome =
+                            cap_handoff_outcome(outcome, workspace_policy.max_output_chars);
                         outcome.call_id = settlement_call_id.clone();
                         outcome.name = settlement_call_name.clone();
                         let status = if outcome.is_error {
@@ -3389,7 +3396,7 @@ impl ToolRuntimeExecutor {
                         .as_ref()
                         .and_then(|receipt| receipt.outcome(&call_id))
                     {
-                        let mut outcome = outcome.clone();
+                        let mut outcome = cap_handoff_outcome(outcome, max_output_chars);
                         outcome.call_id = call_id.clone();
                         outcome.name = settlement_name.clone();
                         if let Some(receipt) = handoff_receipt.as_ref() {
@@ -3822,7 +3829,30 @@ async fn trigger_tool_error(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_presentation_title;
+    use super::{cap_handoff_outcome, resolve_presentation_title};
+    use rcode_protocol::ToolCallResult;
+
+    #[test]
+    fn recovered_handoff_outcome_is_capped_once_preserving_raw_error() {
+        let raw_json_error = format!("{{\"is_error\":true,\"content\":\"{}\"}}", "é".repeat(500));
+        let settled = ToolCallResult {
+            call_id: "c1".to_string(),
+            name: "mcp".to_string(),
+            output: raw_json_error,
+            is_error: true,
+            truncated: false,
+            images: Vec::new(),
+        };
+        let capped = cap_handoff_outcome(settled, 128);
+        assert!(capped.is_error);
+        assert!(capped.truncated);
+        assert_eq!(capped.output.chars().count(), 128);
+
+        // Applying the ceiling again (receipt already bounded by MCP) never double-clips.
+        let twice = cap_handoff_outcome(capped.clone(), 128);
+        assert_eq!(twice, capped);
+        assert!(twice.truncated);
+    }
 
     #[test]
     fn presentation_title_separates_target_and_drops_equivalent_description() {

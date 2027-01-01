@@ -45,6 +45,7 @@ struct HandoffSettlementGuard {
     call_id: String,
     call_name: String,
     handoff: Arc<AtomicBool>,
+    max_output_chars: usize,
     disarmed: bool,
 }
 
@@ -62,14 +63,14 @@ impl Drop for HandoffSettlementGuard {
         let Some(receipt) = self.receipt.take() else {
             return;
         };
-        let _ = receipt.try_settle(ToolCallResult {
-            call_id: self.call_id.clone(),
-            name: self.call_name.clone(),
-            output: mcp_result_json(true, OUTCOME_UNKNOWN_MESSAGE, None),
-            is_error: true,
-            truncated: false,
-            images: Vec::new(),
-        });
+        let candidate = bounded_mcp_candidate(
+            &self.call_id,
+            &self.call_name,
+            &mcp_result_json(true, OUTCOME_UNKNOWN_MESSAGE, None),
+            true,
+            self.max_output_chars,
+        );
+        let _ = receipt.try_settle(candidate);
     }
 }
 
@@ -363,6 +364,7 @@ impl McpTool {
         args: Map<String, Value>,
         route_binding: Option<McpInvocationBinding>,
         receipt_name: &str,
+        max_output_chars: usize,
     ) -> CoreResult<String> {
         // 1. Executor binding verification pre-broker/pre-network (never minted by McpTool).
         let binding = route_binding.ok_or_else(fixed_error)?;
@@ -545,6 +547,7 @@ impl McpTool {
             call_id: binding.call_id().to_owned(),
             call_name: receipt_name.to_owned(),
             handoff: Arc::clone(&handoff_flag),
+            max_output_chars,
             disarmed: false,
         };
 
@@ -656,11 +659,25 @@ impl McpTool {
         match call_result {
             Ok(value) => {
                 let (is_error, output) = format_remote_result(&value);
-                Ok(settle_and_read(receipt.as_ref(), &binding, receipt_name, output, is_error))
+                Ok(settle_and_read(
+                    receipt.as_ref(),
+                    &binding,
+                    receipt_name,
+                    output,
+                    is_error,
+                    max_output_chars,
+                ))
             }
             Err(err) if err.input_required => {
                 let output = mcp_result_json(true, INPUT_REQUIRED_MESSAGE, None);
-                Ok(settle_and_read(receipt.as_ref(), &binding, receipt_name, output, true))
+                Ok(settle_and_read(
+                    receipt.as_ref(),
+                    &binding,
+                    receipt_name,
+                    output,
+                    true,
+                    max_output_chars,
+                ))
             }
             Err(err) => match err.phase {
                 CallPhase::PreHandoff => {
@@ -678,6 +695,7 @@ impl McpTool {
                                     receipt_name,
                                     output,
                                     true,
+                                    max_output_chars,
                                 ))
                             } else {
                                 Err(fixed_error())
@@ -687,13 +705,27 @@ impl McpTool {
                 }
                 CallPhase::Protocol => {
                     let output = mcp_result_json(true, REMOTE_FAILURE_MESSAGE, None);
-                    Ok(settle_and_read(receipt.as_ref(), &binding, receipt_name, output, true))
+                    Ok(settle_and_read(
+                        receipt.as_ref(),
+                        &binding,
+                        receipt_name,
+                        output,
+                        true,
+                        max_output_chars,
+                    ))
                 }
                 CallPhase::PostHandoffTimeout
                 | CallPhase::PostHandoffCancelled
                 | CallPhase::UncertainWrite => {
                     let output = mcp_result_json(true, OUTCOME_UNKNOWN_MESSAGE, None);
-                    Ok(settle_and_read(receipt.as_ref(), &binding, receipt_name, output, true))
+                    Ok(settle_and_read(
+                        receipt.as_ref(),
+                        &binding,
+                        receipt_name,
+                        output,
+                        true,
+                        max_output_chars,
+                    ))
                 }
             },
         }
@@ -704,25 +736,53 @@ fn same_tool_handle(tool: &Arc<dyn Tool>, expected: &McpTool) -> bool {
     Arc::as_ptr(tool) as *const () == expected as *const McpTool as *const ()
 }
 
+/// Builds the once-only handoff receipt candidate, classifying raw untruncated output before
+/// enforcing the captured Unicode-scalar ceiling (`MCP-ERR-01`, `TOOL-API-03`).
+fn bounded_mcp_candidate(
+    call_id: &str,
+    call_name: &str,
+    output: &str,
+    is_error: bool,
+    max_output_chars: usize,
+) -> ToolCallResult {
+    let is_error = is_error || mcp_output_is_error(output);
+    let (output, truncated) = match output.char_indices().nth(max_output_chars) {
+        Some((boundary, _)) => (output[..boundary].to_owned(), true),
+        None => (output.to_owned(), false),
+    };
+    ToolCallResult {
+        call_id: call_id.to_owned(),
+        name: call_name.to_owned(),
+        output,
+        is_error,
+        truncated,
+        images: Vec::new(),
+    }
+}
+
 fn settle_and_read(
     receipt: Option<&ToolHandoffReceipt>,
     binding: &McpInvocationBinding,
     call_name: &str,
     output: String,
     is_error: bool,
+    max_output_chars: usize,
 ) -> String {
     let Some(receipt) = receipt else {
         return output;
     };
-    let candidate = ToolCallResult {
-        call_id: binding.call_id().to_owned(),
-        name: call_name.to_owned(),
-        output,
+    let candidate = bounded_mcp_candidate(
+        binding.call_id(),
+        call_name,
+        &output,
         is_error,
-        truncated: false,
-        images: Vec::new(),
-    };
-    let _ = receipt.try_settle(candidate);
+        max_output_chars,
+    );
+    if receipt.try_settle(candidate) {
+        // First settlement stores the budget-bounded candidate in the shared receipt while
+        // returning raw untruncated output so the executor classifies raw and caps once.
+        return output;
+    }
     receipt
         .outcome(binding.call_id())
         .map(|settled| settled.output)
@@ -870,7 +930,7 @@ impl Tool for McpTool {
     async fn execute_with_route(
         &self,
         scope: &Scope,
-        _workspace_policy: &WorkspacePolicy,
+        workspace_policy: &WorkspacePolicy,
         args: Map<String, Value>,
         presentation: ToolPresentationHandle,
         route_binding: Option<McpInvocationBinding>,
@@ -881,7 +941,14 @@ impl Tool for McpTool {
         } else {
             outer_name.as_str()
         };
-        self.run_invocation(scope, args, route_binding, receipt_name).await
+        self.run_invocation(
+            scope,
+            args,
+            route_binding,
+            receipt_name,
+            workspace_policy.max_output_chars,
+        )
+        .await
     }
 }
 
@@ -917,6 +984,71 @@ mod tests {
         let sliced = &raw_err[..raw_err.len() - 10];
         assert!(!mcp_output_is_error(sliced));
         assert!(!mcp_output_is_error("{\"is_error\":false,\"content\":\"ok\"}"));
+    }
+
+    #[test]
+    fn receipt_candidate_classifies_raw_then_bounds_unicode_scalars() {
+        let raw_err = mcp_result_json(true, &"é😀".repeat(500), None);
+        let candidate = bounded_mcp_candidate("cap-1", "echo", &raw_err, false, 64);
+        assert!(candidate.is_error, "raw classification survives JSON clipping");
+        assert!(candidate.truncated);
+        assert_eq!(candidate.output.chars().count(), 64);
+        assert_eq!(candidate.output, raw_err[..candidate.output.len()]);
+
+        let exact = bounded_mcp_candidate("cap-2", "echo", "é😀x", false, 3);
+        assert_eq!(exact.output, "é😀x");
+        assert!(!exact.truncated);
+        assert!(!exact.is_error);
+
+        // Re-bounding an already bounded candidate is a zero-change no-op (no double-clip).
+        let again = bounded_mcp_candidate(
+            "cap-1",
+            "echo",
+            &candidate.output,
+            candidate.is_error,
+            64,
+        );
+        assert_eq!(again.output, candidate.output);
+        assert!(!again.truncated, "already bounded text is not clipped twice");
+        assert_eq!(again.output.chars().count(), 64);
+    }
+
+    #[test]
+    fn settle_and_read_bounds_receipt_at_first_settlement_without_raw_return_clip() {
+        let receipt = ToolHandoffReceipt::new();
+        let binding = McpInvocationBinding::new(
+            McpInvocationRoute::Native,
+            "settle-cap".to_owned(),
+            [7u8; 32],
+            11,
+        );
+        let raw_err = mcp_result_json(true, &"😀x".repeat(2_000), None);
+        let returned = settle_and_read(
+            Some(&receipt),
+            &binding,
+            "echo",
+            raw_err.clone(),
+            true,
+            128,
+        );
+        assert_eq!(returned, raw_err, "first settler returns raw output to executor");
+        let stored = receipt.outcome("settle-cap").expect("receipt settled");
+        assert_eq!(stored.output.chars().count(), 128);
+        assert!(stored.is_error);
+        assert!(stored.truncated);
+
+        // A later settle cannot overwrite or expand the stored bounded receipt, and the
+        // observed prior receipt output is already within the captured ceiling.
+        let later = settle_and_read(
+            Some(&receipt),
+            &binding,
+            "echo",
+            mcp_result_json(false, "short", None),
+            false,
+            128,
+        );
+        assert_eq!(later, stored.output);
+        assert!(receipt.outcome("settle-cap").is_some_and(|r| r.is_error));
     }
 
     #[test]

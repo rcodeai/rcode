@@ -26,6 +26,8 @@ pub(crate) const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_INDEX_CURSORS: usize = 256;
 pub(crate) const MAX_EVIDENCE: usize = 1024;
 pub(crate) const MAX_DESCRIPTION_SCALARS: usize = 256;
+/// Bounded restages of an in-flight `tools/list` batch after a live `config_generation` reload.
+const MAX_STAGE_RESTAGES: usize = 3;
 
 pub(crate) fn lock_sync<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -159,7 +161,19 @@ pub(crate) struct LiveTool {
 
 pub(crate) struct CursorRecord {
     pub publication_seq: Vec<(String, u64)>,
+    pub eligible_order_digest: [u8; 32],
     pub next_offset: usize,
+}
+
+/// One coherent published-state snapshot for an index page (`MCP-API-04`, `MCP-ACC-06`).
+pub(crate) struct IndexSnapshot {
+    pub items: Vec<PublishedTool>,
+    pub offset: usize,
+    pub counts: OmissionCounts,
+    pub publication_seq: Vec<(String, u64)>,
+    pub eligible_order_digest: [u8; 32],
+    pub page_size: usize,
+    pub max_chars: usize,
 }
 
 /// Selecting evidence recorded only by `tools/<ref>` provider `read` (`MCP-API-04`).
@@ -363,84 +377,129 @@ impl Discovery {
         &self,
         server_id: &str,
         identity_digest: &str,
-        config_generation: u64,
+        _config_generation: u64,
         attempt_id: u64,
         conn: &crate::transport::McpConnection,
         cancel: crate::transport::CancellationToken,
     ) -> CoreResult<bool> {
-        if cancel.is_cancelled() || self.shared.is_stop_ingress() {
-            return Ok(false);
-        }
         // Register the discovery run before any list I/O so overlapping discovery lifetimes
         // are known even when one run commits before the other stages its names.
         let run_id = self.begin_discovery_run(server_id);
         let _run_guard = DiscoveryRunGuard { discovery: self, run_id };
-        // Stage full tools/list privately; any page/cap failure drops everything.
-        let mut staged: Vec<Value> = Vec::new();
-        let mut seen_cursors: HashSet<String> = HashSet::new();
-        let mut next_cursor: Option<String> = None;
-        let mut completed = false;
-        for _page in 0..MAX_LIST_PAGES {
+        // Config reloads bump `config_generation` and restamp unchanged-connection slots.
+        // A batch staged across such an edit is never committed with its stale generation;
+        // instead restage event-driven on the live generation and same live connection
+        // (MCP-API-03 `(binding_identity_digest, config_generation, attempt_id)` currency).
+        let mut restages_left = MAX_STAGE_RESTAGES;
+        loop {
             if cancel.is_cancelled() || self.shared.is_stop_ingress() {
                 return Ok(false);
             }
-            let params = match &next_cursor {
-                None => serde_json::json!({}),
-                Some(cursor) => serde_json::json!({ "cursor": cursor }),
-            };
-            let result = conn
-                .request("tools/list", params, cancel.clone())
-                .await
-                .map_err(|_| fixed_error())?;
-            let tools = result
-                .get("tools")
-                .and_then(Value::as_array)
-                .ok_or_else(fixed_error)?;
-            staged.extend(tools.iter().cloned());
-            if staged.len() > MAX_LIST_ITEMS {
+            let target_generation = self.shared.config_generation();
+            if !self.batch_current(
+                server_id,
+                identity_digest,
+                target_generation,
+                attempt_id,
+                conn,
+            ) {
+                return Ok(false);
+            }
+            // Stage full tools/list privately; any page/cap failure drops everything.
+            let mut staged: Vec<Value> = Vec::new();
+            let mut seen_cursors: HashSet<String> = HashSet::new();
+            let mut next_cursor: Option<String> = None;
+            let mut completed = false;
+            for _page in 0..MAX_LIST_PAGES {
+                if cancel.is_cancelled() || self.shared.is_stop_ingress() {
+                    return Ok(false);
+                }
+                let params = match &next_cursor {
+                    None => serde_json::json!({}),
+                    Some(cursor) => serde_json::json!({ "cursor": cursor }),
+                };
+                let result = conn
+                    .request("tools/list", params, cancel.clone())
+                    .await
+                    .map_err(|_| fixed_error())?;
+                let tools = result
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .ok_or_else(fixed_error)?;
+                staged.extend(tools.iter().cloned());
+                if staged.len() > MAX_LIST_ITEMS {
+                    return Err(fixed_error());
+                }
+                match result.get("nextCursor") {
+                    None | Some(Value::Null) => {
+                        completed = true;
+                        break;
+                    }
+                    Some(Value::String(cursor)) => {
+                        if cursor.is_empty()
+                            || cursor.len() > MAX_CURSOR_BYTES
+                            || !seen_cursors.insert(cursor.clone())
+                        {
+                            return Err(fixed_error());
+                        }
+                        next_cursor = Some(cursor.clone());
+                    }
+                    Some(_) => return Err(fixed_error()),
+                }
+            }
+            if !completed {
                 return Err(fixed_error());
             }
-            match result.get("nextCursor") {
-                None | Some(Value::Null) => {
-                    completed = true;
-                    break;
+            if self.batch_current(
+                server_id,
+                identity_digest,
+                target_generation,
+                attempt_id,
+                conn,
+            ) {
+                let (counts, candidates) =
+                    filter_candidates(server_id, staged, &self.tool_registry);
+                let claim_names: HashSet<String> =
+                    candidates.iter().map(|c| c.name.clone()).collect();
+                let claim_id = self.register_staged_claim(server_id, claim_names);
+                if cancel.is_cancelled() || self.shared.is_stop_ingress() {
+                    self.release_staged_claim(claim_id);
+                    return Ok(false);
                 }
-                Some(Value::String(cursor)) => {
-                    if cursor.is_empty()
-                        || cursor.len() > MAX_CURSOR_BYTES
-                        || !seen_cursors.insert(cursor.clone())
-                    {
-                        return Err(fixed_error());
-                    }
-                    next_cursor = Some(cursor.clone());
+                match self.commit_staged(
+                    server_id,
+                    identity_digest,
+                    target_generation,
+                    attempt_id,
+                    conn,
+                    counts,
+                    candidates,
+                    claim_id,
+                    run_id,
+                ) {
+                    Ok(true) => return Ok(true),
+                    Err(error) => return Err(error),
+                    Ok(false) => {}
                 }
-                Some(_) => return Err(fixed_error()),
             }
-        }
-        if !completed {
-            return Err(fixed_error());
-        }
-        if !self.batch_current(server_id, identity_digest, config_generation, attempt_id, conn) {
+            // Generation changed (or batch went stale) before commit: restage only while the
+            // exact same connection/attempt is still live at the current generation.
+            if restages_left > 0
+                && !cancel.is_cancelled()
+                && !self.shared.is_stop_ingress()
+                && self.batch_current(
+                    server_id,
+                    identity_digest,
+                    self.shared.config_generation(),
+                    attempt_id,
+                    conn,
+                )
+            {
+                restages_left -= 1;
+                continue;
+            }
             return Ok(false);
         }
-        let (counts, candidates) = filter_candidates(server_id, staged, &self.tool_registry);
-        let claim_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
-        let claim_id = self.register_staged_claim(server_id, claim_names);
-        if cancel.is_cancelled() || self.shared.is_stop_ingress() {
-            self.release_staged_claim(claim_id);
-            return Ok(false);
-        }
-        self.commit_staged(
-            server_id,
-            identity_digest,
-            config_generation,
-            attempt_id,
-            conn,
-            counts,
-            candidates,
-            claim_id,
-            run_id,
-        )
     }
 
     fn begin_discovery_run(&self, server_id: &str) -> u64 {
@@ -504,18 +563,21 @@ impl Discovery {
         &self,
         server_id: &str,
         identity_digest: &str,
-        _config_generation: u64,
+        config_generation: u64,
         attempt_id: u64,
         conn: &crate::transport::McpConnection,
     ) -> bool {
-        self.shared.is_server_enabled(server_id)
+        // `MCP-API-03` / `MCP-INV-03`: the captured config generation itself must still be
+        // current and match the live connection slot's generation and attempt.
+        config_generation == self.shared.config_generation()
+            && self.shared.is_server_enabled(server_id)
             && self.shared.is_server_unfenced(server_id)
             && !self.shared.is_stop_ingress()
             && !self.root_scope.cancellation().is_cancelled()
             && self.shared.server_identity_digest(server_id).as_deref() == Some(identity_digest)
             && self
                 .shared
-                .live_connection(server_id, self.shared.config_generation(), attempt_id)
+                .live_connection(server_id, config_generation, attempt_id)
                 .is_some_and(|live| std::ptr::eq(live.as_ref(), conn))
     }
 
@@ -831,9 +893,9 @@ impl Discovery {
             );
         }
 
-        // Stamp current global call-stamp generation under the fence (mode-only edits restamp
-        // live maps instead of forcing rereads).
-        let generation = self.shared.config_generation();
+        // Stamp the verified batch generation under the mutation fence (`batch_current`
+        // above proved it equals `shared.config_generation()` and cannot change under fence).
+        let generation = config_generation;
         match self
             .deferred
             .replace_owner(&self.tool_registry, &token, declarations)
@@ -1129,39 +1191,181 @@ impl Discovery {
         lock_sync(&self.state).evidence.get(version).cloned()
     }
 
-    pub(crate) fn publication_seq_vec(&self) -> Vec<(String, u64)> {
-        lock_sync(&self.state).publication_seq_vec()
-    }
-
-    pub(crate) fn global_counts(&self) -> OmissionCounts {
-        lock_sync(&self.state).global_counts()
-    }
-
-    pub(crate) fn insert_cursor(&self, token: String, record: CursorRecord) {
-        lock_sync(&self.state).cursors.insert(token, record);
-    }
-
-    pub(crate) fn cursor_record(&self, token: &str) -> Option<(Vec<(String, u64)>, usize)> {
+    /// Captures cursor validation, `publication_seq`, global omission counts, index budget
+    /// settings and the caller's VFS-eligible sorted items from ONE coherent snapshot while
+    /// holding the process-wide mutation fence (`MCP-API-04`, `MCP-ACC-06`). Because config
+    /// edits (`apply_config`) and publication commits both acquire this fence, live policy,
+    /// generation, budget limits and published maps cannot mix generations here.
+    /// Caller must NOT already hold `mutation_fence` (non-reentrant; `vfs::read` holds none).
+    /// `caller_allows` applies the caller's `allowed_tools` and merged `ToolOverlay`; global
+    /// `counts` are independent of eligibility filtering.
+    pub(crate) fn index_snapshot(
+        &self,
+        cursor: Option<&str>,
+        caller_allows: &dyn Fn(&str) -> bool,
+    ) -> CoreResult<IndexSnapshot> {
+        let _fence = self.shared.mutation_fence();
         let state = lock_sync(&self.state);
-        state
-            .cursors
-            .get(token)
-            .map(|record| (record.publication_seq.clone(), record.next_offset))
-    }
-
-    pub(crate) fn index_items(&self) -> Vec<PublishedTool> {
-        let state = lock_sync(&self.state);
-        let mut items = Vec::new();
+        let page_size = self.shared.index_page_size();
+        let max_chars = self.shared.index_max_chars();
+        let publication_seq = state.publication_seq_vec();
+        let counts = state.global_counts();
+        let mut items: Vec<PublishedTool> = Vec::new();
         for map in state.maps.values() {
+            let context = map_context(map);
+            if !self.live_context_valid(&context) {
+                continue;
+            }
             for entry in map.tools.values() {
-                items.push(entry.clone());
+                if !caller_allows(&entry.tool_name) {
+                    continue;
+                }
+                // `Live(name)` root `DeferredToolSet` version equality (`MCP-API-03`).
+                if self
+                    .deferred
+                    .get(&entry.tool_name)
+                    .is_some_and(|decl| decl.version() == entry.declaration.version())
+                {
+                    items.push(entry.clone());
+                }
             }
         }
         items.sort_by(|left, right| {
             (left.server_id.as_str(), left.tool_name.as_str())
                 .cmp(&(right.server_id.as_str(), right.tool_name.as_str()))
         });
-        items
+        // Binds the caller's ordered eligible `(server, name, ref)` sequence.
+        let mut hasher = Sha256::new();
+        hasher.update((items.len() as u64).to_be_bytes());
+        for entry in &items {
+            for part in [&entry.server_id, &entry.tool_name, &entry.reference] {
+                hasher.update((part.len() as u64).to_be_bytes());
+                hasher.update(part.as_bytes());
+            }
+        }
+        let eligible_order_digest: [u8; 32] = hasher.finalize().into();
+        let offset = match cursor {
+            None => 0,
+            Some(token) => {
+                let Some(record) = state.cursors.get(token) else {
+                    return Err(fixed_error());
+                };
+                if record.publication_seq != publication_seq
+                    || record.eligible_order_digest != eligible_order_digest
+                {
+                    return Err(fixed_error());
+                }
+                record.next_offset
+            }
+        };
+        Ok(IndexSnapshot {
+            items,
+            offset,
+            counts,
+            publication_seq,
+            eligible_order_digest,
+            page_size,
+            max_chars,
+        })
+    }
+
+    pub(crate) fn insert_cursor(&self, token: String, record: CursorRecord) {
+        lock_sync(&self.state).cursors.insert(token, record);
+    }
+
+    /// Test-only publisher that runs real declaration/owner registration and map insertion so
+    /// `Live(name)` and VFS index reads observe genuine publication state without sockets.
+    #[cfg(test)]
+    pub(crate) fn seed_test_publication(
+        &self,
+        server_id: &str,
+        specs: &[(&str, &str)],
+        counts: OmissionCounts,
+    ) {
+        let _fence = self.shared.mutation_fence();
+        let identity_digest = self
+            .shared
+            .server_identity_digest(server_id)
+            .unwrap_or_else(|| "test-digest".to_owned());
+        let config_generation = self.shared.config_generation();
+        let mut tools = BTreeMap::new();
+        let mut declarations = Vec::new();
+        for (name, description) in specs {
+            let definition = ToolDefinition {
+                name: (*name).to_owned(),
+                description: (*description).to_owned(),
+                parameters: Vec::new(),
+                raw_json_schema: Some(serde_json::json!({"type":"object","properties":{}})),
+            };
+            let existing = self.find_server_tool(server_id, name);
+            let tool = Arc::new(McpTool::new(
+                Arc::clone(&self.shared),
+                self.self_weak(),
+                self.deferred.clone(),
+                Arc::clone(&self.tool_registry),
+                server_id.to_owned(),
+                (*name).to_owned(),
+                definition.clone(),
+            ));
+            let declaration =
+                DeferredToolDeclaration::new(tool.clone(), definition).expect("test declaration");
+            tool.set_bound_version(declaration.version());
+            let (ref_id, reference) = match &existing {
+                Some((_, prev)) => (prev.ref_id.clone(), prev.reference.clone()),
+                _ => {
+                    let id = fresh_hex_id();
+                    (id.clone(), format!("mcp://tools/{id}"))
+                }
+            };
+            declarations.push(declaration.clone());
+            tools.insert(
+                (*name).to_owned(),
+                PublishedTool {
+                    server_id: server_id.to_owned(),
+                    tool_name: (*name).to_owned(),
+                    description: (*description).to_owned(),
+                    declaration,
+                    reference,
+                    ref_id,
+                    tool_digest: [0; 32],
+                },
+            );
+        }
+        let token = {
+            let mut state = lock_sync(&self.state);
+            match state.tokens.get(server_id).cloned() {
+                Some(token) => token,
+                None => {
+                    let token = self.deferred.create_owner();
+                    state.tokens.insert(server_id.to_owned(), token.clone());
+                    token
+                }
+            }
+        };
+        let next_token = self
+            .deferred
+            .replace_owner(&self.tool_registry, &token, declarations)
+            .expect("test replace_owner");
+        let mut state = lock_sync(&self.state);
+        state.tokens.insert(server_id.to_owned(), next_token);
+        let publication_seq = state.next_publication_seq;
+        state.next_publication_seq = state.next_publication_seq.saturating_add(1);
+        let mut map = ServerMap {
+            server_id: server_id.to_owned(),
+            binding_identity_digest: identity_digest,
+            config_generation,
+            attempt_id: 1,
+            publication_seq,
+            counts,
+            tools: BTreeMap::new(),
+            by_ref: BTreeMap::new(),
+        };
+        for (_, entry) in tools {
+            map.insert(entry);
+        }
+        state.maps.insert(server_id.to_owned(), map);
+        drop(state);
+        self.catalog_seq.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1457,6 +1661,7 @@ mod tests {
                 format!("c{index}"),
                 CursorRecord {
                     publication_seq: vec![("s".into(), index as u64)],
+                    eligible_order_digest: [0; 32],
                     next_offset: index,
                 },
             );
@@ -2158,6 +2363,131 @@ mod tests {
         }
         assert!(deferred.get("shared").is_none());
         assert!(deferred.get("alpha").is_some());
+
+        conn.close().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mid_list_mode_reload_rejects_stale_generation_and_restages_on_live_connection() {
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = TestServer::start(
+            vec![valid_tool_item("alpha")],
+            Some(ServerListGate { seen: Some(seen_tx), release: release_rx }),
+        )
+        .await;
+        let config = test_config(&[("s1", server.port)]);
+        let (shared, discovery, deferred) = test_harness(config.clone());
+        let conn = connect_only(&shared, "s1", server.port, 5_000).await;
+        let digest = shared.server_identity_digest("s1").unwrap();
+        let generation_before = shared.config_generation();
+
+        let task = {
+            let discovery = Arc::clone(&discovery);
+            let digest = digest.clone();
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                discovery
+                    .discover_and_publish(
+                        "s1",
+                        &digest,
+                        generation_before,
+                        conn.attempt_id(),
+                        conn.as_ref(),
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("first list seen")
+            .expect("gate sender open");
+
+        // Mode/policy-only edit while tools/list is in flight restamps the live slot.
+        let mut mode = config.clone();
+        mode.always_show_schema = true;
+        mode.tool_mode = DeferredToolMode::Native;
+        assert!(shared.apply_config(mode));
+        let generation_after = shared.config_generation();
+        assert_ne!(generation_after, generation_before);
+        assert!(!discovery.batch_current(
+            "s1",
+            &digest,
+            generation_before,
+            conn.attempt_id(),
+            conn.as_ref(),
+        ));
+
+        let _ = release_tx.send(());
+        let published = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("discovery bounded")
+            .expect("task joined")
+            .expect("discovery result");
+        assert!(published, "batch restages at current generation and publishes");
+        assert_eq!(server.list_requests(), 2, "one restaged tools/list after reload");
+        let (ctx, _) = discovery.find_server_tool("s1", "alpha").expect("published map");
+        assert_eq!(ctx.config_generation, generation_after);
+        assert!(discovery.live_context_valid(&ctx));
+        assert!(deferred.get("alpha").is_some());
+
+        conn.close().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mid_list_reconnect_reload_rejects_stale_batch_without_publishing() {
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = TestServer::start(
+            vec![valid_tool_item("alpha")],
+            Some(ServerListGate { seen: Some(seen_tx), release: release_rx }),
+        )
+        .await;
+        let config = test_config(&[("s1", server.port)]);
+        let (shared, discovery, deferred) = test_harness(config.clone());
+        let conn = connect_only(&shared, "s1", server.port, 5_000).await;
+        let digest = shared.server_identity_digest("s1").unwrap();
+        let generation_before = shared.config_generation();
+
+        let task = {
+            let discovery = Arc::clone(&discovery);
+            let digest = digest.clone();
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                discovery
+                    .discover_and_publish(
+                        "s1",
+                        &digest,
+                        generation_before,
+                        conn.attempt_id(),
+                        conn.as_ref(),
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("first list seen")
+            .expect("gate sender open");
+
+        // Reconnect-class edit drops the old live connection slot: batch must NOT restage.
+        let mut reconnect = config.clone();
+        reconnect.servers.get_mut(&McpServerId::parse("s1").unwrap()).unwrap().timeout_ms = 7_000;
+        assert!(shared.apply_config(reconnect));
+        let _ = release_tx.send(());
+        let published = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("discovery bounded")
+            .expect("task joined")
+            .expect("discovery result");
+        assert!(!published);
+        assert!(discovery.find_server_tool("s1", "alpha").is_none());
+        assert!(deferred.get("alpha").is_none());
+        assert_eq!(server.list_requests(), 1);
 
         conn.close().await;
         server.shutdown().await;
