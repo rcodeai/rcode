@@ -3062,6 +3062,7 @@ async fn approval_preview_edit_modes_and_internal_preimage_read() {
             end_line: None,
             start_char: None,
             end_char: None,
+            default_read_chars: 8_000,
         })
     );
     let tag = hashline_tag(&read_results[0].output);

@@ -3,9 +3,9 @@
 //! Spec: PROTO-API-02
 
 use crate::{
-    AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, ModelSpec,
-    PrivateResultAccess, SessionDataCapability, SessionMeta, ToolCacheEpoch, ToolOverlay, TurnState,
-    WorkspacePolicy,
+    AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, DeferredToolSet,
+    ModelSpec, NativeToolSelections, PrivateResultAccess, ProjectedNativeToolSet, SessionDataCapability,
+    SessionMeta, ToolCacheEpoch, ToolHandoffReceipt, ToolOverlay, TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -43,6 +43,21 @@ pub const TOOL_OVERLAY: StateKey<ToolOverlay> = StateKey::new("tool.overlay");
 ///
 /// Spec: PROTO-API-02, PROTO-API-04, PROTO-INV-07
 pub const TOOL_CACHE_EPOCH: StateKey<ToolCacheEpoch> = StateKey::new("tool.cache_epoch");
+
+/// Canonical root deferred declaration set installed missing-only by MCP (`PROTO-API-04`).
+pub const TOOL_DEFERRED: StateKey<DeferredToolSet> = StateKey::new("tool.deferred");
+
+/// Live-session native tool selection handle installed by agent runtime (`PROTO-API-04`).
+pub const NATIVE_TOOL_SELECTIONS: StateKey<NativeToolSelections> =
+    StateKey::new("tool.native_selections");
+
+/// Accepted candidate's exact projected native tool set `P` (`PROTO-API-04`).
+pub const TOOL_PROJECTED_NATIVE: StateKey<ProjectedNativeToolSet> =
+    StateKey::new("tool.projected_native");
+
+/// Lease-owned once-only tool handoff settlement receipt (`PROTO-API-04`).
+pub const TOOL_HANDOFF_RECEIPT: StateKey<ToolHandoffReceipt> =
+    StateKey::new("tool.handoff_receipt");
 /// Synchronous display-only capture for a child execution (child turn scope).
 pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> =
     StateKey::new("child.display_sink");

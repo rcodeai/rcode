@@ -31,6 +31,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
   - `rcode-llm-providers`
   - `rcode-llm-balancer`
   - `rcode-tool-runtime`
+  - `rcode-mcp`
   - `rcode-skills` (draft contract: `../../extensions/skills/spec.md`, `SKL-API-01`)
   - `rcode-config-loader`
   - `rcode-config-command`
@@ -39,6 +40,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
   - `rcode-frontend-daemon`
   - `rcode-observability`
   - `rcode-vault` (replace after discovery with the preset's injected home before `build`, `VEX-API-01`; first access only, no startup storage probe). On macOS allow the OS to request Keychain access for this executable; refusal must not change custody.
+- **MCP Composition**: `rcode-mcp` is a direct dependency auto-discovered from Default Composed Extensions; its configuration, invocation/selection behavior and `/mcp` admission are owned by `MCP-API-01`–`MCP-API-06` and existing `DMN-API-03` trust rules, with native append capability and continuation owned by `PROTO-API-05`. `minimal` never links `rcode-mcp`.
 - **Cargo Features**:
   - `default = []`
 
@@ -63,6 +65,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 
 - **Dependencies**: Listed in `PDMN-API-01` plus `tokio` (`rt-multi-thread`, `macros`, `signal`).
 - **Configuration**: Standard config namespaces (`agent_runtime`, `session_store`, `vault` (`VEX-API-03`), `llm_providers`, `tool_runtime`, `shell`, `skills` (`SKL-API-02`), `config_loader`, `frontend` for shared status templates (`PROTO-API-09`), `frontend.daemon` for daemon-specific settings (`DMN-API-02`), `observability`, plus any user extension namespaces) in `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root, or the file selected by `RCODE_CONFIG`/`RCODE__CONFIG_LOADER__PATH`). No `data_store` directory settings and no new TOML key exist. No global lifecycle state store exists.
+- **MCP Namespace**: The optional `mcp` configuration namespace and its field defaults, validation and reload policy are owned solely by `MCP-API-01`; the preset supplies no servers or MCP field overrides and stores no MCP enablement state in TOML.
 - **Status**: The data-store component's own status is owned by `extensions/data_store/spec.md`; this preset specification defines composition only and does not approve that component.
 
 ## Acceptance / Verification

@@ -30092,6 +30092,7 @@ mod tests {
                 end_line: None,
                 start_char: None,
                 end_char: None,
+                default_read_chars: 8000,
             }),
         );
         let explicit_read = approval_preview_request(
@@ -30103,6 +30104,7 @@ mod tests {
                 end_line: Some(5),
                 start_char: Some(1),
                 end_char: Some(70),
+                default_read_chars: 8000,
             }),
         );
         let (mut surface, _sender) = approval_test_surface(100, 28);
@@ -30144,6 +30146,92 @@ mod tests {
         );
         assert!(!explicit.contains("Read (default selection)"), "{explicit}");
         assert_eq!(surface.active_approval_id(), Some("preview-read-explicit"));
+
+        let legacy: FileApprovalPreview =
+            serde_json::from_str(r#"{"kind":"read"}"#).expect("legacy read preview decodes");
+        assert_eq!(
+            legacy,
+            FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: 8000,
+            }
+        );
+        let mut explicit_high = explicit_read.clone();
+        if let Some(FileApprovalPreview::Read {
+            default_read_chars, ..
+        }) = &mut explicit_high.preview
+        {
+            *default_read_chars = 12500;
+        }
+        for (request, needle) in [
+            (
+                approval_preview_request(
+                    "preview-read-custom",
+                    "read custom slice",
+                    approval_real_file_operation(FileOperation::Read, "/work/docs", "wide.txt"),
+                    Some(FileApprovalPreview::Read {
+                        start_line: None,
+                        end_line: None,
+                        start_char: None,
+                        end_char: None,
+                        default_read_chars: 12500,
+                    }),
+                ),
+                "First 12500 characters",
+            ),
+            (
+                approval_preview_request(
+                    "preview-read-zero",
+                    "read uncapped slice",
+                    approval_real_file_operation(FileOperation::Read, "/work/docs", "huge.txt"),
+                    Some(FileApprovalPreview::Read {
+                        start_line: None,
+                        end_line: None,
+                        start_char: None,
+                        end_char: None,
+                        default_read_chars: 0,
+                    }),
+                ),
+                "Default character cap is disabled",
+            ),
+        ] {
+            surface
+                .set_approvals(std::slice::from_ref(&request))
+                .await
+                .unwrap();
+            let compact = approval_panel_text(&surface);
+            assert!(compact.contains(needle), "{compact}");
+            assert!(!compact.contains("8,000"), "{compact}");
+            assert!(!compact.contains("First 0 characters"), "{compact}");
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+            let opened = approval_frame(&surface);
+            assert!(opened.contains(needle), "{opened}");
+            assert!(!opened.contains("8,000"), "{opened}");
+            assert!(!opened.contains("First 0 characters"), "{opened}");
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+        }
+
+        surface
+            .set_approvals(std::slice::from_ref(&explicit_high))
+            .await
+            .unwrap();
+        let explicit_high_text = approval_panel_text(&surface);
+        assert!(explicit_high_text.contains("Inclusive bounds:"), "{explicit_high_text}");
+        assert!(!explicit_high_text.contains("12500"), "{explicit_high_text}");
+        assert!(!explicit_high_text.contains("8,000"), "{explicit_high_text}");
     }
 
     #[tokio::test]

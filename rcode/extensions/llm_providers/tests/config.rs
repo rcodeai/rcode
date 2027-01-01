@@ -57,6 +57,7 @@ fn provider_settings_debug_redacts_keys_and_header_values() {
             ("authorization".to_string(), "Bearer header-secret".to_string()),
             ("x-request-id".to_string(), "visible-name".to_string()),
         ]),
+        native_tool_append: false,
     };
     let rendered = format!("{settings:?}");
     assert!(rendered.contains("[REDACTED]"));
@@ -89,6 +90,7 @@ fn provider_entry_debug_redacts_inline_api_key() {
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: HashMap::new(),
+        native_tool_append: false,
     };
     let rendered = format!("{entry:?}");
     assert!(rendered.contains("[REDACTED]"));
@@ -120,6 +122,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                         "x-org".to_string(),
                         "acme".to_string(),
                     )]),
+                    native_tool_append: false,
                 },
             ),
             (
@@ -138,6 +141,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                     default_timeout_ms: None,
                     default_max_retries: None,
                     extra_headers: HashMap::new(),
+                    native_tool_append: false,
                 },
             ),
         ]),

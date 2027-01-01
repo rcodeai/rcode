@@ -1214,7 +1214,7 @@ async fn balance_rebalance(
     let (status, content) = match &result {
         Ok(outcome) => (
             if outcome.pending > 0 { ActivityStatus::Partial } else if outcome.moved == 0 { ActivityStatus::NoOp } else { ActivityStatus::Succeeded },
-            format!("Balance rebalance: {} moved, {} pending, {} unchanged.", outcome.moved, outcome.pending, outcome.unchanged),
+            outcome.message(),
         ),
         Err(CoreError::Cancelled) => (ActivityStatus::Cancelled, "Balance rebalance cancelled.".to_string()),
         Err(_) => (ActivityStatus::Failed, "Balance rebalance failed.".to_string()),
@@ -3546,6 +3546,9 @@ mod tests {
             if group == Some("fail") {
                 return Err(CoreError::Config("private failure".to_string()));
             }
+            if group == Some("noop") {
+                return Ok(rcode_protocol::RebalanceOutcome { moved: 0, pending: 0, unchanged: 4 });
+            }
             Ok(rcode_protocol::RebalanceOutcome { moved: 1, pending: 2, unchanged: 3 })
         }
 
@@ -3595,6 +3598,17 @@ mod tests {
         assert_eq!(notices[0].payload.operation_id.as_ref().unwrap(), &events[0].payload.operation_id);
         assert_eq!(notices[0].payload.kind, operation_message_kinds::BALANCE_REBALANCE);
         assert_eq!(notices[0].payload.source, source);
+        assert_eq!(notices[0].payload.content, rcode_protocol::RebalanceOutcome { moved: 1, pending: 2, unchanged: 3 }.message());
+
+        // Spec: BAL-API-05 / PROTO-API-05 — pending == 0 uses the concise wording and status mapping.
+        let result = balance_rebalance(&root, source, json!({"provider": "noop"})).await.unwrap();
+        assert_eq!(result["outcome"], json!({"moved": 0, "pending": 0, "unchanged": 4}));
+        let events = activity.drain_observer_snapshot().unwrap();
+        let notices = messages.drain_observer_snapshot().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(events[0].payload.status, ActivityStatus::NoOp);
+        assert_eq!(notices[0].payload.content, "Balance rebalance: 0 moved, 0 pending, 4 unchanged.");
     }
 
     #[tokio::test]

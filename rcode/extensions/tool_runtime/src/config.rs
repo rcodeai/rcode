@@ -32,6 +32,7 @@ const DEFAULT_TIMEOUT_MS_FIELD: &str = "default_timeout_ms";
 const BGTASK_AUTO_AFTER_MS_FIELD: &str = "bgtask_auto_after_ms";
 const BGTASK_WAKE_DELAY_MS_FIELD: &str = "bgtask_wake_delay_ms";
 const MAX_OUTPUT_CHARS_FIELD: &str = "max_output_chars";
+const DEFAULT_READ_CHARS_FIELD: &str = "default_read_chars";
 const EDIT_MODE_FIELD: &str = "edit_mode";
 const EDIT_RULES_FIELD: &str = "edit_rules";
 const FILE_POLICY_FIELD: &str = "file_policy";
@@ -69,6 +70,8 @@ const BGTASK_WAKE_DELAY_MS_RESOLVER: DurationResolver =
     DurationResolver::new(DurationUnit::Milliseconds);
 /// Declared scalar count unit for `max_output_chars`.
 const MAX_OUTPUT_CHARS_RESOLVER: CountResolver = CountResolver::new();
+/// Declared scalar count unit for `default_read_chars`.
+const DEFAULT_READ_CHARS_RESOLVER: CountResolver = CountResolver::new();
 
 pub(crate) fn resolve_workspace_root(
     value: &Value,
@@ -91,6 +94,10 @@ pub(crate) fn resolve_bgtask_wake_delay_ms(value: &Value) -> Result<u64, ConfigV
 
 pub(crate) fn resolve_max_output_chars(value: &Value) -> Result<usize, ConfigValueError> {
     MAX_OUTPUT_CHARS_RESOLVER.resolve_usize(value, MAX_OUTPUT_CHARS_FIELD)
+}
+
+pub(crate) fn resolve_default_read_chars(value: &Value) -> Result<usize, ConfigValueError> {
+    DEFAULT_READ_CHARS_RESOLVER.resolve_usize(value, DEFAULT_READ_CHARS_FIELD)
 }
 
 /// Edit tool grammar selection (`TOOL-API-02`).
@@ -794,6 +801,8 @@ struct RawToolRuntimeConfig {
     #[serde(default, deserialize_with = "present_value")]
     max_output_chars: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
+    default_read_chars: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
     max_parallel_calls: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     enable_builtin_fs: Option<Value>,
@@ -846,6 +855,10 @@ impl RawToolRuntimeConfig {
         let max_output_chars = match self.max_output_chars {
             Some(value) => resolve_max_output_chars(&value).map_err(ConfigReadError::Value)?,
             None => defaults.max_output_chars,
+        };
+        let default_read_chars = match self.default_read_chars {
+            Some(value) => resolve_default_read_chars(&value).map_err(ConfigReadError::Value)?,
+            None => defaults.default_read_chars,
         };
         let max_parallel_calls = match self.max_parallel_calls {
             Some(value) => serde_json::from_value::<usize>(value)
@@ -913,6 +926,7 @@ impl RawToolRuntimeConfig {
             bgtask_auto_after_ms,
             bgtask_wake_delay_ms,
             max_output_chars,
+            default_read_chars,
             max_parallel_calls,
             enable_builtin_fs,
             enable_bgtask,
@@ -1005,6 +1019,8 @@ pub struct ToolRuntimeConfig {
     pub bgtask_wake_delay_ms: u64,
     /// Maximum output per tool call in Unicode scalar values (`>= 256`).
     pub max_output_chars: usize,
+    /// Default whole-file read character budget when no explicit selector is supplied (`0` disables only this default cap).
+    pub default_read_chars: usize,
     /// Maximum number of tool calls executed concurrently within one batch (`>= 1`).
     pub max_parallel_calls: usize,
     /// Exposes the built-in `read`, `write`, and `edit` tools when true.
@@ -1042,6 +1058,7 @@ impl Default for ToolRuntimeConfig {
             bgtask_auto_after_ms: 120_000,
             bgtask_wake_delay_ms: 5_000,
             max_output_chars: 64 * 1024,
+            default_read_chars: 8_000,
             max_parallel_calls: 8,
             enable_builtin_fs: true,
             enable_bgtask: true,
@@ -1249,6 +1266,7 @@ mod tests {
         assert_eq!(configuration.bgtask_auto_after_ms, 120_000);
         assert_eq!(configuration.bgtask_wake_delay_ms, 5_000);
         assert_eq!(configuration.max_output_chars, 64 * 1024);
+        assert_eq!(configuration.default_read_chars, 8_000);
         assert_eq!(configuration.max_parallel_calls, 8);
         assert!(configuration.enable_builtin_fs);
         assert!(configuration.enable_bgtask);
@@ -1399,6 +1417,55 @@ mod tests {
     }
 
     #[test]
+    fn default_read_chars_resolves_counts_zero_and_rejects_invalid_values_free() {
+        assert_eq!(ToolRuntimeConfig::default().default_read_chars, 8_000);
+        assert_eq!(resolve(json!({}), None).expect("empty section").default_read_chars, 8_000);
+        for (raw, expected) in [
+            (json!(0), 0usize),
+            (json!(8_000), 8_000),
+            (json!(12_000), 12_000),
+            (json!("8k"), 8_000),
+            (json!("8K"), 8_000),
+            (json!("1.5k"), 1_500),
+            (json!("0k"), 0),
+        ] {
+            let configuration = resolve(json!({ "default_read_chars": raw }), None)
+                .expect("valid default_read_chars resolves");
+            assert_eq!(configuration.default_read_chars, expected, "{raw}");
+            assert!(configuration.validate().is_ok());
+        }
+
+        for (raw, code) in [
+            (json!(-1), "invalid_value"),
+            (json!(null), "invalid_type"),
+            (json!(true), "invalid_type"),
+            (json!(1.5), "invalid_value"),
+            (json!("8KiB"), "unsupported_unit"),
+            (json!("8000"), "invalid_syntax"),
+            (json!(" 8k"), "invalid_syntax"),
+            (json!("+8k"), "invalid_syntax"),
+            (json!("-1k"), "invalid_syntax"),
+            (json!("1e3k"), "invalid_syntax"),
+            (json!("0.0001k"), "inexact_conversion"),
+            (json!("18446744073709551616k"), "overflow"),
+        ] {
+            let error = resolve(json!({ "default_read_chars": raw }), None)
+                .expect_err("invalid default_read_chars rejects");
+            let ConfigReadError::Value(error) = error else {
+                panic!("expected value error for {raw}");
+            };
+            assert_eq!(error.kind().code(), code, "{raw}");
+            assert_eq!(error.field(), "default_read_chars");
+            assert!(!error.to_string().contains("18446744073709551616"));
+        }
+        assert!(read_section(
+            &json!({ "default_read_bytes": 8_000 }),
+            &context(None),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn invalid_duration_syntax_and_units_are_rejected() {
         for raw in ["1.5s", "1 s", "1000", "+1s", "1e3ms", "1ms2s"] {
             let error = resolve(json!({ "default_timeout_ms": raw }), None)
@@ -1485,6 +1552,10 @@ mod tests {
             (json!({ "default_timeout_ms": "1.5s" }), "default_timeout_ms", "invalid_syntax"),
             (json!({ "bgtask_wake_delay_ms": "1w" }), "bgtask_wake_delay_ms", "unsupported_unit"),
             (json!({ "max_output_chars": "not-a-size" }), "max_output_chars", "invalid_syntax"),
+            (json!({ "default_read_chars": -1 }), "default_read_chars", "invalid_value"),
+            (json!({ "default_read_chars": null }), "default_read_chars", "invalid_type"),
+            (json!({ "default_read_chars": "8KiB" }), "default_read_chars", "unsupported_unit"),
+            (json!({ "default_read_chars": "8000" }), "default_read_chars", "invalid_syntax"),
             (json!({ "enable_builtin_fs": "true" }), "enable_builtin_fs", "invalid_type"),
             (json!({ "enable_bgtask": "true" }), "enable_bgtask", "invalid_type"),
             (json!({ "enable_dynamic_tool": 1 }), "enable_dynamic_tool", "invalid_type"),
@@ -1636,6 +1707,7 @@ mod tests {
         assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
         assert_eq!(defaults.max_output_chars, 64 * 1024);
+        assert_eq!(defaults.default_read_chars, 8_000);
         assert_eq!(defaults.max_parallel_calls, 8);
         assert!(defaults.enable_builtin_fs);
         assert!(defaults.enable_bgtask);

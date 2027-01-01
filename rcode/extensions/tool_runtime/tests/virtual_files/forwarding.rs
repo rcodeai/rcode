@@ -1,7 +1,9 @@
 //! Focused virtual forwarding scenarios (`TOOL-API-06`, `TOOL-ACC-17`, `PROTO-API-04`,
 //! `PROTO-ACC-25`).
 
-use super::common::{call, caller, initialized, section_with};
+use super::common::{
+    call, caller, config_document, execute, init, initialized, section_with, PinnedRun,
+};
 use super::support::{
     disk_forward, first_header, fixture_with, header_tag, provider_with, register_provider,
     set_route, set_route_for, virtual_forward,
@@ -1343,6 +1345,7 @@ async fn approval_preview_forwarded_hops_reuse_invocation_preview() {
         end_line: Some(1),
         start_char: Some(1),
         end_char: Some(4),
+        default_read_chars: 8_000,
     };
     let target_for_check = target.clone();
     let source_for_check = source.clone();
@@ -1495,6 +1498,7 @@ async fn approval_preview_forwarded_hops_reuse_invocation_preview() {
                     end_line: Some(1),
                     start_char: None,
                     end_char: None,
+                    default_read_chars: 8_000,
                 })
             );
             ApprovalResponse::Allow
@@ -1519,4 +1523,211 @@ async fn approval_preview_forwarded_hops_reuse_invocation_preview() {
         &approvals[1].operation,
         ApprovalOperation::File { path, .. } if path == &disk_file
     ));
+}
+
+fn pinned_read_preview(default_read_chars: usize) -> FileApprovalPreview {
+    FileApprovalPreview::Read {
+        start_line: None,
+        end_line: None,
+        start_char: None,
+        end_char: None,
+        default_read_chars,
+    }
+}
+
+#[tokio::test]
+async fn forwarded_multi_hop_preview_default_read_chars_pinned_across_broker_wait_reload() {
+    use std::collections::HashSet;
+
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().canonicalize().unwrap();
+    let rules = json!([
+        {"path": "alias://secret", "operation": "read", "action": "ask"},
+        {"path": "mem://secret", "operation": "read", "action": "ask"}
+    ]);
+    let section_for = |default_read_chars: usize| {
+        let mut section = section_with(&workspace, json!({
+            "edit_mode": "apply_patch",
+            "default_read_chars": default_read_chars,
+            "max_output_chars": 30_000,
+        }));
+        section["virtual_files"] = rules.clone();
+        section
+    };
+    let (root, authority) =
+        rcode_core::Scope::new_root_with_config_source(config_document(section_for(12_000)));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+
+    let content: String = (0..150)
+        .map(|line| format!("L{line:03}-{}\n", "x".repeat(94)))
+        .collect();
+    let target = std::sync::Arc::new(super::TextProvider::default());
+    target
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .insert("secret".into(), (content.clone(), 1));
+    register_provider(&root, "mem", &target);
+    let source = provider_with(Some(virtual_forward("mem://secret")), &[]);
+    register_provider(&root, "alias", &source);
+
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let task_scope = scope.clone();
+    let first_task = tokio::spawn(async move {
+        execute(
+            &task_scope,
+            vec![call("multi-pin", "read", json!({ "path": "alias://secret" }))],
+        )
+        .await
+    });
+
+    let mut seen = HashSet::new();
+    let mut revision = owner.revision();
+    let hop1 = loop {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| !seen.contains(&request.request_id))
+        {
+            break request;
+        }
+        revision = owner
+            .wait_for_change(revision)
+            .await
+            .expect("approval owner open");
+    };
+    seen.insert(hop1.request_id.clone());
+    assert_eq!(hop1.preview, Some(pinned_read_preview(12_000)));
+    assert!(matches!(
+        &hop1.operation,
+        ApprovalOperation::VirtualFile { path, .. } if path == "alias://secret"
+    ));
+
+    run.reload(config_document(section_for(0))).await;
+    owner
+        .respond(&hop1.request_id, true, None)
+        .expect("allow hop 1 after reload");
+
+    let hop2 = loop {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| !seen.contains(&request.request_id))
+        {
+            break request;
+        }
+        revision = owner
+            .wait_for_change(revision)
+            .await
+            .expect("approval owner open");
+    };
+    seen.insert(hop2.request_id.clone());
+    assert_eq!(
+        hop2.preview,
+        Some(pinned_read_preview(12_000)),
+        "second hop materialized after reload must keep invocation-pinned 12,000"
+    );
+    assert!(matches!(
+        &hop2.operation,
+        ApprovalOperation::VirtualFile { path, .. } if path == "mem://secret"
+    ));
+    owner
+        .respond(&hop2.request_id, true, None)
+        .expect("allow hop 2");
+
+    let results = first_task.await.expect("first read task joins");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let value = envelope(&results[0], "success", &["alias://secret"]);
+    let out = value["results"][0]["output"].as_str().unwrap();
+    assert!(out.starts_with(&content.chars().take(12_000).collect::<String>()));
+    assert!(out.contains("[omitted content:") && out.contains("15000 characters"));
+    assert_eq!(value["results"][0]["truncated"], json!(true));
+
+    // A call started after reload samples 0 and carries it on both hop previews.
+    let (after, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("after", "read", json!({ "path": "alias://secret" }))],
+        |request| {
+            assert_eq!(request.preview, Some(pinned_read_preview(0)));
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert_eq!(approvals.len(), 2);
+    let after_value = envelope(&after[0], "success", &["alias://secret"]);
+    let after_out = after_value["results"][0]["output"].as_str().unwrap();
+    assert_eq!(after_out, content);
+    assert_eq!(after_value["results"][0]["truncated"], json!(false));
+
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn forwarded_read_tight_output_preserves_default_hint_and_zero_cap_truthfulness() {
+    let body: String = (0..60)
+        .map(|line| format!("L{line:03}-{}\n", "x".repeat(92)))
+        .collect(); // 60 lines x 98 scalars = 5,880 characters, LF endings
+    let rules = json!([
+        {"path": "alias://*", "action": "allow"},
+        {"path": "mem://*", "action": "allow"}
+    ]);
+
+    let total_chars = body.chars().count();
+    assert!(total_chars > 4_000);
+    let (_temp, root, mem) = fixture_with(
+        rules.clone(),
+        json!({ "default_read_chars": 4_000, "max_output_chars": 600 }),
+    )
+    .await;
+    mem.0
+        .lock()
+        .unwrap()
+        .files
+        .insert("note".into(), (body.clone(), 1));
+    let source = provider_with(Some(virtual_forward("mem://note")), &[]);
+    register_provider(&root, "alias", &source);
+
+    let read = run(&caller(&root), "read", json!({"path": "alias://note"})).await;
+    assert!(!read.is_error, "{}", read.output);
+    let value = envelope(&read, "success", &["alias://note"]);
+    let out = value["results"][0]["output"].as_str().unwrap();
+    assert!(
+        out.contains("[omitted content:") && out.contains(&format!("{total_chars} characters")),
+        "omission hint must survive serialized envelope clipping: {out}"
+    );
+    assert!(out.contains("60 lines"), "hint keeps total line count: {out}");
+    assert_eq!(value["results"][0]["truncated"], json!(true));
+    assert!(read.truncated);
+
+    let (_temp_zero, root_zero, mem_zero) = fixture_with(
+        rules,
+        json!({ "default_read_chars": 0, "max_output_chars": 600 }),
+    )
+    .await;
+    mem_zero
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .insert("note".into(), (body.clone(), 1));
+    let source_zero = provider_with(Some(virtual_forward("mem://note")), &[]);
+    register_provider(&root_zero, "alias", &source_zero);
+    let zero = run(&caller(&root_zero), "read", json!({"path": "alias://note"})).await;
+    assert!(!zero.is_error, "{}", zero.output);
+    let zero_value = envelope(&zero, "success", &["alias://note"]);
+    let zero_out = zero_value["results"][0]["output"].as_str().unwrap();
+    assert!(!zero_out.contains("[omitted content:"), "no default hint at zero: {zero_out}");
+    assert_eq!(zero_value["results"][0]["truncated"], json!(true), "hard cap still bounds at zero");
+    assert!(zero.truncated);
 }

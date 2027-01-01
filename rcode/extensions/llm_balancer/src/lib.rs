@@ -13,6 +13,8 @@ mod scheduler;
 mod config_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod scheduler_tests;
 
 use std::sync::Arc;
 use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope};

@@ -173,6 +173,7 @@ fn debug_redacts_continuation_payloads_without_changing_serialization() {
         max_retries: None,
         thinking_level: None,
         extra: request_extra,
+        native_tool_appends: Vec::new(),
     };
     let request_debug = format!("{request:?}");
     assert!(!request_debug.contains(SENTINEL));
@@ -363,6 +364,7 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
                 (TOOL_PRESENTATION_KEY, json!({"version": 1, "execution_id": "request-view"})),
             ],
         ),
+        native_tool_appends: Vec::new(),
     }
 }
 

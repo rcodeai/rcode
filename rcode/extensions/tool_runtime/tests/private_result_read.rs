@@ -206,6 +206,7 @@ impl VirtualFileProvider for ThirdPartyProbeProvider {
             turn: request.turn.clone(),
             intent: FileOperation::Read,
             path: "amber-fox-glow".to_string(),
+            detail_max_chars: None,
         };
         let artifact_read = artifact_handle
             .provider()
@@ -403,6 +404,38 @@ async fn default_preview_uses_existing_scalar_cap_and_artifact_totals() {
     assert!(!body.contains(&"x".repeat(8_001)));
     assert!(body.contains("9000 characters"), "{}", body);
     assert!(body.contains("1 lines"), "{}", body);
+}
+
+#[tokio::test]
+async fn artifact_nonexplicit_read_uses_captured_default_read_chars() {
+    let temp = TempDir::new().unwrap();
+    let content = "α".repeat(15_000);
+    for (default_read_chars, expected_clipped) in [(12_000, true), (0, false)] {
+        let (root, _extension) = initialized(section_with(
+            temp.path(),
+            json!({ "default_read_chars": default_read_chars, "max_output_chars": 30_000 }),
+        ))
+        .await;
+        let grant = Arc::new(TestGrant::default());
+        grant.insert(
+            "amber-fox-glow",
+            Entry::Found(artifact("amber-fox-glow", "shell", &content, true)),
+        );
+        let scope = caller_with_grant(&root, Arc::clone(&grant));
+        let result = read(&scope, json!({ "path": "artifact://amber-fox-glow" })).await;
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.truncated, expected_clipped, "{}", result.output);
+        let body = output(&result);
+        assert!(body.starts_with(COMPLETE_PREFIX), "{body}");
+        let selected = &body[COMPLETE_PREFIX.len()..];
+        let source_part = selected.split("\n\n[omitted content:").next().unwrap();
+        assert_eq!(source_part.chars().count(), if expected_clipped { 12_000 } else { 15_000 });
+        if expected_clipped {
+            assert!(body.contains("15000 characters"), "{body}");
+        } else {
+            assert!(!body.contains("[omitted content:"), "{body}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -922,6 +955,7 @@ async fn disabled_result_read_denies_direct_and_forwarded_before_lookup_and_relo
             .expect("turn state value"),
         intent: FileOperation::Read,
         path: "amber-fox-glow".to_string(),
+        detail_max_chars: None,
     };
     let direct_error = handle
         .provider()
@@ -1165,6 +1199,7 @@ impl Tool for DelayedDirectReadTool {
                 .expect("turn state value"),
             intent: FileOperation::Read,
             path: "amber-fox-glow".to_string(),
+            detail_max_chars: None,
         };
         let result = handle.provider().read(scope, &request).await;
         *self.denied.lock().unwrap() = Some(result.is_err());

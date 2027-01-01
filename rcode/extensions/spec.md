@@ -19,6 +19,7 @@ extensions/
 ├── skills/                   # Package: rcode-skills (SKL-API-01..06)
 ├── provider_command/         # Package: rcode-provider-command
 ├── config_command/           # Package: rcode-config-command
+├── mcp/                      # Package: rcode-mcp (MCP-API-01..06; composed by chatbot/daemon, excluded from minimal)
 ├── context_management/       # Package: rcode-context-management (CTX-API-01)
 ├── vault/                    # Package: rcode-vault
 │   ├── Cargo.toml

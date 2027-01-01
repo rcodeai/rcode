@@ -359,6 +359,11 @@ fn prepare_request_body(
     chat_protocol: ChatProtocol,
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<PreparedRequest> {
+    if !req.native_tool_appends.is_empty() {
+        return Err(external(format!(
+            "{provider_id} Chat Completions does not support native tool appends"
+        )));
+    }
     if req.extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY) {
         return Err(external("Chat Completions cannot replay native compaction"));
     }
@@ -1583,6 +1588,7 @@ mod tests {
             messages: vec![user, DialogMessage::assistant("", vec![call], 2), result],
             tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
             streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
+            native_tool_appends: Vec::new(),
         };
         let body = super::prepare_request_body(&req, false, "test", ChatProtocol::Generic, None).unwrap().body;
         assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], "data:image/png;base64,YWJj");
@@ -1699,6 +1705,7 @@ mod model_listing_tests {
                     "x-route-label".to_string(),
                     "chat-test".to_string(),
                 )]),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             Arc::new(crate::config::SystemEnv),
@@ -1757,6 +1764,7 @@ mod model_listing_tests {
                     "x-route-label".to_string(),
                     "chat-test".to_string(),
                 )]),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             Arc::new(crate::config::SystemEnv),
@@ -1797,6 +1805,7 @@ mod model_listing_tests {
                 ))),
                 default_timeout_ms: Some(1_000),
                 default_max_retries: Some(0),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             Arc::new(crate::config::SystemEnv),
@@ -1818,5 +1827,38 @@ mod model_listing_tests {
 
         let requests = server.await.expect("join local model server");
         assert_eq!(requests.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod native_append_guard_tests {
+    use super::*;
+    use rcode_protocol::NativeToolAppend;
+
+    // Spec: LLM-ACC-19(e): openai_compat rejects nonempty ledgers locally in its real builder
+    // (shared by complete/stream) while keeping default trait capability/preflight opted out.
+    #[test]
+    fn chat_completions_builder_rejects_native_tool_appends() {
+        let req = LlmRequest {
+            provider: "compat".to_string(),
+            model: "m".to_string(),
+            system_prompt: None,
+            messages: vec![DialogMessage::user("hi", 1)],
+            tools: Vec::new(),
+            native_tool_appends: vec![NativeToolAppend {
+                before_message: 1,
+                add: Vec::new(),
+                remove: Vec::new(),
+            }],
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: Map::new(),
+        };
+        assert!(prepare_request_body(&req, false, "compat", ChatProtocol::Generic, None).is_err());
+        assert!(prepare_request_body(&req, true, "compat", ChatProtocol::Generic, None).is_err());
     }
 }

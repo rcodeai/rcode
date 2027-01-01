@@ -180,11 +180,10 @@ impl BalanceService for Balancer {
         let groups = self.group_configs();
         if group_id.is_some_and(|id| !groups.contains_key(id)) { return Err(CoreError::Config("unknown balanced provider".into())); }
         let snapshots = scope.require_service::<dyn RoutePreferenceRuntime>()?.snapshots(scope).await?;
-        let allocations = self.planner_snapshot();
         let mut result = Vec::new();
         for (id, group) in groups {
             if group_id.is_some_and(|wanted| wanted != id) { continue; }
-            let session_count = allocations.iter().filter(|(_, group, _, _, _)| group == &id).map(|(session, _, _, _, _)| &session.0).collect::<BTreeSet<_>>().len() as u64;
+            let session_count = self.group_session_count(&id);
             let members = self.member_snapshot(&id);
             let focused_binding = focused_session.and_then(|session| snapshots.iter().find(|s| &s.session_id == session)).and_then(|s| {
                 let p = s.preferences.iter().find(|p| p.group == id && p.model.is_none() && self.has_allocation(&s.session_id, p))?;
@@ -215,11 +214,41 @@ impl BalanceService for Balancer {
             let next = sessions.len();
             sessions.entry(session.clone()).or_insert(next);
         }
-        let mut inputs = Vec::new();
-        for id in groups.keys().filter(|id| group_id.is_none_or(|wanted| wanted == id.as_str())) {
+        let mut legacy_inputs = Vec::new();
+        let mut segment_inputs = Vec::new();
+        for (id, group) in groups.iter().filter(|(id, _)| group_id.is_none_or(|wanted| wanted == id.as_str())) {
             if scope.cancellation().is_cancelled() { return Err(CoreError::Cancelled); }
             prep_work = prep_work.saturating_add(allocations.len()).saturating_add(snapshots.iter().map(|s| s.preferences.len() + 1).sum::<usize>());
             if prep_work > PLANNER_WORK_LIMIT { return Err(CoreError::Config("balance plan exceeds the exact planning work limit".into())); }
+            if group.strategy == "cache_aware" {
+                // BAL-API-05: fixed/unmovable loads come from live active segments plus reservations.
+                let entries = self.segment_admin_entries(id);
+                let base_loads = self.segment_base_loads(id);
+                let mut fixed_count = 0u64;
+                let mut movable = Vec::new();
+                let mut bindings = Vec::new();
+                for entry in entries {
+                    if entry.fixed {
+                        fixed_count += 1;
+                        continue;
+                    }
+                    let mut options = self.eligible_members(id, Some(&entry.logical_model));
+                    options.sort(); options.dedup();
+                    if options.is_empty() { options.push(entry.member.clone()); }
+                    let session = bindings.len();
+                    bindings.push(Binding { session, old: entry.member.clone(), options });
+                    movable.push(entry);
+                }
+                let members: Vec<String> = bindings.iter().flat_map(|b| b.options.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+                let fixed_maps: Vec<BTreeMap<usize, usize>> = members.iter().map(|m| {
+                    let count = base_loads.get(m).copied().unwrap_or(0);
+                    (0..count).map(|k| (usize::MAX - k, 1usize)).collect()
+                }).collect();
+                prep_work = prep_work.saturating_add(movable.len().saturating_mul(members.len()));
+                if prep_work > PLANNER_WORK_LIMIT { return Err(CoreError::Config("balance plan exceeds the exact planning work limit".into())); }
+                segment_inputs.push((bindings, members, fixed_maps, movable, fixed_count));
+                continue;
+            }
             let mut bindings = Vec::new();
             let mut preferences = Vec::new();
             for (session, snapshot) in snapshots.iter().enumerate() {
@@ -237,7 +266,7 @@ impl BalanceService for Balancer {
             let fixed: Vec<_> = allocations.iter().filter(|(session, group, member, model, reservation)| {
                 group == id && (*reservation || !movable.contains(&(session, member, model)))
             }).map(|(session, _, member, _, _)| (sessions[session], member.clone())).collect();
-            inputs.push((bindings, preferences, fixed));
+            legacy_inputs.push((bindings, preferences, fixed));
         }
         let stopped = Arc::new(AtomicBool::new(false));
         let _cancel = CancelPlanning(stopped.clone());
@@ -245,19 +274,35 @@ impl BalanceService for Balancer {
         let worker_cancel = cancellation.clone();
         let task = tokio::task::spawn_blocking(move || {
             let cancelled = || stopped.load(Ordering::Relaxed) || worker_cancel.is_cancelled();
-            let mut budget = Budget { remaining: PLANNER_WORK_LIMIT - prep_work, cancelled: &cancelled };
-            let mut plans = Vec::with_capacity(inputs.len());
-            for (bindings, preferences, fixed) in inputs {
+            let mut budget = Budget { remaining: PLANNER_WORK_LIMIT.saturating_sub(prep_work), cancelled: &cancelled };
+            let mut plans = Vec::with_capacity(legacy_inputs.len());
+            for (bindings, preferences, fixed) in legacy_inputs {
                 let destinations = plan(&bindings, &fixed, &mut budget)?;
                 plans.push((bindings, preferences, destinations));
             }
-            Ok::<_, CoreError>(plans)
+            let mut seg_plans = Vec::with_capacity(segment_inputs.len());
+            for (bindings, members, fixed_maps, movable, fixed_count) in segment_inputs {
+                budget.spend(bindings.len().saturating_mul(members.len()))?;
+                let destinations = flow_plan(&bindings, &members, &fixed_maps, &mut budget)?;
+                seg_plans.push((movable, destinations, fixed_count));
+            }
+            Ok::<_, CoreError>((plans, seg_plans))
         });
-        let plans = tokio::select! {
+        let (plans, seg_plans) = tokio::select! {
             _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
             result = task => result.map_err(|_| CoreError::Config("balance planner task failed".into()))??,
         };
         let mut outcome = RebalanceOutcome::default();
+        for (movable, destinations, fixed_count) in seg_plans {
+            outcome.unchanged += fixed_count;
+            for (entry, destination) in movable.iter().zip(destinations) {
+                if destination == entry.member || !self.queue_segment_intent(&entry.key, &destination, generation) {
+                    outcome.unchanged += 1;
+                } else {
+                    outcome.pending += 1;
+                }
+            }
+        }
         for (bindings, preferences, destinations) in plans {
             for ((binding, preference), destination) in bindings.iter().zip(preferences).zip(destinations) {
                 if destination == preference.member { outcome.unchanged += 1; continue; }

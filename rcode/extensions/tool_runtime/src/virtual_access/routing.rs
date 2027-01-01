@@ -225,6 +225,24 @@ impl RouteChain {
         Ok(())
     }
 
+    /// Whether this chain is one non-forwarded local `Read` of exact `mcp://tools/<nonempty>`.
+    ///
+    /// Spec: TOOL-API-03, MCP-API-04
+    pub(crate) fn is_direct_mcp_detail(&self) -> bool {
+        let Some(access) = self.virtual_target() else {
+            return false;
+        };
+        !self.forwarded()
+            && self.hops.len() == 1
+            && self.forwards == 0
+            && access.prefix == "mcp"
+            && access.suffix.strip_prefix("tools/").is_some_and(|r| !r.is_empty())
+            && self.origin.intent == FileOperation::Read
+            && self.original == format!("mcp://{}", access.suffix)
+            && access.request.path == access.suffix
+            && access.request.intent == FileOperation::Read
+    }
+
     /// Redacts forwarded destinations from an error, replacing them with the original target.
     ///
     /// Direct local chains return the error unchanged.
@@ -353,18 +371,27 @@ async fn authorize_route_with_decision(
 ) -> CoreResult<RouteChain> {
     let (raw_prefix, suffix) = parse_endpoint(scope, path, "invalid virtual file target")?;
     let (agent, turn) = trusted_identity(scope)?;
-    let source_request = VirtualFileRequest {
-        agent,
-        turn,
-        intent: action,
-        path: suffix.clone(),
-    };
     let registry = scope.require_service::<CanonicalRegistry>()?;
+    let prefix = raw_prefix.to_ascii_lowercase();
     let handle = registry
         .0
         .get(&raw_prefix)
         .ok_or_else(|| policy::tool_error("virtual file provider is not registered"))?;
-    let prefix = raw_prefix.to_ascii_lowercase();
+    let mut source_request = VirtualFileRequest {
+        agent,
+        turn,
+        intent: action,
+        path: suffix.clone(),
+        detail_max_chars: None,
+    };
+    if action == FileOperation::Read
+        && prefix == "mcp"
+        && suffix.strip_prefix("tools/").is_some_and(|r| !r.is_empty())
+    {
+        // TOOL-API-03: query the pinned source provider budget ONCE; forward hops copy it.
+        source_request.detail_max_chars =
+            handle.provider().detail_read_budget_chars(&source_request);
+    }
     let canonical = format!("{prefix}://{suffix}");
     let mut redactor = Redactor::new(path);
     let mut seen_uris = HashSet::new();
@@ -534,6 +561,7 @@ async fn authorize_route_with_decision(
                             turn: source_request.turn.clone(),
                             intent: action,
                             path: next_suffix.clone(),
+                            detail_max_chars: source_request.detail_max_chars,
                         };
                         current = CurrentHop {
                             handle: next_handle,
@@ -594,6 +622,7 @@ pub(crate) async fn authorize_virtual_move(
         turn,
         intent: action,
         path: source_suffix.clone(),
+        detail_max_chars: None,
     };
     let destination_requests: Vec<VirtualFileRequest> = parsed_destinations
         .iter()
@@ -602,6 +631,7 @@ pub(crate) async fn authorize_virtual_move(
             turn: source_request.turn.clone(),
             intent: action,
             path: suffix.clone(),
+            detail_max_chars: None,
         })
         .collect();
     let source_uri = source.to_string();

@@ -65,6 +65,7 @@ fn streaming_request(
         streaming_timeout_ms,
         max_retries,
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     }
 }
 
@@ -85,6 +86,7 @@ fn build_provider(
             default_timeout_ms,
             default_max_retries,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         },
         env,
     )
@@ -116,6 +118,7 @@ fn build_diagnostic_provider(
             default_timeout_ms,
             default_max_retries,
             extra_headers,
+            native_tool_append: false,
         },
         env,
     )
@@ -995,6 +998,7 @@ async fn http_failure_diagnostics_gate_code_and_type_echoes() {
                 default_timeout_ms: None,
                 default_max_retries: Some(0),
                 extra_headers,
+                native_tool_append: false,
             },
             env,
         )

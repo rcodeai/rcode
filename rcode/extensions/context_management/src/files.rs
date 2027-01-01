@@ -1321,7 +1321,7 @@ mod tests {
     }
 
     fn vreq(agent: &AgentContextState, turn: &TurnState, intent: FileOperation, path: &str) -> VirtualFileRequest {
-        VirtualFileRequest { agent: agent.clone(), turn: turn.clone(), intent, path: path.to_owned() }
+        VirtualFileRequest { agent: agent.clone(), turn: turn.clone(), intent, path: path.to_owned(), detail_max_chars: None }
     }
 
     fn put(version: &VirtualFileVersion, text: &str) -> VirtualFileCommit {

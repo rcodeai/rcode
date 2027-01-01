@@ -562,6 +562,311 @@ async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
 }
 
 #[tokio::test]
+async fn default_read_chars_hot_reload_zero_count_strings_and_rejections() {
+    assert_eq!(
+        rcode_tool_runtime::ToolRuntimeConfig::default().default_read_chars,
+        8_000
+    );
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let content: String = (0..100)
+        .map(|line| format!("L{line:03}-{}\n", "x".repeat(135)))
+        .collect();
+    assert_eq!(content.chars().count(), 14_100);
+    std::fs::write(workspace.join("big.txt"), &content).expect("write fixture");
+
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
+        &workspace,
+        json!({ "max_output_chars": 30_000 }),
+    )));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let definition = root
+        .require_service::<ToolRegistry>()
+        .expect("registry")
+        .get("read")
+        .expect("read tool")
+        .definition();
+    assert!(
+        definition.parameters.iter().all(|p| p.name != "default_read_chars"),
+        "default_read_chars must never be injected into model parameters"
+    );
+
+    let caller = caller(&root);
+    async fn read_big(caller: &Scope) -> Vec<rcode_protocol::ToolCallResult> {
+        execute(caller, vec![call("r", "read", json!({ "path": "big.txt" }))]).await
+    }
+    let initial = read_big(&caller).await;
+    assert!(!initial[0].is_error, "{}", initial[0].output);
+    assert!(initial[0].truncated);
+    let prefix_8000: String = content.chars().take(8_000).collect();
+    assert!(initial[0].output.starts_with(&prefix_8000));
+    assert!(!initial[0].output.contains("L071-"));
+
+    let policy_before = serde_json::to_value(workspace_policy(&root)).expect("policy json");
+    assert!(policy_before.get("default_read_chars").is_none());
+
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    for invalid in [
+        json!(-1),
+        json!(null),
+        json!("8KiB"),
+        json!("8000"),
+        json!("+8k"),
+        json!("1e3k"),
+        json!("0.0001k"),
+        json!("18446744073709551616k"),
+    ] {
+        let candidate = config_document(section_with(
+            &workspace,
+            json!({ "max_output_chars": 30_000, "default_read_chars": invalid }),
+        ));
+        let error = authority
+            .propose_reload(&root, candidate)
+            .await
+            .expect_err("invalid default_read_chars must reject before commit");
+        let rcode_core::CoreError::ConfigReloadRejected { reason } = &error else {
+            panic!("expected ConfigReloadRejected, got {error:?}");
+        };
+        assert_eq!(reason.field(), "default_read_chars");
+        assert!(!reason.to_string().contains("8KiB"));
+        assert!(!reason.to_string().contains("18446744073709551616"));
+    }
+
+    let after_rejected = read_big(&caller).await;
+    assert!(after_rejected[0].output.starts_with(&prefix_8000));
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({ "max_output_chars": 30_000, "default_read_chars": "12k" }),
+    )))
+    .await;
+    let twelve_k = read_big(&caller).await;
+    assert!(twelve_k[0].output.starts_with(&content.chars().take(12_000).collect::<String>()));
+    assert!(twelve_k[0].output.contains("L071-"));
+    assert!(!twelve_k[0].output.contains("L099-"));
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({ "max_output_chars": 30_000, "default_read_chars": 0 }),
+    )))
+    .await;
+    let unlimited_default = read_big(&caller).await;
+    assert!(unlimited_default[0].output.contains("L099-"));
+    assert!(!unlimited_default[0].truncated, "{}", unlimited_default[0].output);
+    assert!(!unlimited_default[0].output.contains("14100 characters"));
+    let policy_after = serde_json::to_value(workspace_policy(&root)).expect("policy json");
+    assert!(policy_after.get("default_read_chars").is_none());
+    assert_eq!(policy_after["max_output_chars"], json!(30_000));
+
+    let explicit = execute(
+        &caller,
+        vec![call("e", "read", json!({ "path": "big.txt", "start_char": 13000, "end_char": 13050 }))],
+    )
+    .await;
+    let expected_slice: String = content.chars().skip(12_999).take(51).collect();
+    assert!(explicit[0].output.starts_with(&expected_slice));
+
+    run.stop().await;
+}
+
+struct HookCaptureState {
+    started_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    gate: tokio::sync::Notify,
+    nested_out: std::sync::Mutex<String>,
+    policy: rcode_protocol::WorkspacePolicy,
+    read_tool: Arc<dyn rcode_protocol::Tool>,
+}
+
+const HOOK_CAPTURE_STATE: rcode_core::StateKey<Arc<HookCaptureState>> =
+    rcode_core::StateKey::new("test.lifecycle.default_read_hook_state");
+
+fn nested_direct_read_hook<'a>(
+    scope: &'a Scope,
+    _payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        let state = scope
+            .get_local::<Arc<HookCaptureState>>(&HOOK_CAPTURE_STATE)
+            .expect("hook state key")
+            .expect("hook state installed");
+        if let Some(tx) = state.started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        state.gate.notified().await;
+        let serde_json::Value::Object(args) = json!({ "path": "big.txt" }) else {
+            unreachable!()
+        };
+        let direct = state
+            .read_tool
+            .execute(scope, &state.policy, args)
+            .await
+            .expect("nested direct Tool::execute succeeds");
+        *state.nested_out.lock().unwrap() = direct;
+        Ok(HookOutcome::Continue)
+    })
+}
+
+struct InlineForegroundOwner;
+
+#[async_trait::async_trait]
+impl rcode_protocol::BgTaskOwner for InlineForegroundOwner {
+    fn delay(&self, duration: std::time::Duration) -> rcode_protocol::BgTaskDelay {
+        Box::pin(tokio::time::sleep(duration))
+    }
+    fn admit(
+        &self,
+        _: &Scope,
+        _: &rcode_protocol::BgTaskInvocation,
+    ) -> CoreResult<rcode_protocol::BgTaskAdmission> {
+        Err(rcode_core::CoreError::External {
+            extension: "test-owner".to_string(),
+            message: "admission not used for foreground".to_string(),
+        })
+    }
+    fn abandon_pending(&self, _: &rcode_protocol::BgTaskAdmission) {}
+    fn transfer(
+        &self,
+        _: rcode_protocol::BgTaskAdmission,
+        _: rcode_protocol::BgTaskInvocation,
+        _: rcode_protocol::BgTaskWork,
+    ) -> CoreResult<rcode_protocol::BgTaskAck> {
+        Err(rcode_core::CoreError::External {
+            extension: "test-owner".to_string(),
+            message: "transfer not used".to_string(),
+        })
+    }
+    async fn state(
+        &self,
+        _: &Scope,
+        _: &rcode_protocol::BgTaskId,
+    ) -> CoreResult<Option<rcode_protocol::BgTaskStatus>> {
+        Ok(None)
+    }
+    async fn list(
+        &self,
+        _: &Scope,
+    ) -> CoreResult<Vec<rcode_protocol::BgTaskSummary>> {
+        Ok(Vec::new())
+    }
+    async fn get(
+        &self,
+        _: &Scope,
+        _: &rcode_protocol::BgTaskId,
+    ) -> CoreResult<Option<rcode_protocol::BgTaskSnapshot>> {
+        Ok(None)
+    }
+    async fn stop(
+        &self,
+        _: &Scope,
+        _: &rcode_protocol::BgTaskId,
+    ) -> CoreResult<Option<rcode_protocol::BgTaskStopOutcome>> {
+        Ok(None)
+    }
+    async fn wait(
+        &self,
+        _: &Scope,
+        _: rcode_protocol::BgTaskWaitRequest,
+    ) -> CoreResult<rcode_protocol::BgTaskWaitOutcome> {
+        Ok(rcode_protocol::BgTaskWaitOutcome {
+            matched: false,
+            timed_out: false,
+            tasks: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn default_read_chars_pin_is_scoped_to_builtin_read_for_foreground_and_managed() {
+    let content: String = (0..100)
+        .map(|line| format!("L{line:03}-{}\n", "x".repeat(135)))
+        .collect();
+    let prefix_12000: String = content.chars().take(12_000).collect();
+
+    for managed in [false, true] {
+        let temp = TempDir::new().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("big.txt"), &content).expect("write fixture");
+
+        let (root, authority) =
+            Scope::new_root_with_config_source(config_document(section_with(
+                &workspace,
+                json!({ "max_output_chars": 30_000, "default_read_chars": 12_000 }),
+            )));
+        let extension = init(&root).await;
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let read_tool = root
+            .require_service::<ToolRegistry>()
+            .expect("registry")
+            .get("read")
+            .expect("read tool");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let state = Arc::new(HookCaptureState {
+            started_tx: std::sync::Mutex::new(Some(started_tx)),
+            gate: tokio::sync::Notify::new(),
+            nested_out: std::sync::Mutex::new(String::new()),
+            policy: workspace_policy(&root),
+            read_tool,
+        });
+        let caller_scope = caller(&root);
+        if managed {
+            let owner: Arc<dyn rcode_protocol::BgTaskOwner> =
+                Arc::new(InlineForegroundOwner);
+            caller_scope
+                .register_service::<dyn rcode_protocol::BgTaskOwner>(owner)
+                .expect("owner service");
+        }
+        caller_scope
+            .set_local(&HOOK_CAPTURE_STATE, Arc::clone(&state));
+        root.hooks()
+            .register(&hooks::TOOL_BEFORE_EXECUTE, 0, nested_direct_read_hook)
+            .expect("before hook");
+
+        let mut run = PinnedRun::start(&extension, &root, &authority);
+        let task_caller = caller_scope;
+        let outer_task = tokio::spawn(async move {
+            let args = json!({ "path": "big.txt", "bgtask": { "mode": "foreground" } });
+            execute(&task_caller, vec![call("outer", "read", args)]).await
+        });
+        started_rx.await.expect("outer read entered before hook");
+
+        run.reload(config_document(section_with(
+            &workspace,
+            json!({ "max_output_chars": 30_000, "default_read_chars": 0 }),
+        )))
+        .await;
+        state.gate.notify_one();
+
+        let outer = outer_task.await.expect("outer task joined");
+        assert!(!outer[0].is_error, "{}", outer[0].output);
+        assert!(
+            outer[0].output.starts_with(&prefix_12000),
+            "managed={managed} outer must keep admission-captured 12000: {}",
+            outer[0].output.len()
+        );
+        assert!(
+            !outer[0].output.contains("L099-"),
+            "managed={managed} outer must not see reloaded 0"
+        );
+        let nested = state.nested_out.lock().unwrap().clone();
+        assert!(
+            nested.contains("L099-"),
+            "managed={managed} nested direct Tool::execute inside hook must sample live 0 independently: {}",
+            nested.len()
+        );
+
+        run.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn hot_reload_widens_and_narrows_workspace_root() {
     let temp = TempDir::new().expect("temp dir");
     let outer = temp.path().join("outer");

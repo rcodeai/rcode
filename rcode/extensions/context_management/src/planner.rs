@@ -209,6 +209,7 @@ fn base_request(target: &ModelSpec, messages: Vec<DialogMessage>) -> LlmRequest 
         system_prompt: None,
         messages,
         tools: Vec::new(),
+        native_tool_appends: Vec::new(),
         temperature: None,
         max_tokens: None,
         timeout_ms: None,

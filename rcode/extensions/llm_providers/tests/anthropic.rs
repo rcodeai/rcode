@@ -14,7 +14,8 @@ use rcode_llm_providers::{
 };
 use rcode_protocol::{
     native_continuation_replay_prefix_bytes, DialogMessage, FinishReason, LlmProvider, LlmRequest,
-    LlmStreamEvent, NativeContinuationDialect, ParamType, ParameterSpec, PromptCacheContext,
+    LlmStreamEvent, NativeContinuationDialect, NativeToolAppend, ParamType, ParameterSpec,
+    PromptCacheContext,
     ProviderContinuation, ProviderRegistry, Role, ThinkingLevel, ToolCallRequest, ToolCallResult,
     ToolDefinition, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
@@ -60,6 +61,7 @@ fn settings(base_url: &str) -> ProviderSettings {
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: HashMap::from([("x-test-header".to_string(), "configured".to_string())]),
+        native_tool_append: false,
     }
 }
 
@@ -290,6 +292,7 @@ fn request(max_retries: u32) -> LlmRequest {
         streaming_timeout_ms: None,
         max_retries: Some(max_retries),
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     }
 }
 
@@ -3004,6 +3007,7 @@ async fn debug_redacts_secrets_and_header_values() {
                 "x-extra".to_string(),
                 "header-value-secret".to_string(),
             )]),
+            native_tool_append: false,
         },
         Arc::new(MapEnv::default()),
     )
@@ -3862,4 +3866,130 @@ async fn injection_anthropic_does_not_advertise_positional_system_injection() {
     let server = MockServer::start(vec![]).await;
     let env = env();
     assert!(!provider(&server, &env).positional_system_injection());
+}
+
+fn continuation_scope(response: &rcode_protocol::LlmResponse) -> String {
+    response.message.extra[PROVIDER_CONTINUATION_KEY]
+        .get("scope")
+        .and_then(Value::as_str)
+        .expect("native continuation scope")
+        .to_string()
+}
+
+// Spec: LLM-API-03, LLM-ACC-19(c): one canonical pinned lineage scope is used by advertisement,
+// preflight, complete and stream for an empty ledger, an append delta and native replay.
+#[tokio::test]
+async fn anthropic_automatic_scope_is_canonical_for_empty_append_and_replay() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "id": "msg-empty",
+            "model": "claude-test",
+            "content": [{"type": "text", "text": "empty"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })),
+        Reply::sse(vec![
+            frame(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {"id": "msg-append", "model": "claude-test"},
+                }),
+            ),
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "append"})),
+            block_stop(0),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 1},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]),
+        Reply::json(json!({
+            "id": "msg-replay",
+            "model": "claude-test",
+            "content": [{"type": "text", "text": "replayed"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })),
+    ])
+    .await;
+    let mut settings = settings(&format!("{}/v1", server.base_url()));
+    settings.native_tool_append = true;
+    settings
+        .extra_headers
+        .insert("anthropic-beta".to_string(), "existing-beta".to_string());
+    let provider = AnthropicProvider::new("anthropic", settings, env())
+        .expect("build opted-in automatic-scope Anthropic provider");
+    let advertised = provider
+        .native_continuation()
+        .expect("automatic Anthropic continuation capability")
+        .scope;
+
+    let scope = Scope::new_root(ConfigDocument::new());
+    let empty_request = request(0);
+    assert!(provider.preflight_native_tool_appends(&empty_request));
+    let empty_response = provider
+        .complete(&scope, &empty_request)
+        .await
+        .expect("complete with empty append ledger");
+    assert_eq!(continuation_scope(&empty_response), advertised);
+
+    let mut append_request = request(0);
+    append_request.native_tool_appends = vec![NativeToolAppend {
+        before_message: 1,
+        add: vec![ToolDefinition {
+            name: "mcp_read".to_string(),
+            description: "read a resource".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }],
+        remove: Vec::new(),
+    }];
+    assert!(provider.preflight_native_tool_appends(&append_request));
+    let mut stream = provider
+        .stream(&scope, &append_request)
+        .await
+        .expect("stream with append ledger");
+    let mut appended = None;
+    while let Some(event) = stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("stream event") {
+            appended = Some(response);
+        }
+    }
+    let append_response = appended.expect("terminal streamed response");
+    assert_eq!(continuation_scope(&append_response), advertised);
+
+    let mut replay_request = append_request.clone();
+    replay_request
+        .messages
+        .push(append_response.message.clone());
+    replay_request
+        .messages
+        .push(DialogMessage::user("continue", 5));
+    assert!(provider.preflight_native_tool_appends(&replay_request));
+    let replay_response = provider
+        .complete(&scope, &replay_request)
+        .await
+        .expect("complete replay on the pinned lineage");
+    assert_eq!(continuation_scope(&replay_response), advertised);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for recorded in &requests {
+        assert_eq!(recorded.header("anthropic-version"), Some("2026-10-21"));
+    }
+    assert_eq!(requests[0].header("anthropic-beta"), Some("existing-beta"));
+    assert_eq!(
+        requests[1].header("anthropic-beta"),
+        Some("existing-beta,inline-tools-2026-09-15")
+    );
+    assert_eq!(
+        requests[2].header("anthropic-beta"),
+        Some("existing-beta,inline-tools-2026-09-15")
+    );
 }

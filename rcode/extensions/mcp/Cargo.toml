@@ -1,0 +1,30 @@
+[package]
+name = "rcode-mcp"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Opt-in Model Context Protocol stdio and Streamable HTTP client extension"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-config-contract = { path = "../../contracts/config" }
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../contracts/protocol" }
+rcode-system-prompt-contract = { path = "../../contracts/system_prompt" }
+rcode-vault-contract = { path = "../../contracts/vault" }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util", "time", "sync", "macros", "rt"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }

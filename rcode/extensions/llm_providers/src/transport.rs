@@ -39,6 +39,10 @@ pub(crate) struct DispatchCredential {
     headers: HeaderMap,
 }
 impl DispatchCredential {
+    pub(crate) fn headers_mut(&mut self) -> &mut HeaderMap {
+        &mut self.headers
+    }
+
     pub(crate) fn validate_native_payload(&self, payload: &Value) -> CoreResult<()> {
         let known_values = [
             self.credential
@@ -371,6 +375,9 @@ impl WireClient {
 
     pub(crate) fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+    pub(crate) fn endpoint_str(&self) -> &str {
+        self.endpoint.as_str()
     }
     pub(crate) fn usage_identity(&self) -> Option<String> {
         let credential = self.resolve_dispatch().ok()?;
@@ -1124,7 +1131,7 @@ impl WireClient {
                 RedirectMode::Disabled => self
                     .redirect_disabled_client
                     .as_ref()
-                    .ok_or_else(|| external("redirect-disabled provider client is unavailable"))?,
+                    .unwrap_or(&self.discovery_client),
             }
         };
         let mut headers = if let Some(dispatch_credential) = dispatch_credential {
@@ -2137,6 +2144,7 @@ mod prompt_cache_tests {
                     .iter()
                     .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
                     .collect::<HashMap<_, _>>(),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             path,
@@ -2527,6 +2535,7 @@ mod prompt_cache_tests {
             streaming_timeout_ms: None,
             max_retries: Some(0),
             extra: Map::new(),
+            native_tool_appends: Vec::new(),
         }
     }
 
@@ -2930,6 +2939,7 @@ mod prompt_cache_tests {
                 base_url,
                 api_key: Some(ApiKeySource::Env("NATIVE_SCOPE_KEY".to_string())),
                 default_max_retries: Some(1),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             &["responses"],
@@ -3016,6 +3026,7 @@ mod prompt_cache_tests {
             ProviderSettings {
                 base_url: format!("http://{address}/v1"),
                 api_key: Some(ApiKeySource::Env("TEST_DISPATCH_KEY".into())),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             &["responses"], &[], AuthStyle::Bearer, env.clone(),
@@ -3214,6 +3225,7 @@ mod prompt_cache_tests {
                 base_url,
                 api_key: Some(ApiKeySource::Env("NATIVE_SCOPE_KEY".to_string())),
                 default_max_retries: Some(0),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             &["responses"],
@@ -3463,6 +3475,7 @@ mod prompt_cache_implicit_binding_tests {
             "ollama".to_string(),
             ProviderSettings {
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             &["chat", "completions"],
@@ -3495,6 +3508,7 @@ mod prompt_cache_implicit_binding_tests {
                 "deepseek".to_string(),
                 ProviderSettings {
                     base_url: base_url.to_string(),
+                    native_tool_append: false,
                     ..ProviderSettings::default()
                 },
                 &["responses"],
@@ -3551,6 +3565,7 @@ mod model_listing_tests {
                 default_timeout_ms: timeout_ms,
                 default_max_retries: Some(0),
                 extra_headers: HashMap::from([("x-route-label".to_string(), "local".to_string())]),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             &["chat", "completions"],
@@ -3800,6 +3815,7 @@ mod model_listing_tests {
                 api_key: Some(ApiKeySource::Env("MODEL_LISTING_KEY".to_string())),
                 default_timeout_ms: Some(1_000),
                 default_max_retries: Some(0),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             &["responses"],

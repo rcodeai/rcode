@@ -41,9 +41,11 @@ Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents
 
 Skill configuration remains validated, source data stays intact, and re-enabling restores a consistent catalog generation. `skills.enabled` is independent of the `agent_runtime` switches above and hot-reloads to apply on the next turn without restart.
 
+When enabled, the `SkillUsage` prompt section is only a fixed, id-free hint instructing the model to read `skill://index` before choosing a skill and then lazily load its metadata, `SKILL.md`, and needed resources. It contains no skill IDs, names, descriptions, counts, bodies, or omission diagnostics, and it performs no catalog scan even for an empty catalog. `skills.max_description_chars` budgets `skill://index` JSON (including its `{items, omitted}` budget diagnostics, which remain subject to trust and scope checks), never this fixed prompt hint.
+
 Agents in a trusted session inherit its effective skill permissions unchanged, including permission to activate hidden skills. Child agents and roles have no separate skill policy. Without an explicit session policy, only trusted, visible skills are permitted. Inheriting permissions does not activate or load skills or grant tool permissions.
 
-Activation and revocation are explicit operations on an identified agent; their records are local to that agent and are not inherited by children. Discovery, prompt summaries, and `skill://` reads do not activate skills. Activation does not grant tools.
+Activation and revocation are explicit operations on an identified agent; their records are local to that agent and are not inherited by children. Discovery, the `SkillUsage` hint, and `skill://` reads do not activate skills. Activation does not grant tools.
 
 A skill's source, ID, and version identify it; the catalog generation tracks freshness. A newer generation can make an activation stale even when the skill version is unchanged. A changed version also invalidates prior activation.
 
@@ -156,7 +158,7 @@ Model catalog rows can help discover names but do not authorize or reject target
 
 ## Model preset aliases
 
-`agent_runtime.model_presets` is a map of alias names to ordered nonempty lists of complete physical `provider/model:level` targets. Alias names must be nonempty and contain no `@` or whitespace. Targets cannot be nested aliases, and duplicate targets within one list deduplicate stably.
+`agent_runtime.model_presets` is a map of alias names to ordered nonempty lists of complete `provider/model:level` targets naming a physical provider or declared virtual group ID. Alias names must be nonempty and contain no `@` or whitespace. Targets cannot be nested aliases, and duplicate targets within one list deduplicate stably.
 
 `default` and `auto` display and persist as `:default`; they are not preset aliases. The `@` prefix is reserved for selecting a configured preset.
 
@@ -172,9 +174,9 @@ backup = ["anthropic/claude-sonnet-4:default"]
 
 `@name` is accepted wherever a model selection is accepted: `default_model`, `fallback_models`, role `model` and `fallback_models`, `/model`, RPC and metadata model inputs, and custom subagent models. Unknown or malformed aliases fail before mutation or dispatch.
 
-Expansion puts the first resolved target first as primary. The primary preset's remaining targets precede explicit fallback expansions in their configured order. Stable first-occurrence deduplication applies to the fallback list and excludes the effective primary.
+Expansion puts the first resolved target first as primary. The primary preset's remaining targets precede explicit fallback expansions in their configured order. Stable first-occurrence deduplication applies to the fallback list and excludes the effective primary. Each outer candidate naming a virtual group performs its own group-member failover before the loop advances to the next candidate, with fresh member exclusions for that outer candidate.
 
-Sessions capture the `model_presets` map in `session_settings_v1`. Selection metadata stores only resolved physical targets; later reloads never reinterpret the captured map or stored selections. Workspace or client-supplied metadata cannot add, remove, or redefine aliases.
+Sessions capture the `model_presets` map in `session_settings_v1`. Selection metadata stores only resolved complete targets with physical or virtual provider IDs, never `@name` aliases; later reloads never reinterpret the captured map or stored selections. Workspace or client-supplied metadata cannot add, remove, or redefine aliases.
 
 ## Session model selections and defaults
 
@@ -186,7 +188,7 @@ The selected main role is stored at qualified path `agent_runtime.roles` as its 
 
 Each session stores its current selections in the reserved `model` and `model_fallbacks` metadata keys as canonical complete targets. An empty fallback list is stored as the present empty string `""`; absence is not used to mean no fallbacks. Sessions carry current values, not a live defaults layer, so normal turns do not re-merge global defaults.
 
-Creation materializes both keys from the same effective snapshot. Without a role, a physical default forms the primary from the split fields; `default_model = "@name"` expands the preset instead. With a main role, role `model` and nonempty role `fallback_models` overlay those captured defaults.
+Creation materializes both keys from the same effective snapshot. Without a role, a non-alias `default_model` combines with the split fields to form the primary target, which may name a physical provider or virtual group ID; `default_model = "@name"` expands the preset instead. With a main role, role `model` and nonempty role `fallback_models` overlay those captured defaults.
 
 Alias expansion takes the first target as primary and places the primary preset's tail before explicit fallback expansions. The fallback list uses stable first-occurrence deduplication and excludes the effective primary. Valid present selections supplied on creation are kept exactly.
 

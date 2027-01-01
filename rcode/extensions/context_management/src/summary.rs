@@ -281,6 +281,7 @@ fn build_request(
         ),
         messages: vec![DialogMessage::user(prompt, 0)],
         tools: Vec::new(),
+        native_tool_appends: Vec::new(),
         temperature: None,
         max_tokens: None,
         timeout_ms: None,

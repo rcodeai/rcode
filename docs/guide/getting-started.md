@@ -119,7 +119,9 @@ Prompts show shell commands, executing dialect, and rule-blocked operations as i
 
 Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain offers Deny and Deny with feedback and handles requests sequentially.
 
-Previews are display-only submitted context, never an applied result. Read previews distinguish the default first 8,000 characters from explicit inclusive bounds; edit preimage previews identify the full pre-edit read; write previews carry the complete submitted content; edit previews include the mode and effective instructions. Plain prints the complete preview with controls escaped and line breaks preserved; TUI shows compact details and the full text under `F2`.
+Previews are display-only submitted context, never an applied result. When a read preview has no explicit bounds, it labels the default first `default_read_chars` characters from the invocation-captured budget (`8000` by default). A value of `0` reports that the default character cap is disabled within the output budget rather than showing `First 0 characters`; explicit inclusive bounds list their ranges and ignore `default_read_chars`. Older previews lacking the field use `8000`.
+
+Edit preimage previews identify the full pre-edit read, write previews carry the complete submitted content, and edit previews include the mode and effective instructions. Plain prints the complete preview with controls escaped and line breaks preserved; TUI shows compact details and the full text under `F2`.
 
 The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar. It keeps that status bar, the configured prompt, and the original input in place. The panel shows the short description in its top border and separates request details with divider lines, then frames `Approve` and `Reject & Send what to do instead`; file requests use the same frame with preview highlighting where available.
 

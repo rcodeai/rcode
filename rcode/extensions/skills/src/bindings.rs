@@ -204,7 +204,7 @@ static ITEM_SELECTION_FIELDS: &[(&'static str, MemberSelection)] = &[
 static ITEM_SELECTION: MemberSelection = MemberSelection::Fields(ITEM_SELECTION_FIELDS);
 static ITEMS_SELECTION: MemberSelection = MemberSelection::Map(&ITEM_SELECTION);
 
-const ENABLED_GUIDE: &str = r#"`skills.enabled` is the global switch for the skills capability and defaults to `true`. When set to `false`, it overrides every item's `enabled` and `skills.default_enabled`: the effective skill catalog is empty, no `SkillUsage` prompt entry is contributed, activation is denied, and `skill://` content reads are denied. Configuration is still fully validated and the configured skill data is retained, so setting `skills.enabled` back to `true` restores the same catalog without a restart. A committed change applies on the next turn.
+const ENABLED_GUIDE: &str = r#"`skills.enabled` is the global switch for the skills capability and defaults to `true`. When set to `false`, it overrides every item's `enabled` and `skills.default_enabled`: the effective skill catalog is empty, no `SkillUsage` prompt hint is contributed, activation is denied, and `skill://` content reads are denied. Configuration is still fully validated and the configured skill data is retained, so setting `skills.enabled` back to `true` restores the same catalog without a restart. A committed change applies on the next turn.
 
 Synthetic example (illustrative only):
 
@@ -213,7 +213,7 @@ Synthetic example (illustrative only):
 enabled = false
 ```"#;
 
-const DEFAULT_ENABLED_GUIDE: &str = r#"`skills.default_enabled` sets the inherited enabled state for skill items that omit their own `enabled`. An item's explicit `enabled` overrides it, but the global `skills.enabled` switch overrides both when false. Disabled items are still fully validated, but they are omitted from the skill catalog, `SkillUsage` prompt, and `skill://` reads. A committed change applies on the next turn.
+const DEFAULT_ENABLED_GUIDE: &str = r#"`skills.default_enabled` sets the inherited enabled state for skill items that omit their own `enabled`. An item's explicit `enabled` overrides it, but the global `skills.enabled` switch overrides both when false. Disabled items are still fully validated, but they are omitted from the skill catalog (`skill://index`) and `skill://` reads; the fixed `SkillUsage` prompt hint only links to `skill://index` and never lists items. A committed change applies on the next turn.
 
 Synthetic example (illustrative only):
 
@@ -228,9 +228,9 @@ body = "Synthetic instructions."
 enabled = true
 ```"#;
 
-const MAX_DESCRIPTION_GUIDE: &str = r#"`skills.max_description_chars` bounds rendered index JSON and SkillUsage prompt in Unicode scalar values, including escaping, separators, and omission diagnostics. The minimum is 256 and the default is 4096. Use an integer or an exact decimal count string with case-insensitive base-1000 k, m, g, or t suffix, such as 4.096k. Byte units and legacy byte keys are rejected.
+const MAX_DESCRIPTION_GUIDE: &str = r#"`skills.max_description_chars` bounds rendered `skill://index` JSON in Unicode scalar values, including escaping, separators, and omission diagnostics. It does not bound the fixed `SkillUsage` prompt hint. The minimum is 256 and the default is 4096. Use an integer or an exact decimal count string with case-insensitive base-1000 k, m, g, or t suffix, such as 4.096k. Byte units and legacy byte keys are rejected.
 
-The bound counts JSON or prompt escaping, structural framing and separators, and omission diagnostics. Entries that do not fit are omitted whole; descriptions are never truncated. The resolved bound is captured with the accepted catalog generation; a committed change applies on the next turn, and callers may only narrow it.
+The bound counts JSON escaping, structural framing and separators, and omission diagnostics. Entries that do not fit are omitted whole; descriptions are never truncated. The resolved bound is captured with the accepted catalog generation; a committed change applies on the next turn, and callers may only narrow it.
 
 Synthetic example (illustrative only):
 
@@ -267,7 +267,7 @@ static ITEMS_GUIDE_SOURCES: &[GuideSource] = &[GuideSource::ToolNames];
 
 const ITEMS_GUIDE: &str = r#"`skills.items` maps stable lowercase skill ids (`[a-z0-9][a-z0-9_-]*`, 1 to 64 bytes) to inline skill definitions. Each item requires inline `body` (bounded by `skills.max_body_chars`), `name`, and `description`; unknown or legacy `source`, `path`, and `trusted` fields are rejected.
 
-Optional fields: `resources_dir`, `enabled` (inherits `skills.default_enabled`), `version` (omitted means a deterministic SHA-256 hex digest of canonical metadata and inline body), unique ASCII `tags`, `when_to_use`, `allowed_tools`, non-secret string `metadata`, and `visibility` (`listed` or `hidden`). Hidden skills are omitted from `skill://index` and `SkillUsage` and are not implicitly activated; explicit activation still requires `allow_hidden_activation`.
+Optional fields: `resources_dir`, `enabled` (inherits `skills.default_enabled`), `version` (omitted means a deterministic SHA-256 hex digest of canonical metadata and inline body), unique ASCII `tags`, `when_to_use`, `allowed_tools`, non-secret string `metadata`, and `visibility` (`listed` or `hidden`). Hidden skills are omitted from `skill://index` and are not implicitly activated; explicit activation still requires `allow_hidden_activation`.
 
 `allowed_tools` names tools the skill expects; the guide appendix lists currently visible registered tool names. It is advisory/narrowing metadata only: it never widens agent tool permissions, and reading or activating a skill never grants tools. A skill may name a tool that is not currently visible, and the agent's effective permission policy still decides what can run. Reading a skill never activates it either. Auxiliary `resources_dir` reads require a matching entry in `skills.trusted_roots` and normal disk authorization.
 

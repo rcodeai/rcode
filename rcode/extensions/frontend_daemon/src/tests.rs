@@ -24869,3 +24869,244 @@ async fn status_get_binds_actual_request_scope_for_context_ctx_acc_01() {
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
 }
+
+// Spec: MCP-ACC-10 / DMN-API-03.
+#[tokio::test]
+async fn mcp_tool_approval_rpc_preserves_safe_fields_and_single_use_rules() {
+    let scope = Scope::new_root(document(&api_test_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut foreign, foreign_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+
+    let reference = "mcp://tools/0123456789abcdef0123456789abcdef";
+    let mcp_operation = || ApprovalOperation::McpTool {
+        server_id: "files".to_string(),
+        tool_name: "search".to_string(),
+        reference: reference.to_string(),
+        binding_version: 17,
+    };
+    let decision = broker.request(
+        SessionId::new(&session), AgentId::new("child"), TurnId::new("turn"),
+        "mcp-call-1".into(), "run remote search", mcp_operation(),
+    );
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let item = &listed["result"][0];
+    assert_eq!(item["operation"], json!({
+        "type": "mcp_tool",
+        "server_id": "files",
+        "tool_name": "search",
+        "reference": reference,
+        "binding_version": 17,
+    }));
+    assert!(item.get("preview").is_none());
+    assert!(item.get("preview_paged").is_none());
+    let request_id = item["request_id"].as_str().unwrap().to_owned();
+
+    let preview_id = owner.send_request(
+        "approval.preview.read",
+        json!({"session_id":session,"request_id":request_id}),
+    ).await;
+    let (preview_response, _) = owner.read_until_response(preview_id).await;
+    assert!(preview_response.get("result").is_none());
+    assert!(preview_response.get("error").is_some());
+
+    let foreign_reply = foreign.send_request(
+        "approval.respond",
+        json!({"request_id":request_id,"allow":true}),
+    ).await;
+    assert!(foreign.read_until_response(foreign_reply).await.0.get("error").is_some());
+    let allow = owner.send_request(
+        "approval.respond",
+        json!({"request_id":request_id,"allow":true}),
+    ).await;
+    assert_eq!(owner.read_until_response(allow).await.0["result"], json!({}));
+    assert_eq!(decision.await, ApprovalDecision::Allow);
+    let stale = owner.send_request(
+        "approval.respond",
+        json!({"request_id":request_id,"allow":true}),
+    ).await;
+    assert!(owner.read_until_response(stale).await.0.get("error").is_some());
+
+    let denied = broker.request(
+        SessionId::new(&session), AgentId::new("child"), TurnId::new("turn"),
+        "mcp-call-2".into(), "run remote search again", mcp_operation(),
+    );
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let second_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let invalid_advice = owner.send_request(
+        "approval.respond",
+        json!({"request_id":second_id,"allow":true,"what_to_do_instead":"no"}),
+    ).await;
+    assert!(owner.read_until_response(invalid_advice).await.0.get("error").is_some());
+    let deny = owner.send_request(
+        "approval.respond",
+        json!({"request_id":second_id,"allow":false,"what_to_do_instead":"Use read-only inspection"}),
+    ).await;
+    assert_eq!(owner.read_until_response(deny).await.0["result"], json!({}));
+    assert_eq!(denied.await, ApprovalDecision::Deny(Some("Use read-only inspection".to_string())));
+
+    drop(owner);
+    drop(foreign);
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
+    finish_run(foreign_task).await.expect("foreign connection shutdown");
+}
+
+struct McpAuthorityFixtureCommand {
+    spec: CommandSpec,
+    operation_ids: Arc<Mutex<Vec<String>>>,
+}
+
+impl McpAuthorityFixtureCommand {
+    fn new(operation_ids: Arc<Mutex<Vec<String>>>) -> Self {
+        let alternatives = ["enable", "disable"]
+            .into_iter()
+            .map(|verb| CommandAlternative {
+                arguments: vec![
+                    CommandArgSpec {
+                        name: "action".to_string(),
+                        syntax_label: None,
+                        kind: CommandArgKind::Literal {
+                            value: verb.to_string(),
+                            description: format!("{verb} an MCP server"),
+                        },
+                        cardinality: CommandArgCardinality::Required,
+                        candidate_source: None,
+                        raw_syntax: None,
+                    },
+                    CommandArgSpec {
+                        name: "id".to_string(),
+                        syntax_label: None,
+                        kind: CommandArgKind::Token,
+                        cardinality: CommandArgCardinality::Required,
+                        candidate_source: None,
+                        raw_syntax: None,
+                    },
+                ],
+                options: Vec::new(),
+                input_policy: None,
+            })
+            .collect();
+        Self {
+            spec: CommandSpec {
+                name: "/mcp".to_string(),
+                aliases: Vec::new(),
+                summary: "Manage MCP server enablement".to_string(),
+                grammar: CommandGrammar { alternatives },
+                input_policy: Default::default(),
+            },
+            operation_ids,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for McpAuthorityFixtureCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Action
+    }
+
+    fn feedback(&self) -> rcode_protocol::CommandFeedback {
+        rcode_protocol::CommandFeedback::OperationMessage
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        let operation = operation.expect("Action /mcp receives an operation context");
+        assert!(context.extra.is_empty(), "client extra fields never enter CommandContext");
+        let operation_id = operation.operation_id().clone();
+        lock_or_recover(&self.operation_ids).push(operation_id.as_str().to_string());
+        rcode_protocol::OperationMessage {
+            operation_id: Some(operation_id),
+            kind: rcode_protocol::operation_message_kinds::CONFIG_SET,
+            source: operation.source(),
+            status: ActivityStatus::Succeeded,
+            content: "MCP state change committed".to_string(),
+        }
+        .publish(scope)
+        .await?;
+        complete_mock_operation(scope, operation, "mcp.enable", ActivityStatus::Succeeded, None).await?;
+        Ok(CommandOutput {
+            content: "mcp receipt".to_string(),
+            is_error: false,
+            extra: serde_json::Map::new(),
+            presentation: None,
+        })
+    }
+}
+
+// Spec: DMN-ACC-24 / MCP-API-06.
+#[tokio::test]
+async fn mcp_command_execute_uses_only_registered_shared_handler_without_fallback() {
+    let scope = Scope::new_root(document(&api_test_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let registry = Arc::new(CommandRegistry::new());
+    scope.register_service::<CommandRegistry>(registry.clone()).expect("register empty command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut tcp = tcp_client(addr).await;
+    let (mut injected, injected_task) = injected_stdio_client(&extension, &scope).await;
+
+    let missing_id = tcp.send_request("command.execute", json!({"input":"/mcp enable alpha"})).await;
+    let (missing, missing_notes) = tcp.read_until_response(missing_id).await;
+    assert_eq!(missing["error"]["code"], json!(-32000));
+    assert!(missing.get("result").is_none());
+    assert!(missing["error"].get("data").and_then(|data| data.get("operation_id")).is_none());
+    assert!(missing_notes.iter().all(|note| note["method"] != "operation.message" && note["method"] != "activity.completed"));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    registry.register(Arc::new(McpAuthorityFixtureCommand::new(calls.clone())))
+        .expect("register /mcp fixture command");
+
+    let enable_id = tcp.send_request("command.execute", json!({"input":"/mcp enable alpha"})).await;
+    let (enabled, _) = tcp.read_until_response(enable_id).await;
+    assert_eq!(enabled["result"]["outcome"]["content"], json!("mcp receipt"));
+    assert_eq!(enabled["result"]["outcome"]["is_error"], json!(false));
+    let first_operation_id = enabled["result"]["operation_id"].as_str().unwrap().to_string();
+
+    let disable_id = injected.send_request("command.execute", json!({"input":"/mcp disable alpha"})).await;
+    let (disabled, _) = injected.read_until_response(disable_id).await;
+    assert_eq!(disabled["result"]["outcome"]["content"], json!("mcp receipt"));
+    let second_operation_id = disabled["result"]["operation_id"].as_str().unwrap().to_string();
+    assert_ne!(first_operation_id, second_operation_id);
+    assert_eq!(lock_or_recover(&calls).as_slice(), &[first_operation_id, second_operation_id]);
+
+    let forged_id = injected.send_request(
+        "command.execute",
+        json!({"input":"/mcp enable beta","source_id":"forged","operation_id":"forged"}),
+    ).await;
+    let (forged, _) = injected.read_until_response(forged_id).await;
+    assert_fixed_error(&forged, -32602, "Invalid params");
+    assert_eq!(lock_or_recover(&calls).len(), 2);
+
+    drop(tcp);
+    drop(injected);
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon run shutdown");
+    finish_run(injected_task).await.expect("injected connection shutdown");
+}

@@ -1,5 +1,5 @@
 //! Config-driven inline skill catalog, explicit activation service, read-only `skill://`
-//! virtual files, and bounded `SkillUsage` system prompt contribution.
+//! virtual files, and fixed index-first `SkillUsage` system prompt hint.
 //!
 //! Spec: SKL-API-01..06, SKL-INV-01..08, SKC-API-01..05, SPM-API-02, PROTO-API-04, PROTO-API-15
 #![forbid(unsafe_code)]

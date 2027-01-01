@@ -915,6 +915,7 @@ mod tests {
             system_prompt: None,
             messages: vec![rcode_protocol::DialogMessage::user("summarize", 0)],
             tools: Vec::new(),
+            native_tool_appends: Vec::new(),
             temperature: None,
             max_tokens: None,
             timeout_ms: None,
@@ -1280,7 +1281,7 @@ mod tests {
         let target = ModelSpec::parse("p/model:default").unwrap();
         let request = LlmRequest {
             provider: "p".into(), model: "model".into(), system_prompt: None, messages: Vec::new(),
-            tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
+            tools: Vec::new(), native_tool_appends: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
             streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
         };
         let unbound = TurnContextExecution::new(root.clone(), lease.clone(), AgentId::new("native-binding.agent-0"));
@@ -1339,7 +1340,7 @@ mod tests {
         let target = ModelSpec::parse("p/model:default").unwrap();
         let request = LlmRequest {
             provider: "p".into(), model: "model".into(), system_prompt: None, messages: Vec::new(),
-            tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
+            tools: Vec::new(), native_tool_appends: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
             streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
         };
         let capability = rcode_protocol::NativeContinuationCapability {
@@ -1605,7 +1606,7 @@ mod tests {
         let execution = TurnContextExecution::new(scope, lease.clone(), AgentId::new("ctx.agent-0"));
         let request = LlmRequest {
             provider: "p".into(), model: "m".into(), system_prompt: None, messages: Vec::new(),
-            tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
+            tools: Vec::new(), native_tool_appends: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
             streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
         };
         let native = NativeCompaction {
@@ -1660,7 +1661,7 @@ mod tests {
         }
         let request = LlmRequest {
             provider: "p".into(), model: "m".into(), system_prompt: None, messages: Vec::new(),
-            tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
+            tools: Vec::new(), native_tool_appends: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
             streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
         };
         (lease, agent, vec![input, reply, plain], request)

@@ -184,6 +184,7 @@ fn request(provider: &str) -> LlmRequest {
         streaming_timeout_ms: None,
         max_retries: Some(0),
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     }
 }
 
@@ -250,6 +251,7 @@ fn third_party_provider() -> Arc<dyn LlmProvider> {
             api_key: Some(ApiKeySource::Secret(SecretString::from(
                 SECRET_SENTINEL.to_string(),
             ))),
+            native_tool_append: false,
             ..ProviderSettings::default()
         },
     })

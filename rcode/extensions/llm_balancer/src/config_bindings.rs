@@ -38,7 +38,7 @@ const PROVIDERS_GUIDE: &str = r#"Defines virtual provider groups under `llm_bala
 Membership:
 - `members` is a required nonempty array of nonempty, control-free patterns matched against enabled physical provider IDs by complete, case-sensitive ID; `*` matches zero or more Unicode scalar characters, `?` matches exactly one, and every other character is literal. Duplicate resolved members count once. Virtual providers, including the group itself, are never included, and an explicit non-wildcard virtual member is rejected. Patterns are validated against static declarations, including disabled and unavailable providers, and dynamic provider IDs. Patterns are open selectors: they need not match a currently listed ID, and membership is reconciled when enabled providers change. Discover currently enabled physical provider IDs with `/usage` or the `/model` catalog.
 - `exclude` is an optional array of the same patterns; exclusion wins over every inclusion and overrides `members`.
-- `strategy` accepts only `least_sessions` (the default). Strategy changes affect new allocations only; other field changes take effect on the next unpinned resolution. Reconcile membership when enabled providers change; an empty resolved member set makes the group unavailable instead of routing outside it.
+- `strategy` accepts `cache_aware` (the default) or `least_sessions`. Strategy changes hot-reload without restart: a reusable per-agent segment keeps its remembered eligible `cache_aware` member affinity across the change while a new agent segment or advanced `segment_epoch` uses the new strategy immediately. Segment bindings and persisted `provider_routes_v1` session preferences never convert into one another. Other field changes take effect on the next unpinned resolution. Reconcile membership when enabled providers change; an empty resolved member set makes the group unavailable instead of routing outside it.
 
 `models` maps a logical alias to nonempty pattern-to-physical-model mappings. For a declared alias, only matching mapped members qualify; an unmapped model name passes through unchanged and keeps its thinking level. Aliases shadow same-named physical catalog entries, and an alias is never inferred from a catalog display name. Pattern precedence for a member: an exact member ID wins, then the pattern with the most literal characters, then the fewest wildcards. Equal-ranked patterns that map the same member to different physical models are rejected for every candidate member before publication; equal-ranked identical targets are allowed. Use the shared `/model` catalog (`/model ls`, `/model refresh`) to inspect currently listed physical model IDs and advertised thinking levels; this guide never embeds configured or discovered identifiers.
 
@@ -90,7 +90,7 @@ const GROUP_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
         fields: &[
             ObjectFieldSyntax { name: "members", required: true, syntax: InputSyntax::Array(&ArraySyntax { items: PATTERN, min_items: Some(1), max_items: None, unique: false, rule: Some("control-free patterns of enabled physical provider IDs") }) },
             ObjectFieldSyntax { name: "exclude", required: false, syntax: InputSyntax::Array(&ArraySyntax { items: PATTERN, min_items: None, max_items: None, unique: false, rule: Some("control-free patterns of enabled physical provider IDs") }) },
-            ObjectFieldSyntax { name: "strategy", required: false, syntax: InputSyntax::Enum(&["least_sessions"]) },
+            ObjectFieldSyntax { name: "strategy", required: false, syntax: InputSyntax::Enum(&["cache_aware", "least_sessions"]) },
             ObjectFieldSyntax { name: "models", required: false, syntax: InputSyntax::Map(&MapSyntax {
                 key: MapKeySyntax { non_empty: true, rule: Some("model alias without control characters") },
                 value: MAPPINGS, key_completion: MapKeyCompletion::None, rule: None,
@@ -225,6 +225,9 @@ mod syntax_tests {
         let InputSyntax::Map(root) = syntax else { panic!("expected map") };
         assert_eq!(root.key_completion, MapKeyCompletion::ConfiguredIds);
         let InputSyntax::Object(group) = root.value else { panic!("expected group") };
+        let InputSyntax::Enum(strategies) = group.fields.iter().find(|field| field.name == "strategy").unwrap().syntax else { panic!("expected strategy enum") };
+        assert_eq!(strategies, ["cache_aware", "least_sessions"]);
+        assert_eq!(config::parse_section(None).unwrap().providers.len(), 0);
         let InputSyntax::OneOf(window_one_of) = group.fields.iter().find(|field| field.name == "context_window").unwrap().syntax else { panic!("expected context window one_of") };
         assert_eq!(window_one_of.alternatives.len(), 2);
         let InputSyntax::Integer(window) = window_one_of.alternatives[0] else { panic!("expected integer alternative") };

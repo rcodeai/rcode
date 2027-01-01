@@ -31,7 +31,7 @@ Both official backends persist metadata, including this object, losslessly (`PRO
 
 Missing values on an older stored session are initialized only when that session is attached, and present values including empty ones are preserved exactly. Missing-only initialization never adds or replaces a role selection: an absent selection stays null and a present selection is never re-resolved. Malformed stored roles reject attach.
 
-Captured settings include the `agent_runtime.model_presets` map so `@name` aliases resolve later against the session's own snapshot. Only resolved physical model targets persist in selections; reloads never reinterpret a captured alias map. Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
+Captured settings include the `agent_runtime.model_presets` map so `@name` aliases resolve later against the session's own snapshot. Only resolved complete model targets (physical or virtual provider IDs, never aliases) persist in selections; reloads never reinterpret a captured alias map. Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
 
 Owner ordinary classification, including transitive sensitivity, decides capture safety independently of presentation visibility and input provenance; resolved `!command` values pass the same validation as literals (`CQC-INV-90`).
 

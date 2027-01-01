@@ -135,6 +135,8 @@ Older stored sessions initialize missing settings on attach without re-resolving
 
 Image inputs accept single-frame PNG, JPEG, and WebP. The runtime detects the actual format, validates MIME and base64, enforces per-message and byte/pixel limits, and downsizes oversized images when possible. Chatbot uses `/attach <path>`; daemon clients send inline images with `turn.submit`. The `read` tool returns authorized images as typed attachments.
 
+`tool_runtime.default_read_chars` (default `8000`, `NextUse`) caps the default unbounded text selection of `read` in Unicode scalar values. Setting it to `0` disables only that default cap and its omission hint; explicit bounds and the independent `max_output_chars` output budget, timeouts, and cancellation remain unchanged. Each invocation keeps the value it captured at admission, so committed reloads affect later calls only.
+
 Chatbot and daemon include `rcode-data-store`, which provides the root `DataStore` service over one bootstrap-selected `DataRoot`. Its fixed shared and local subtrees hold extension directories and global namespaced small data. There is no `[data_store]` TOML section; removed `shared_dir` and `local_dir` keys are rejected as unknown settings.
 
 Precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`. Session data lives exclusively in the session store, with JSONL session namespaces appended to `session_data.jsonl`. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).

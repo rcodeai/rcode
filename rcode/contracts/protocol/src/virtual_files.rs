@@ -128,6 +128,8 @@ pub struct VirtualFileRequest {
     pub turn: TurnState,
     pub intent: FileOperation,
     pub path: String,
+    /// Trusted provider detail budget supplied by the executor, never model arguments.
+    pub detail_max_chars: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -284,6 +286,13 @@ pub trait VirtualFileProvider: Send + Sync {
     /// Spec: PROTO-API-04
     async fn route(&self, _scope: &Scope, _request: &VirtualFileRequest) -> CoreResult<VirtualFileRoute> {
         Ok(VirtualFileRoute::Local)
+    }
+
+    /// Returns the trusted provider detail budget for a single-target foreground `Read` source request.
+    ///
+    /// Synchronous, zero I/O, no `Tool` callbacks; defaults to `None`. Spec: PROTO-API-04
+    fn detail_read_budget_chars(&self, _request: &VirtualFileRequest) -> Option<usize> {
+        None
     }
 }
 

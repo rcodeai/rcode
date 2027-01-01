@@ -56,6 +56,13 @@ pub enum ApprovalOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<String>,
     },
+    /// Safe metadata only for one MCP tool call (`PROTO-API-04`).
+    McpTool {
+        server_id: String,
+        tool_name: String,
+        reference: String,
+        binding_version: u64,
+    },
 }
 
 impl ApprovalOperation {
@@ -69,6 +76,9 @@ impl ApprovalOperation {
         match self {
             Self::Shell { .. } => true,
             Self::VirtualFile { .. } => true,
+            Self::McpTool { server_id, tool_name, reference, .. } => {
+                !server_id.is_empty() && !tool_name.is_empty() && !reference.is_empty()
+            }
             Self::File {
                 workspace_root,
                 path,
@@ -101,7 +111,7 @@ impl ApprovalOperation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileApprovalPreview {
     /// Read preview with optional positive inclusive selection bounds; all absent means the
-    /// default selection.
+    /// default selection governed by `default_read_chars` (`0` disables only the default cap).
     Read {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_line: Option<u64>,
@@ -111,6 +121,8 @@ pub enum FileApprovalPreview {
         start_char: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end_char: Option<u64>,
+        #[serde(default = "default_preview_read_chars")]
+        default_read_chars: usize,
     },
     /// Full internal read for an edit preimage.
     EditPreimage,
@@ -123,6 +135,10 @@ pub enum FileApprovalPreview {
         mode: String,
         changes: String,
     },
+}
+
+fn default_preview_read_chars() -> usize {
+    8000
 }
 
 impl std::fmt::Debug for FileApprovalPreview {
@@ -1018,5 +1034,38 @@ impl Drop for PendingRequestFuture {
             return;
         }
         self.inner.cancel_pending(&self.request_id);
+    }
+}
+
+#[cfg(test)]
+mod mcp_operation_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tool_wire_tag_fields_and_deliverability() {
+        let operation = ApprovalOperation::McpTool {
+            server_id: "srv".into(),
+            tool_name: "search".into(),
+            reference: "mcp://tools/abcd".into(),
+            binding_version: 7,
+        };
+        assert!(operation.is_deliverable());
+        let value = serde_json::to_value(&operation).expect("serialize mcp_tool");
+        assert_eq!(value["type"], "mcp_tool");
+        assert_eq!(value["server_id"], "srv");
+        assert_eq!(value["binding_version"], 7);
+        assert_eq!(value.as_object().map(|map| map.len()), Some(5));
+        let decoded: ApprovalOperation = serde_json::from_value(value).expect("roundtrip");
+        assert_eq!(decoded, operation);
+
+        for (server, tool, reference) in [("", "t", "r"), ("s", "", "r"), ("s", "t", "")] {
+            let invalid = ApprovalOperation::McpTool {
+                server_id: server.into(),
+                tool_name: tool.into(),
+                reference: reference.into(),
+                binding_version: 1,
+            };
+            assert!(!invalid.is_deliverable());
+        }
     }
 }

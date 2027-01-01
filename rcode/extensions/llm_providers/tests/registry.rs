@@ -116,6 +116,7 @@ fn entry(kind: &str, base_url: &str) -> ProviderEntryConfig {
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: HashMap::new(),
+        native_tool_append: false,
     }
 }
 
@@ -277,6 +278,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         },
     )]);
     let error = authority
@@ -554,6 +556,7 @@ async fn startup_validation_rejects_invalid_configuration_before_activation() {
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         },
     )]));
 
@@ -596,6 +599,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         },
     )]);
     let error = authority
@@ -620,6 +624,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             default_timeout_ms: Some(0),
             default_max_retries: None,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         },
     )]);
     let error = authority
@@ -633,6 +638,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             "openai",
             ProviderEntryConfig {
                 api_key: Some(api_key.to_string()),
+                native_tool_append: false,
                 ..entry("openai", "http://127.0.0.1:9/v1")
             },
         )]);
@@ -647,6 +653,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         "openai",
         ProviderEntryConfig {
             chat_protocol: Some("generic".to_string()),
+            native_tool_append: false,
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
@@ -660,6 +667,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         "openai",
         ProviderEntryConfig {
             native_context_scope: Some("   ".to_string()),
+            native_tool_append: false,
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
@@ -675,6 +683,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 scope: " \t ".to_string(),
                 explicit_writes: true,
             }),
+            native_tool_append: false,
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
@@ -703,6 +712,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 default_timeout_ms: None,
                 default_max_retries: None,
                 extra_headers: HashMap::new(),
+                native_tool_append: false,
             },
         )]);
         let error = authority
@@ -716,6 +726,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 "local",
                 ProviderEntryConfig {
                     chat_protocol: Some(chat_protocol.to_string()),
+                    native_tool_append: false,
                     ..entry("openai_compat", "http://127.0.0.1:9/v1")
                 },
             )]);
@@ -730,6 +741,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             "local",
             ProviderEntryConfig {
                 chat_protocol: Some("unknown".to_string()),
+                native_tool_append: false,
                 ..entry("openai_compat", "http://127.0.0.1:9/v1")
             },
         )]);
@@ -745,6 +757,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 kind: "deepseek_responses".to_string(),
                 base_url: None,
                 api_key_env: None,
+                native_tool_append: false,
                 ..entry("deepseek_responses", "http://127.0.0.1:9/v1")
             },
         )]);
@@ -1394,6 +1407,7 @@ async fn thinking_source_is_restricted_to_openai_responses() {
         "openai",
         ProviderEntryConfig {
             thinking_source: Some(ThinkingSource::PreferSummary),
+            native_tool_append: false,
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
@@ -1406,6 +1420,7 @@ async fn thinking_source_is_restricted_to_openai_responses() {
         "anthropic",
         ProviderEntryConfig {
             thinking_source: Some(ThinkingSource::LiveFirst),
+            native_tool_append: false,
             ..entry("anthropic", "http://127.0.0.1:9/v1")
         },
     )]);

@@ -9,13 +9,17 @@
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
 use crate::prompt_cache::PromptCacheExecution;
 use crate::recovery::{self, ChildLaunchParams, LoadedChildRecovery, RecoveryExecution};
-use crate::runtime::{QuotaPermit, RuntimeCore, RuntimeServiceBinding, SessionHandle};
+use crate::runtime::{
+    AdmissionGuard, QuotaPermit, RuntimeCore, RuntimeServiceBinding, SessionHandle,
+    SessionLeaseParticipant,
+};
 use crate::settlement::{
     current_batch_call_ids, install_execution_state, SettlementRegistry,
 };
 use crate::turn::{apply_settlement_failure, continuation_error, TurnOperationContext, TurnOutcome};
 use crate::util::{lock_or_recover, now_ms};
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::hooks;
 use rcode_protocol::keys;
@@ -33,6 +37,7 @@ use rcode_protocol::{
     TurnMetricsView, TurnState, WorkspaceCeiling, WorkspacePolicy,
 };
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -471,7 +476,7 @@ impl RuntimeCore {
         presentation: Option<ToolPresentationHandle>,
         launch_kind: AgentLaunchKind,
     ) -> CoreResult<SubagentResult> {
-        let _admission = self.admit_subagent_work()?;
+        let admission = self.admit_subagent_work()?;
         if matches!(launch_kind, AgentLaunchKind::Root) {
             return Err(CoreError::Config(
                 "subagent launch kind must be builtin, custom, or direct".to_string(),
@@ -735,8 +740,17 @@ impl RuntimeCore {
             turn_id: None,
             preacquired_permit: None,
         };
-        self.run_child(parent_scope, &parent, &session, &lease, claim, request)
-            .await
+        let participant = self.acquire_worker_lease_participant(&session)?;
+        self.run_child_supervised(
+            admission,
+            participant,
+            parent_scope,
+            &parent,
+            &session,
+            claim,
+            request,
+        )
+        .await
     }
 
     async fn resume_subagent(
@@ -746,7 +760,7 @@ impl RuntimeCore {
         resume: SubagentResume,
         presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<SubagentResult> {
-        let _admission = self.admit_subagent_work()?;
+        let admission = self.admit_subagent_work()?;
 
         let parent = parent_scope
             .get_inherited(&keys::AGENT_CONTEXT)?
@@ -836,7 +850,7 @@ impl RuntimeCore {
                     .to_string(),
             ));
         }
-        let claim = ChildExecutionClaim::acquire(&session, resume.agent_id.clone())?;
+        let claim = ChildExecutionClaim::acquire(Arc::clone(&session), resume.agent_id.clone())?;
         // Drain the prior execution's subtree under the claim before reloading history or state.
         parent_scope
             .service::<SettlementRegistry>()
@@ -1080,25 +1094,37 @@ impl RuntimeCore {
             turn_id: None,
             preacquired_permit: None,
         };
-        self.run_child(parent_scope, &parent, &session, &lease, claim, request)
-            .await
+        let participant = self.acquire_worker_lease_participant(&session)?;
+        self.run_child_supervised(
+            admission,
+            participant,
+            parent_scope,
+            &parent,
+            &session,
+            claim,
+            request,
+        )
+        .await
     }
 
+    /// Continuation entry: stays on the caller's task and owns its claim inline.
     async fn run_child(
         &self,
         parent_scope: &Scope,
         parent: &AgentContextState,
         session: &Arc<crate::runtime::SessionHandle>,
         lease: &Arc<dyn rcode_protocol::SessionLease>,
-        claim: ChildExecutionClaim<'_>,
+        claim: ChildExecutionClaim,
         request: ChildRunRequest,
     ) -> CoreResult<SubagentResult> {
         let settled_agent_id = request.child_agent_id.clone();
+        let mut scopes = ChildExecutionScopes::default();
         let result = self
-            .run_child_inner(parent_scope, parent, session, lease, claim, request)
+            .run_child_inner(parent_scope, parent, session, lease, request, &mut scopes)
             .await;
         // The execution claim is dropped before notifying the wake scheduler so pending reports
         // can be reconsidered once the child is idle.
+        drop(claim);
         let runtime = self.this();
         // Any permit held by this execution has been released by now (including preacquired
         // continuation permits); re-evaluate child wakes that were deferred on quota.
@@ -1107,14 +1133,183 @@ impl RuntimeCore {
         result
     }
 
+    /// Runs one fresh or explicitly resumed child in an independent supervised Tokio task.
+    ///
+    /// The spawned task owns the admission guard, shared-lease participant, execution claim and
+    /// child lifecycle; the caller awaits its result behind a drop guard that cancels supervision
+    /// instead of detaching or aborting the child (`AGT-API-05`, `AGT-ACC-47`, `AGT-DEC-17`).
+    async fn run_child_supervised(
+        &self,
+        admission: AdmissionGuard,
+        participant: SessionLeaseParticipant,
+        parent_scope: &Scope,
+        parent: &AgentContextState,
+        session: &Arc<crate::runtime::SessionHandle>,
+        claim: ChildExecutionClaim,
+        request: ChildRunRequest,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.this();
+        let lease = Arc::clone(participant.lease());
+        let parent_scope = parent_scope.clone();
+        let parent = parent.clone();
+        let session = Arc::clone(session);
+        let settled_agent_id = request.child_agent_id.clone();
+        // Register the strict-ancestry abandonment barrier before spawning so ancestor drains
+        // that start after waiter drop can observe and await this child's settlement.
+        let settlement_registry = parent_scope
+            .service::<SettlementRegistry>()
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "subagent execution requires the turn's settlement registry".to_string(),
+                )
+            })?;
+        let barrier =
+            settlement_registry.register_child_abandonment(&settled_agent_id, &parent_scope);
+        // A child token inherits parent/session scope cancellation without propagating upward;
+        // the waiter drop guard marks abandonment before cancelling supervision.
+        let supervision_token = parent_scope.cancellation().child_token();
+        let guard_token = supervision_token.clone();
+        let barrier_for_guard = barrier.clone();
+        let waiter_guard = SupervisionCancelGuard {
+            cancel: Some(Box::new(move || {
+                barrier_for_guard.mark_abandoned();
+                guard_token.cancel();
+            })),
+        };
+
+        let mut task = tokio::spawn(async move {
+            let mut scopes = ChildExecutionScopes::default();
+            // Bound in a block so dropping/panicking the inner future also drops its enrolled
+            // `ChildRecoverySettlement` and `ChildDiagnostic` handles (marking them Abandoned)
+            // before the outer task starts abandonment settlement.
+            let completed = {
+                let inner = runtime.run_child_inner(
+                    &parent_scope,
+                    &parent,
+                    &session,
+                    &lease,
+                    request,
+                    &mut scopes,
+                );
+                tokio::select! {
+                    biased;
+                    _ = supervision_token.cancelled() => None,
+                    result = AssertUnwindSafe(inner).catch_unwind() => Some(result),
+                }
+            };
+
+            let cleanup_result: CoreResult<()> =
+                if !matches!(&completed, Some(Ok(Ok(_)))) {
+                    barrier.mark_abandoned();
+                    if let Some(child_scope) = scopes.child_scope.as_ref() {
+                        child_scope.cancel();
+                    }
+                    let cleanup = async {
+                        let settle_result =
+                            if let Some(child_scope) = scopes.child_scope.as_ref() {
+                                if let Some(settlement) =
+                                    parent_scope.service::<SettlementRegistry>()
+                                {
+                                    match scopes.grant.take() {
+                                        Some(grant) => {
+                                            settle_child_scope_and_revoke_grant(
+                                                &settlement,
+                                                child_scope,
+                                                &runtime.root,
+                                                grant,
+                                            )
+                                            .await
+                                        }
+                                        None => settlement
+                                            .settle_scope_tree(child_scope, &runtime.root)
+                                            .await,
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                if let Some(grant) = scopes.grant.take() {
+                                    grant.revoke().await;
+                                }
+                                Ok(())
+                            };
+                        // Keep the execution generation current through durable abandonment
+                        // recovery settlement and release it only after subtree settlement.
+                        if let Some(turn_scope) = scopes.turn_scope.as_ref() {
+                            recovery::release_recovery_generation(turn_scope);
+                        }
+                        settle_result
+                    };
+                    match AssertUnwindSafe(cleanup).catch_unwind().await {
+                        Ok(result) => result,
+                        Err(_) => Err(CoreError::External {
+                            extension: crate::SOURCE.to_string(),
+                            message: "supervised child abandonment settlement panicked"
+                                .to_string(),
+                        }),
+                    }
+                } else {
+                    Ok(())
+                };
+            drop(scopes);
+
+            let result = match completed {
+                Some(Ok(Ok(result))) => Ok(result),
+                Some(Ok(Err(error))) => Err(error),
+                Some(Err(_)) => {
+                    tracing::error!(
+                        agent = %settled_agent_id.0,
+                        "supervised child execution panicked"
+                    );
+                    Err(CoreError::External {
+                        extension: crate::SOURCE.to_string(),
+                        message: format!(
+                            "supervised child execution panicked: agent {}",
+                            settled_agent_id.0
+                        ),
+                    })
+                }
+                None => Err(CoreError::Cancelled),
+            };
+
+            // Claim drops after normal or abandonment settlement; the abandonment barrier
+            // signals only after claim release so drains and resumes never race a live claim.
+            drop(claim);
+            barrier.complete(cleanup_result);
+            crate::injection_wake::reconsider_pending_children(&runtime, &session).await;
+            crate::injection_wake::owner_settled(&runtime, &session, &settled_agent_id).await;
+            // Participant and admission guard are released last, after all settlement work.
+            if let Err(error) = participant.release().await {
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "failed to release supervised child lease participant"
+                );
+            }
+            drop(admission);
+            result
+        });
+
+        // Dropping this waiter future drops `task` (detaching, never aborting the task) and then
+        // runs `waiter_guard`, cancelling supervision while the task settles under its lease.
+        let joined = (&mut task).await;
+        waiter_guard.disarm();
+        match joined {
+            Ok(result) => result,
+            Err(error) => Err(CoreError::External {
+                extension: crate::SOURCE.to_string(),
+                message: format!("supervised child task failed to complete: {error}"),
+            }),
+        }
+    }
+
     async fn run_child_inner(
         &self,
         parent_scope: &Scope,
         parent: &AgentContextState,
         session: &Arc<crate::runtime::SessionHandle>,
         lease: &Arc<dyn rcode_protocol::SessionLease>,
-        claim: ChildExecutionClaim<'_>,
         request: ChildRunRequest,
+        scopes: &mut ChildExecutionScopes,
     ) -> CoreResult<SubagentResult> {
         let ChildRunRequest {
             child_agent_id,
@@ -1235,6 +1430,8 @@ impl RuntimeCore {
             Arc::clone(lease),
             &child_context,
         );
+        scopes.child_scope = Some(child_scope.clone());
+        scopes.grant = Some(child_private_grant);
         child_scope.register_service(Arc::new(crate::volatile::AgentPromptBindings::new()))?;
         // Never expose the parent's accepted tool epoch to a new child. This empty marker is
         // not an accepted binding; the child must accept its own candidate before a tool batch.
@@ -1321,6 +1518,7 @@ impl RuntimeCore {
         }
 
         let turn_scope = child_scope.fork_pinned();
+        scopes.turn_scope = Some(turn_scope.clone());
         install_execution_state(&turn_scope)?;
         let child_recovery = settlement.enroll_child_recovery(&turn_scope, &child_agent_id);
         let execution_metrics = match restored_execution_metrics {
@@ -1488,14 +1686,23 @@ impl RuntimeCore {
         // settlement, cancellation and completion hooks.
         display_guard.retire_preview();
         let mut settlement_failed = false;
-        if let Err(error) = settle_child_scope_and_revoke_grant(
-            &settlement,
-            &turn_scope,
-            &self.root,
-            child_private_grant,
-        )
-        .await
-        {
+        let normal_settle = match scopes.grant.take() {
+            Some(grant) => {
+                settle_child_scope_and_revoke_grant(
+                    &settlement,
+                    &turn_scope,
+                    &self.root,
+                    grant,
+                )
+                .await
+            }
+            None => {
+                settlement
+                    .settle_scope_tree(&turn_scope, &self.root)
+                    .await
+            }
+        };
+        if let Err(error) = normal_settle {
             settlement_failed = true;
             apply_settlement_failure(
                 &mut outcome.status,
@@ -1598,8 +1805,33 @@ impl RuntimeCore {
         child_feedback.settle(&self.root).await;
         drop(display_guard);
 
-        drop(claim);
         Ok(result)
+    }
+}
+
+#[derive(Default)]
+struct ChildExecutionScopes {
+    child_scope: Option<Scope>,
+    turn_scope: Option<Scope>,
+    grant: Option<crate::private_results::PrivateResultGrant>,
+}
+
+/// Cancels supervision if the caller's waiter future is dropped before receiving the result.
+struct SupervisionCancelGuard {
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for SupervisionCancelGuard {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+impl SupervisionCancelGuard {
+    fn disarm(mut self) {
+        drop(self.cancel.take());
     }
 }
 
@@ -1985,7 +2217,7 @@ pub(crate) async fn continue_report(
     }
     // Busy children are left to their active execution's own settlement; never mark history on
     // Busy because that execution may still receive the report at its next request boundary.
-    let Some(claim) = ChildExecutionClaim::try_acquire(&handle, agent_id.clone()) else {
+    let Some(claim) = ChildExecutionClaim::try_acquire(Arc::clone(&handle), agent_id.clone()) else {
         return Ok(ReportContinuationOutcome::Busy);
     };
     let scope = handle.agent_scope.fork_pinned();
@@ -2004,7 +2236,7 @@ async fn run_continuation_with_lease(
     handle: &Arc<SessionHandle>,
     agent_id: &AgentId,
     scope: &Scope,
-    claim: ChildExecutionClaim<'_>,
+    claim: ChildExecutionClaim,
 ) -> CoreResult<ReportContinuationOutcome> {
     match runtime
         .ensure_session_settings_initialized(handle, scope.config(), scope)
@@ -2047,7 +2279,7 @@ async fn continue_report_with_lease(
     agent_id: &AgentId,
     scope: &Scope,
     lease: &Arc<dyn rcode_protocol::SessionLease>,
-    claim: ChildExecutionClaim<'_>,
+    claim: ChildExecutionClaim,
 ) -> CoreResult<ReportContinuationOutcome> {
     let config = runtime.read_config_snapshot(&scope.config())?;
     if !config.enable_subagents {
@@ -2359,17 +2591,17 @@ fn child_id_exhaustion_error() -> CoreError {
 /// registrations, recovery records (including same-kind reservations), and non-empty history are
 /// collisions; storage errors propagate instead of retrying as collisions. Retries are bounded
 /// and use fresh words only.
-async fn claim_fresh_child_agent_id<'a>(
-    session: &'a crate::runtime::SessionHandle,
+async fn claim_fresh_child_agent_id(
+    session: &Arc<crate::runtime::SessionHandle>,
     lease: &Arc<dyn rcode_protocol::SessionLease>,
     parent_agent_id: &AgentId,
-) -> CoreResult<(AgentId, ChildExecutionClaim<'a>)> {
+) -> CoreResult<(AgentId, ChildExecutionClaim)> {
     for _ in 0..MAX_CHILD_ID_ATTEMPTS {
         let candidate = random_child_agent_id();
         if candidate == session.agent_id || candidate == *parent_agent_id {
             continue;
         }
-        let Some(claim) = ChildExecutionClaim::try_acquire(session, candidate.clone()) else {
+        let Some(claim) = ChildExecutionClaim::try_acquire(Arc::clone(session), candidate.clone()) else {
             continue;
         };
         if lease.load_child_conversation(&candidate).await?.is_some() {
@@ -2389,14 +2621,14 @@ async fn claim_fresh_child_agent_id<'a>(
     Err(child_id_exhaustion_error())
 }
 
-struct ChildExecutionClaim<'a> {
-    session: &'a crate::runtime::SessionHandle,
+struct ChildExecutionClaim {
+    session: Arc<crate::runtime::SessionHandle>,
     child_agent_id: AgentId,
 }
 
-impl<'a> ChildExecutionClaim<'a> {
+impl ChildExecutionClaim {
     fn acquire(
-        session: &'a crate::runtime::SessionHandle,
+        session: Arc<crate::runtime::SessionHandle>,
         child_agent_id: AgentId,
     ) -> CoreResult<Self> {
         Self::try_acquire(session, child_agent_id.clone()).ok_or_else(|| {
@@ -2408,12 +2640,14 @@ impl<'a> ChildExecutionClaim<'a> {
     }
 
     fn try_acquire(
-        session: &'a crate::runtime::SessionHandle,
+        session: Arc<crate::runtime::SessionHandle>,
         child_agent_id: AgentId,
     ) -> Option<Self> {
-        let mut active = lock_or_recover(&session.active_children);
-        if !active.insert(child_agent_id.clone()) {
-            return None;
+        {
+            let mut active = lock_or_recover(&session.active_children);
+            if !active.insert(child_agent_id.clone()) {
+                return None;
+            }
         }
         Some(Self {
             session,
@@ -2422,7 +2656,7 @@ impl<'a> ChildExecutionClaim<'a> {
     }
 }
 
-impl Drop for ChildExecutionClaim<'_> {
+impl Drop for ChildExecutionClaim {
     fn drop(&mut self) {
         lock_or_recover(&self.session.active_children).remove(&self.child_agent_id);
     }
@@ -3982,5 +4216,74 @@ mod child_private_grant_settlement_tests {
             grant_access.recall(&scope, "amber-fox-glow").await,
             Err(CoreError::Cancelled)
         ));
+    }
+}
+
+#[cfg(test)]
+mod supervised_waiter_tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+
+    #[tokio::test]
+    async fn supervision_guard_cancels_on_drop_unless_disarmed() {
+        let root = Scope::new_root(ConfigDocument::new());
+
+        let armed_token = root.cancellation().child_token();
+        let armed_clone = armed_token.clone();
+        let armed = SupervisionCancelGuard {
+            cancel: Some(Box::new(move || armed_clone.cancel())),
+        };
+        assert!(!armed_token.is_cancelled());
+        drop(armed);
+        assert!(armed_token.is_cancelled());
+
+        let disarmed_token = root.cancellation().child_token();
+        let disarmed_clone = disarmed_token.clone();
+        let mut disarmed = SupervisionCancelGuard {
+            cancel: Some(Box::new(move || disarmed_clone.cancel())),
+        };
+        disarmed.cancel = None;
+        drop(disarmed);
+        assert!(!disarmed_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn dropped_waiter_detaches_task_and_cancels_supervision_for_cleanup() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let supervision_token = root.cancellation().child_token();
+        let guard_token = supervision_token.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        // The task is never aborted: supervision cancellation lets it run its own settlement.
+        let task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            supervision_token.cancelled().await;
+            let _ = settled_tx.send(true);
+            Ok::<(), CoreError>(())
+        });
+
+        let mut task = task;
+        let guard = SupervisionCancelGuard {
+            cancel: Some(Box::new(move || guard_token.cancel())),
+        };
+        let mut waiter = Box::pin(async move {
+            let joined = (&mut task).await;
+            guard.disarm();
+            joined
+        });
+
+        tokio::select! {
+            biased;
+            _ = started_rx => {}
+            _ = &mut waiter => panic!("supervised task must outlive a cancelled child"),
+        }
+        drop(waiter);
+
+        let settled = tokio::time::timeout(Duration::from_secs(2), settled_rx)
+            .await
+            .expect("supervised task settles after supervision cancellation")
+            .expect("cleanup sender completes");
+        assert!(settled);
     }
 }

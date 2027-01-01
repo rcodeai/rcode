@@ -20,7 +20,7 @@ pub(crate) struct Group {
     /// Member IDs or glob patterns excluded from the group; exclusions take precedence.
     #[serde(default)]
     pub exclude: Vec<String>,
-    /// Member selection strategy; currently only `"least_sessions"` is supported.
+    /// Member selection strategy: `"cache_aware"` (default) or `"least_sessions"`.
     #[serde(default = "strategy")]
     pub strategy: String,
     /// Per-alias model mapping rules from member pattern to upstream model ID.
@@ -33,7 +33,7 @@ pub(crate) struct Group {
     #[serde(default)]
     pub failover: Failover,
 }
-fn strategy() -> String { "least_sessions".into() }
+fn strategy() -> String { "cache_aware".into() }
 fn statuses() -> Vec<u16> { vec![429] }
 fn cooldown() -> u64 { 60 }
 fn yes() -> bool { true }
@@ -91,7 +91,7 @@ pub(crate) fn parse_section(section: Option<&serde_json::Value>) -> CoreResult<C
         None => Config::default(),
     };
     for (id, group) in &config.providers {
-        if !valid(id) || id.chars().any(|c| c == '*' || c == '?') || group.members.is_empty() || group.strategy != "least_sessions" || group.context_window == Some(0) || group.members.iter().chain(&group.exclude).any(|p| !valid(p)) || group.failover.http_status.iter().any(|s| !(400..=599).contains(s)) { return Err(invalid()); }
+        if !valid(id) || id.chars().any(|c| c == '*' || c == '?') || group.members.is_empty() || !matches!(group.strategy.as_str(), "cache_aware" | "least_sessions") || group.context_window == Some(0) || group.members.iter().chain(&group.exclude).any(|p| !valid(p)) || group.failover.http_status.iter().any(|s| !(400..=599).contains(s)) { return Err(invalid()); }
         for (alias, mappings) in &group.models {
             if !valid(alias) || mappings.is_empty() || mappings.iter().any(|(p,m)| !valid(p) || !valid(m)) { return Err(invalid()); }
         }
@@ -176,6 +176,16 @@ mod tests {
         assert_eq!(model(&group, "other", "aa").unwrap(), Some("other"));
         assert_eq!(model(&group, "logical", "zz").unwrap(), None);
     }
+    // Spec: BAL-API-01, BAL-ACC-01
+    #[test]
+    fn strategy_defaults_to_cache_aware_and_accepts_least_sessions() {
+        let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"]}}}))).unwrap();
+        assert_eq!(parsed.providers["g"].strategy, "cache_aware");
+        let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "strategy": "least_sessions"}}}))).unwrap();
+        assert_eq!(parsed.providers["g"].strategy, "least_sessions");
+        assert!(parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "strategy": "sticky"}}}))).is_err());
+    }
+
     // Spec: BAL-API-01, BAL-ACC-06
     #[test]
     fn group_context_window_must_be_positive() {

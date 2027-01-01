@@ -1,11 +1,11 @@
 ---
 title: LLM Balancer
-description: Configure virtual provider groups, model aliases, session affinity, and failover rules.
+description: Configure virtual provider groups, model aliases, routing affinity, and failover rules.
 ---
 
 # LLM balancer
 
-`[llm_balancer]` configures session-affine virtual provider groups, model alias mappings, and bounded failover rules (`BAL-API-01..05`).
+`[llm_balancer]` configures virtual provider groups with `cache_aware` or `least_sessions` affinity, model alias mappings, and bounded failover rules (`BAL-API-01..05`).
 
 Chatbot and daemon include `rcode-llm-balancer`; minimal does not. A group is selected like a physical provider using `provider/model:level`.
 
@@ -21,7 +21,7 @@ Configure physical providers separately in [LLM providers](/configuration/llm-pr
 [llm_balancer.providers.pool]
 members = ["region-*"]
 exclude = ["region-test"]
-strategy = "least_sessions"
+strategy = "cache_aware"
 
 [llm_balancer.providers.pool.models.assistant]
 "region-east" = "model-east"
@@ -53,7 +53,7 @@ Usage rules require a limit ID pattern and exactly one of `remaining_ratio_below
 
 Missing, unsupported, expired, or failed observations do not imply exhaustion; model-scoped limits affect only applicable models (`BAL-API-04`). See [Usage limits](/configuration/llm-providers#usage-limits) for physical quota reporting.
 
-The group prefers each session's existing eligible member, shared by its child conversations, otherwise chooses a least-loaded member. Direct physical selections bypass the group. Empty groups are unavailable.
+By default, `cache_aware` binds each independent agent cache segment (`agent_id` plus `segment_epoch`) to a sticky eligible member ranked by in-flight work plus reservations, active segments, and account-bucket penalties; new or forked child agents do not inherit parent bindings. Explicit `strategy = "least_sessions"` instead binds by session and group, shared with child conversations, and chooses a least-loaded member for new bindings. Direct physical selections bypass both strategies. Empty groups are unavailable.
 
 By default, HTTP 429 before progress triggers failover and a 60-second cooldown; network and timeout failover are opt-in. A valid longer `Retry-After` is honored by default. The request does not wait for cooldowns; exhaustion follows the ordered model fallback path. Cancellation is not failover.
 
@@ -63,10 +63,14 @@ Failover never moves an active stream after visible answer or thinking output, r
 
 Use `/balance` or `/balance show [provider]` to inspect groups, member health, cooldowns, known quota, and live load. Focused session bindings shown by `/balance` omit members that have been removed from the group's current active membership.
 
-`/balance rebalance [provider]` redistributes open assignments, maximizing safe moves before minimizing imbalance. Busy moves wait for a safe boundary and are revalidated; the result reports moved, pending, and unchanged counts once. Closed sessions and direct provider selections are not changed (`BAL-API-05`).
+`/balance rebalance [provider]` plans a batch that satisfies eligibility and safety, maximizes changed bindings, then minimizes load imbalance. It never moves native-pinned assignments, active native suffixes, admitted streams, or non-replayable tool effects (`BAL-API-05`). Under `least_sessions`, idle moves may apply immediately under the session lease, while busy moves defer to a safe boundary.
 
-Routing preferences are nonsecret. With a session store they persist with the session and are revalidated on reopen; without a store they remain in process memory and are never persisted. Cooldowns, eligibility, and live load are not restored from preferences.
+Under default `cache_aware`, manual moves never apply immediately in the admin call or inside `resolve`: every feasible move is queued once as a process-local `pending` intent, even when idle. An intent takes effect only on that segment's next successful safe unpinned adopted request, after final admission and the safe-cutover check; rejected provisional resolutions leave it queued. Intents are discarded on close, incarnation mismatch, generation invalidation, or `segment_epoch` advance, and never survive restart.
+
+Results report disjoint `moved` (applied before the response), `pending` (queued or deferred), and `unchanged` counts using shared `RebalanceOutcome::message()` wording. Later adoption of a queued move emits no second message. Only `least_sessions` routing preferences persist with a session store and revalidate on reopen; `cache_aware` bindings and intents are live-only, and cooldowns, eligibility, and live load are never restored from preferences.
 
 ## Reload behavior
 
 All `[llm_balancer]` settings are hot-reloadable; none require a process restart. Committed reloads reconcile membership and retain valid assignments, while rejected reloads leave the previous group configuration active.
+
+Strategy changes reload warm: a currently reusable segment keeps its remembered eligible member affinity across a committed strategy change, while a new independent agent segment or advanced `segment_epoch` uses the current effective strategy immediately. Segment bindings are never converted to or from `provider_routes_v1` session preferences.

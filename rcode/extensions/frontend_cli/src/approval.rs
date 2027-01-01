@@ -79,6 +79,7 @@ pub(crate) fn file_preview_text(preview: &FileApprovalPreview) -> (&'static str,
             end_line,
             start_char,
             end_char,
+            default_read_chars,
         } => {
             let bounds = [
                 ("start_line", *start_line),
@@ -91,10 +92,14 @@ pub(crate) fn file_preview_text(preview: &FileApprovalPreview) -> (&'static str,
                 .filter_map(|(name, value)| value.map(|value| format!("{name} {value}")))
                 .collect();
             if present.is_empty() {
-                (
-                    "Read (default selection)",
-                    Cow::Borrowed("First 8,000 characters"),
-                )
+                let body = match *default_read_chars {
+                    8000 => Cow::Borrowed("First 8,000 characters"),
+                    0 => Cow::Borrowed(
+                        "Default character cap is disabled; full default selection is bounded by the output budget",
+                    ),
+                    count => Cow::Owned(format!("First {count} characters")),
+                };
+                ("Read (default selection)", body)
             } else {
                 (
                     "Read (explicit range)",
@@ -167,6 +172,25 @@ pub(crate) fn describe(request: &ApprovalRequest) -> String {
                 text.push_str(&quoted(destination));
             }
             text
+        }
+        ApprovalOperation::McpTool {
+            server_id,
+            tool_name,
+            reference,
+            binding_version,
+        } => {
+            format!(
+                "MCP tool approval\nSession: {}\nAgent: {}\nTurn: {}\nCall: {}\nDescription: {}\nServer: {}\nTool: {}\nReference: {}\nBinding version: {}\nScope: Grants only this single MCP tool call once (no filesystem, shell or server-enable authority).",
+                quoted(&request.session_id.0),
+                quoted(&request.agent_id.0),
+                quoted(&request.turn_id.0),
+                quoted(&request.call_id),
+                quoted(&request.description),
+                quoted(server_id),
+                quoted(tool_name),
+                quoted(reference),
+                binding_version,
+            )
         }
     };
     if let Some(preview) = &request.preview {
@@ -268,12 +292,45 @@ mod tests {
                 end_line: None,
                 start_char: None,
                 end_char: None,
+                default_read_chars: 8000,
             }),
         };
         let rendered = describe(&request);
         assert!(rendered.contains("Virtual path: \"notes://source\\u{1b}[2J\""));
         assert!(rendered.contains("Virtual destination: \"notes://destination\""));
         assert!(rendered.contains("Preview: Read (default selection)\nFirst 8,000 characters"));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains("Workspace:"));
+        assert!(!rendered.contains("Resolved"));
+    }
+
+    #[test]
+    fn mcp_tool_approval_is_inert_and_has_no_disk_paths_or_broad_grant() {
+        let request = ApprovalRequest {
+            request_id: "request".into(),
+            session_id: SessionId::new("session"),
+            agent_id: AgentId::new("agent"),
+            turn_id: TurnId::new("turn"),
+            call_id: "call".into(),
+            description: "call remote tool".into(),
+            operation: ApprovalOperation::McpTool {
+                server_id: "srv\u{1b}[2J".into(),
+                tool_name: "search".into(),
+                reference: "mcp://tools/0123456789abcdef0123456789abcdef".into(),
+                binding_version: 42,
+            },
+            preview: None,
+        };
+        let rendered = describe(&request);
+        assert!(rendered.starts_with("MCP tool approval\n"));
+        assert!(rendered.contains("Server: \"srv\\u{1b}[2J\""), "{rendered}");
+        assert!(rendered.contains("Tool: \"search\""), "{rendered}");
+        assert!(
+            rendered.contains("Reference: \"mcp://tools/0123456789abcdef0123456789abcdef\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Binding version: 42"), "{rendered}");
+        assert!(rendered.contains("single MCP tool call once"), "{rendered}");
         assert!(!rendered.contains('\u{1b}'));
         assert!(!rendered.contains("Workspace:"));
         assert!(!rendered.contains("Resolved"));
@@ -307,14 +364,45 @@ mod tests {
                 end_line: None,
                 start_char: None,
                 end_char: None,
+                default_read_chars: 8000,
             }),
             ("Read (default selection)", Cow::Borrowed("First 8,000 characters"))
         );
+        let legacy: FileApprovalPreview =
+            serde_json::from_str(r#"{"kind":"read"}"#).expect("legacy read preview decodes");
+        assert_eq!(
+            file_preview_text(&legacy),
+            ("Read (default selection)", Cow::Borrowed("First 8,000 characters"))
+        );
+        for count in [12500, 0] {
+            let custom = FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: count,
+            };
+            let request = file_request(Some(custom));
+            let (label, body) =
+                file_preview_text(request.preview.as_ref().expect("read preview"));
+            assert_eq!(label, "Read (default selection)");
+            assert!(!body.contains("8,000"), "{body}");
+            assert!(!body.contains("First 0 characters"), "{body}");
+            if count == 12500 {
+                assert!(body.contains("12500"), "{body}");
+            } else {
+                assert!(body.contains("disabled"), "{body}");
+            }
+            let described = describe(&request);
+            assert!(described.contains(body.as_ref()), "{described}");
+            assert!(!described.contains("8,000"), "{described}");
+        }
         let read = FileApprovalPreview::Read {
             start_line: Some(2),
             end_line: Some(5),
             start_char: None,
             end_char: Some(9),
+            default_read_chars: 12500,
         };
         let (label, body) = file_preview_text(&read);
         assert_eq!(label, "Read (explicit range)");

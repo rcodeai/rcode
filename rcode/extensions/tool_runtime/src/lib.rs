@@ -9,6 +9,7 @@
 //! Spec: TOOL-API-01..05
 
 mod config;
+mod deferred;
 mod bindings;
 mod events;
 mod executor;
@@ -223,6 +224,7 @@ pub(crate) struct ToolFlags {
     pub(crate) enable_dynamic_tool: bool,
     pub(crate) enable_result_capture: bool,
     pub(crate) enable_result_read: bool,
+    pub(crate) default_read_chars: usize,
 }
 
 impl Default for ToolFlags {
@@ -233,6 +235,7 @@ impl Default for ToolFlags {
             enable_dynamic_tool: configuration.enable_dynamic_tool,
             enable_result_capture: configuration.enable_result_capture,
             enable_result_read: configuration.enable_result_read,
+            default_read_chars: configuration.default_read_chars,
         }
     }
 }
@@ -251,6 +254,14 @@ impl ToolFlagSampler {
         *self.current.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Samples the current default read character budget without other flags.
+    pub(crate) fn current_default_read_chars(&self) -> usize {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .default_read_chars
+    }
+
     /// Applies a committed effective configuration.
     pub(crate) fn apply(&self, configuration: &ToolRuntimeConfig) {
         let flags = ToolFlags {
@@ -258,9 +269,23 @@ impl ToolFlagSampler {
             enable_dynamic_tool: configuration.enable_dynamic_tool,
             enable_result_capture: configuration.enable_result_capture,
             enable_result_read: configuration.enable_result_read,
+            default_read_chars: configuration.default_read_chars,
         };
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = flags;
     }
+}
+
+tokio::task_local! {
+    /// Executor-pinned default read character budget for one admitted invocation.
+    pub(crate) static DEFAULT_READ_CHARS: usize;
+}
+
+/// Returns the executor-pinned default read character budget for this invocation, if any.
+///
+/// Outside an executor-pinned invocation (for example a direct `Tool::execute` call), returns
+/// `None` so the caller can sample the live shared `ToolFlagSampler` once itself.
+pub(crate) fn captured_read_chars() -> Option<usize> {
+    DEFAULT_READ_CHARS.try_with(|value| *value).ok()
 }
 
 /// Official tool-runtime extension.
@@ -501,7 +526,10 @@ impl Extension for ToolRuntimeExtension {
         self.tool_flags.apply(&configuration);
         // Session defaults and rules are captured per session; the shared per-agent edit state
         // remains attached once here and keeps its snapshots across contextual mode changes.
-        let edit_state = Arc::new(tools::EditState::new(Arc::clone(&self.edit_mode_default)));
+        let edit_state = Arc::new(tools::EditState::new(
+            Arc::clone(&self.edit_mode_default),
+            Arc::clone(&self.tool_flags),
+        ));
         bindings
             .executor
             .set_edit_state(Arc::clone(&edit_state));
@@ -1147,6 +1175,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_default_read_chars_reload_updates_sampler_and_pins_task_local() {
+        let (scope, authority) = Scope::new_root_with_config_source(document(json!(".")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+        assert_eq!(extension.tool_flags.current_default_read_chars(), 8_000);
+        assert_eq!(captured_read_chars(), None);
+        let policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        let policy_json = serde_json::to_value(&policy).expect("policy serializes");
+        assert!(policy_json.get("default_read_chars").is_none());
+
+        let mut reloaded = document(json!("."));
+        reloaded
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section")
+            .insert("default_read_chars".to_string(), json!("1.5k"));
+        let outcome = authority
+            .propose_reload(&scope, reloaded)
+            .await
+            .expect("valid count string reload commits");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        assert_eq!(extension.tool_flags.current_default_read_chars(), 8_000);
+        extension.apply_reload(&scope);
+        assert_eq!(extension.tool_flags.current_default_read_chars(), 1_500);
+
+        DEFAULT_READ_CHARS
+            .scope(1_500, async {
+                assert_eq!(captured_read_chars(), Some(1_500));
+                tokio::task::yield_now().await;
+                assert_eq!(captured_read_chars(), Some(1_500));
+            })
+            .await;
+        assert_eq!(captured_read_chars(), None);
+
+        let mut zero = document(json!("."));
+        zero
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section")
+            .insert("default_read_chars".to_string(), json!(0));
+        assert_eq!(
+            authority
+                .propose_reload(&scope, zero)
+                .await
+                .expect("zero commits")
+                .status,
+            rcode_core::ConfigReloadStatus::Applied
+        );
+        extension.apply_reload(&scope);
+        assert_eq!(extension.tool_flags.current_default_read_chars(), 0);
+
+        let mut invalid = document(json!("."));
+        invalid
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section")
+            .insert("default_read_chars".to_string(), json!("8KiB"));
+        assert!(authority.propose_reload(&scope, invalid).await.is_err());
+        extension.apply_reload(&scope);
+        assert_eq!(extension.tool_flags.current_default_read_chars(), 0);
+    }
+
+    #[tokio::test]
     async fn initial_disabled_dynamic_flag_hides_the_reserved_bridge() {
         let mut document = document(json!("."));
         document.insert(
@@ -1194,6 +1296,7 @@ mod tests {
                 enable_dynamic_tool: true,
                 enable_result_capture: true,
                 enable_result_read: true,
+                default_read_chars: 8_000,
             }
         );
         scope
@@ -1233,6 +1336,7 @@ mod tests {
                 enable_dynamic_tool: false,
                 enable_result_capture: false,
                 enable_result_read: false,
+                default_read_chars: 8_000,
             }
         );
         assert!(registry.is_reserved("dynamic_tool"));
@@ -1271,6 +1375,7 @@ mod tests {
                 enable_dynamic_tool: true,
                 enable_result_capture: false,
                 enable_result_read: false,
+                default_read_chars: 8_000,
             }
         );
         assert!(registry.get("dynamic_tool").is_some());

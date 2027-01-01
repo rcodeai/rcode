@@ -38,6 +38,7 @@ fn settings(base_url: &str) -> ProviderSettings {
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: HashMap::from([("x-test-header".to_string(), "configured".to_string())]),
+        native_tool_append: false,
     }
 }
 
@@ -274,6 +275,7 @@ fn request(max_retries: u32) -> LlmRequest {
         streaming_timeout_ms: None,
         max_retries: Some(max_retries),
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     }
 }
 
@@ -1609,6 +1611,7 @@ async fn secret_credentials_are_sent_but_never_debugged() {
                 "x-extra".to_string(),
                 "header-value-secret".to_string(),
             )]),
+            native_tool_append: false,
         },
         env,
     )

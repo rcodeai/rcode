@@ -18,6 +18,29 @@ use serde_json::{Map, Value};
 use std::num::NonZeroU64;
 use std::pin::Pin;
 
+/// One anchored native tool append delta positioned before a canonical message boundary.
+///
+/// Spec: PROTO-API-05
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeToolAppend {
+    pub before_message: usize,
+    pub add: Vec<ToolDefinition>,
+    pub remove: Vec<String>,
+}
+
+/// Adapter-declared native tool append wire mechanism and exact resolved endpoint.
+///
+/// Spec: PROTO-API-05
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeToolAppendCapability {
+    pub dialect: NativeContinuationDialect,
+    pub endpoint: String,
+    pub supports_replace: bool,
+    pub supports_remove: bool,
+}
+
 /// One fully materialized LLM call request.
 ///
 /// `extra` is an open extension slot carrying provider-specific options without editing
@@ -31,6 +54,8 @@ pub struct LlmRequest {
     pub system_prompt: Option<String>,
     pub messages: Vec<DialogMessage>,
     pub tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tool_appends: Vec<NativeToolAppend>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     /// Request deadline override. `None` uses the provider default (and no deadline when the
@@ -60,6 +85,7 @@ impl std::fmt::Debug for LlmRequest {
             .field("system_prompt", &self.system_prompt)
             .field("messages", &self.messages)
             .field("tools", &self.tools)
+            .field("native_tool_appends", &self.native_tool_appends)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("timeout_ms", &self.timeout_ms)
@@ -193,6 +219,8 @@ struct NativeContinuationRequestPrefix<'a> {
     system_prompt: &'a Option<String>,
     messages: Vec<NativeContinuationMessagePrefix<'a>>,
     tools: &'a [ToolDefinition],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    native_tool_appends: Vec<&'a NativeToolAppend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extra: Option<NativeContinuationExtra<'a>>,
 }
@@ -332,12 +360,18 @@ pub fn native_continuation_prefix_bytes(
     } else {
         Some(extra)
     };
+    let native_tool_appends = effective_request
+        .native_tool_appends
+        .iter()
+        .filter(|entry| entry.before_message <= prefix_len)
+        .collect();
     let projection = NativeContinuationRequestPrefix {
         provider: &effective_request.provider,
         model: &effective_request.model,
         system_prompt: &effective_request.system_prompt,
         messages,
         tools: &effective_request.tools,
+        native_tool_appends,
         extra,
     };
     let projection = serde_json::to_value(projection)
@@ -349,6 +383,48 @@ pub fn native_continuation_prefix_bytes(
     serde_json::to_writer(&mut bytes, &projection)
         .map_err(NativeContinuationPrefixError::Serialization)?;
     Ok(bytes)
+}
+
+/// Pure guard that `after` preserves `before`'s base `tools` and prior append ledger verbatim,
+/// appending only fresh legal tail boundaries beyond all retained continuation envelopes.
+///
+/// Spec: PROTO-API-05
+pub fn native_tool_appends_preserve_prefixes(before: &LlmRequest, after: &LlmRequest) -> bool {
+    if before.tools != after.tools
+        || after.native_tool_appends.len() < before.native_tool_appends.len()
+        || after.native_tool_appends[..before.native_tool_appends.len()]
+            != before.native_tool_appends[..]
+    {
+        return false;
+    }
+    let canonical_len = |messages: &[DialogMessage]| {
+        let mut end = messages.len();
+        while end > 0 && crate::domain::is_volatile_tail_message(&messages[end - 1]) {
+            end -= 1;
+        }
+        end
+    };
+    let after_canonical_len = canonical_len(&after.messages);
+    let before_canonical_len = canonical_len(&before.messages);
+    let mut min_exclusive = before
+        .native_tool_appends
+        .last()
+        .map_or(0, |entry| entry.before_message);
+    for (index, message) in before.messages[..before_canonical_len].iter().enumerate() {
+        if message.role == Role::Assistant && message.extra.contains_key(PROVIDER_CONTINUATION_KEY) {
+            min_exclusive = min_exclusive.max(index);
+        }
+    }
+    for entry in &after.native_tool_appends[before.native_tool_appends.len()..] {
+        if entry.before_message == 0
+            || entry.before_message > after_canonical_len
+            || entry.before_message <= min_exclusive
+        {
+            return false;
+        }
+        min_exclusive = entry.before_message;
+    }
+    true
 }
 
 /// Includes the exact compaction layer in a provider-continuation proof (`PROTO-API-05`).
@@ -379,6 +455,14 @@ pub trait LlmProvider: Send + Sync {
     /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
     fn native_continuation(&self) -> Option<NativeContinuationCapability> {
         None
+    }
+    /// Synchronous native tool append wire mechanism declaration (`PROTO-API-05`).
+    fn native_tool_append_capability(&self, _model: &str) -> Option<NativeToolAppendCapability> {
+        None
+    }
+    /// Synchronous zero-I/O preflight over the adapter's actual wire-body serializer.
+    fn preflight_native_tool_appends(&self, request: &LlmRequest) -> bool {
+        request.native_tool_appends.is_empty()
     }
     /// Optional native context compaction (`PROTO-API-14`).
     async fn compact_native(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<Option<crate::NativeCompaction>> {
@@ -451,6 +535,7 @@ mod tests {
             system_prompt: Some("system".to_string()),
             messages,
             tools: Vec::new(),
+            native_tool_appends: Vec::new(),
             temperature: None,
             max_tokens: None,
             timeout_ms: None,
@@ -543,5 +628,248 @@ mod tests {
             native_continuation_prefix_bytes(&canonical_user_injection, 2).unwrap(),
             "canonical user injections are not reinterpreted as system messages"
         );
+    }
+
+    fn sample_tool(name: &str) -> crate::ToolDefinition {
+        crate::ToolDefinition {
+            name: name.to_string(),
+            description: format!("{name} description"),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn entry(before_message: usize, add: &[&str], remove: &[&str]) -> NativeToolAppend {
+        NativeToolAppend {
+            before_message,
+            add: add.iter().map(|name| sample_tool(name)).collect(),
+            remove: remove.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MockProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
+            Err(rcode_core::CoreError::External {
+                extension: "mock".to_string(),
+                message: "offline mock".to_string(),
+            })
+        }
+        async fn stream(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmEventStream> {
+            Err(rcode_core::CoreError::External {
+                extension: "mock".to_string(),
+                message: "offline mock".to_string(),
+            })
+        }
+    }
+
+    // Spec: PROTO-ACC-27, PROTO-API-05
+    #[test]
+    fn native_tool_append_wire_and_trait_defaults() {
+        let append = entry(2, &["added"], &["removed"]);
+        let encoded = serde_json::to_value(&append).unwrap();
+        assert_eq!(encoded["before_message"], json!(2));
+        assert_eq!(
+            serde_json::from_value::<NativeToolAppend>(encoded).unwrap(),
+            append
+        );
+        let mut unknown = serde_json::to_value(&append).unwrap();
+        unknown["extra"] = json!(true);
+        assert!(serde_json::from_value::<NativeToolAppend>(unknown).is_err());
+
+        let cap = NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            endpoint: "http://127.0.0.1:8080/custom/v1/messages".to_string(),
+            supports_replace: true,
+            supports_remove: true,
+        };
+        let cap_json = serde_json::to_value(&cap).unwrap();
+        assert_eq!(
+            serde_json::from_value::<NativeToolAppendCapability>(cap_json.clone()).unwrap(),
+            cap
+        );
+        let mut bad_cap = cap_json;
+        bad_cap["model"] = json!("wildcard");
+        assert!(serde_json::from_value::<NativeToolAppendCapability>(bad_cap).is_err());
+
+        let mut req = request(vec![DialogMessage::user("u", 1)]);
+        let empty_json = serde_json::to_value(&req).unwrap();
+        assert!(empty_json.get("native_tool_appends").is_none());
+        assert_eq!(
+            serde_json::from_value::<LlmRequest>(empty_json).unwrap().native_tool_appends,
+            Vec::new()
+        );
+        req.native_tool_appends.push(append);
+        let ledger_json = serde_json::to_value(&req).unwrap();
+        assert!(ledger_json.get("native_tool_appends").is_some());
+
+        let provider: &dyn LlmProvider = &MockProvider;
+        assert!(provider.native_tool_append_capability("any-model").is_none());
+        assert!(provider.preflight_native_tool_appends(&request(vec![DialogMessage::user("u", 1)])));
+        assert!(!provider.preflight_native_tool_appends(&req));
+    }
+
+    // Spec: PROTO-ACC-27, PROTO-API-05
+    #[test]
+    fn native_tool_append_preimage_and_preserve_prefixes_rules() {
+        let base = request(vec![
+            DialogMessage::user("u1", 1),
+            DialogMessage::assistant("a1", Vec::new(), 2),
+            DialogMessage::user("u2", 3),
+        ]);
+        let mut with_tail = base.clone();
+        with_tail.native_tool_appends.push(entry(3, &["tail"], &[]));
+
+        // Prefix smaller than before_message and volatile tail markers keep pre-amendment bytes.
+        assert_eq!(
+            native_continuation_prefix_bytes(&base, 2).unwrap(),
+            native_continuation_prefix_bytes(&with_tail, 2).unwrap()
+        );
+        let mut volatile_req = with_tail.clone();
+        let mut volatile_notice = DialogMessage::user("volatile notice", 4);
+        volatile_notice
+            .extra
+            .insert(crate::VOLATILE_TAIL_KEY.to_string(), json!(true));
+        volatile_req.messages.push(volatile_notice);
+        assert_eq!(
+            native_continuation_prefix_bytes(&with_tail, 2).unwrap(),
+            native_continuation_prefix_bytes(&volatile_req, 2).unwrap()
+        );
+
+        // A covered entry participates in canonical preimage bytes at its boundary and later.
+        let covered_before = native_continuation_prefix_bytes(&base, 3).unwrap();
+        let covered_after = native_continuation_prefix_bytes(&with_tail, 3).unwrap();
+        assert_ne!(covered_before, covered_after);
+        let mut changed_add = with_tail.clone();
+        changed_add.native_tool_appends[0].add[0].description = "changed".to_string();
+        assert_ne!(
+            covered_after,
+            native_continuation_prefix_bytes(&changed_add, 3).unwrap()
+        );
+        let mut changed_remove = with_tail.clone();
+        changed_remove.native_tool_appends[0].remove = vec!["removed".to_string()];
+        assert_ne!(
+            covered_after,
+            native_continuation_prefix_bytes(&changed_remove, 3).unwrap()
+        );
+        let mut earlier_boundary = with_tail.clone();
+        earlier_boundary.native_tool_appends[0].before_message = 2;
+        assert_ne!(
+            covered_after,
+            native_continuation_prefix_bytes(&earlier_boundary, 3).unwrap()
+        );
+        // An entry past prefix_len is excluded from the filtered subsequence.
+        let mut later_boundary = base.clone();
+        later_boundary.native_tool_appends.push(entry(4, &["tail"], &[]));
+        assert_eq!(
+            native_continuation_prefix_bytes(&base, 3).unwrap(),
+            native_continuation_prefix_bytes(&later_boundary, 3).unwrap()
+        );
+
+        // Pure tail append preserves original envelope boundaries while later post-entry
+        // assistant boundaries legitimately include the new ledger entry.
+        let mut before = request(vec![
+            DialogMessage::user("u1", 1),
+            DialogMessage::assistant("a1", Vec::new(), 2),
+            DialogMessage::user("u2", 3),
+        ]);
+        before.messages[1]
+            .extra
+            .insert(PROVIDER_CONTINUATION_KEY.to_string(), json!({"version": 1}));
+        let mut after = before.clone();
+        after
+            .native_tool_appends
+            .push(entry(3, &["selected_tool"], &[]));
+        assert!(native_tool_appends_preserve_prefixes(&before, &after));
+        assert_eq!(
+            native_continuation_prefix_bytes(&before, 1).unwrap(),
+            native_continuation_prefix_bytes(&after, 1).unwrap()
+        );
+
+        // Later canonical reply at prefix_len 4 legitimately hashes over the tail entry.
+        let mut later_reply = after.clone();
+        later_reply
+            .messages
+            .push(DialogMessage::assistant("a2", Vec::new(), 4));
+        let next_prefix = native_continuation_prefix_bytes(&later_reply, 4).unwrap();
+        assert_ne!(
+            next_prefix,
+            native_continuation_prefix_bytes(&before, 3).unwrap()
+        );
+        assert_eq!(
+            native_continuation_prefix_bytes(&before, 2).unwrap(),
+            native_continuation_prefix_bytes(&later_reply, 2).unwrap()
+        );
+        assert_ne!(
+            native_continuation_prefix_bytes(&before, 3).unwrap(),
+            native_continuation_prefix_bytes(&later_reply, 3).unwrap()
+        );
+
+        // Edit / delete / reorder / non-ascending / tools-change rejections.
+        let mut edited = before.clone();
+        edited.native_tool_appends = after.native_tool_appends.clone();
+        edited.native_tool_appends[0].before_message = 1;
+        assert!(!native_tool_appends_preserve_prefixes(&after, &edited));
+
+        // Dropped or rewritten retained ledger is never a pure tail append.
+        let mut dropped_ledger = after.clone();
+        dropped_ledger.native_tool_appends.clear();
+        assert!(!native_tool_appends_preserve_prefixes(
+            &after,
+            &dropped_ledger
+        ));
+        let mut rewritten_ledger = after.clone();
+        rewritten_ledger.native_tool_appends[0].add[0].description = "rewritten".to_string();
+        assert!(!native_tool_appends_preserve_prefixes(
+            &after,
+            &rewritten_ledger
+        ));
+
+        // A second tail append must sit at a legal fresh canonical boundary greater than all
+        // prior ledger entries and original envelope boundaries, not merely any boundary.
+        let prior = later_reply.clone();
+        let mut extended = prior.clone();
+        extended
+            .native_tool_appends
+            .push(entry(4, &["second"], &[]));
+        assert!(native_tool_appends_preserve_prefixes(&prior, &extended));
+        extended.native_tool_appends[0].remove = vec!["x".to_string()];
+        assert!(!native_tool_appends_preserve_prefixes(&prior, &extended));
+
+        let mut non_ascending = after.clone();
+        non_ascending.messages.push(DialogMessage::assistant("a2", Vec::new(), 4));
+        non_ascending.native_tool_appends.push(entry(3, &["other"], &[]));
+        assert!(!native_tool_appends_preserve_prefixes(&after, &non_ascending));
+
+        let mut tools_changed = after.clone();
+        tools_changed.tools.push(sample_tool("base-added"));
+        assert!(!native_tool_appends_preserve_prefixes(&after, &tools_changed));
+
+        let mut zero_boundary = before.clone();
+        zero_boundary.native_tool_appends.push(entry(0, &["bad"], &[]));
+        assert!(!native_tool_appends_preserve_prefixes(&before, &zero_boundary));
+
+        let mut over_boundary = before.clone();
+        over_boundary.messages.push({
+            let mut m = DialogMessage::user("volatile", 5);
+            m.extra.insert(crate::VOLATILE_TAIL_KEY.to_string(), json!(true));
+            m
+        });
+        over_boundary.native_tool_appends.push(entry(4, &["bad"], &[]));
+        assert!(!native_tool_appends_preserve_prefixes(&before, &over_boundary));
+
+        let mut before_envelope_boundary = before.clone();
+        before_envelope_boundary
+            .native_tool_appends
+            .push(entry(1, &["too_early"], &[]));
+        assert!(!native_tool_appends_preserve_prefixes(
+            &before,
+            &before_envelope_boundary
+        ));
     }
 }

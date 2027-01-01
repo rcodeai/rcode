@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
-use tokio::sync::{Notify, OwnedMutexGuard};
+use tokio::sync::{watch, Notify, OwnedMutexGuard};
 
 type AppendFuture = Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'static>>;
 
@@ -192,12 +192,53 @@ pub(crate) struct ChildRecoverySettlement {
     entry: Arc<ChildRecoveryEntry>,
 }
 
+/// Per-child supervision barrier registered in the inherited `SettlementRegistry` before spawn.
+/// Waiter drop marks it abandoned; ancestor drains await only matching abandoned entries and
+/// propagate their recorded settlement/sticky failure after claim release.
+struct ChildAbandonmentBarrierEntry {
+    agent_id: AgentId,
+    caller_lineage: Arc<[ScopeId]>,
+    abandoned: AtomicBool,
+    sender: watch::Sender<Option<Result<(), Arc<CoreError>>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ChildAbandonmentRegistration {
+    entry: Arc<ChildAbandonmentBarrierEntry>,
+    registry: Weak<SettlementRegistry>,
+}
+
+enum ChildBarrierMatch<'a> {
+    All,
+    Agent(&'a AgentId),
+    Scope(ScopeId),
+}
+
+impl ChildAbandonmentRegistration {
+    /// Marks the child abandoned by its caller; idempotent and synchronous (drop-guard safe).
+    pub(crate) fn mark_abandoned(&self) {
+        self.entry.abandoned.store(true, Ordering::SeqCst);
+    }
+
+    /// Publishes terminal settlement outcome after claim release and retires the registration.
+    pub(crate) fn complete(self, result: CoreResult<()>) {
+        self.entry
+            .sender
+            .send_replace(Some(result.map_err(Arc::new)));
+        if let Some(registry) = self.registry.upgrade() {
+            lock_or_recover(&registry.child_barriers)
+                .retain(|candidate| !Arc::ptr_eq(candidate, &self.entry));
+        }
+    }
+}
+
 /// Inherited registry whose owned append futures and child feedback outlive nested callers.
 pub(crate) struct SettlementRegistry {
     entries: Mutex<Vec<Arc<ToolBatchEntry>>>,
     appends: Mutex<Vec<Arc<StandaloneAppendEntry>>>,
     child_diagnostics: Mutex<Vec<Arc<ChildDiagnosticEntry>>>,
     child_recoveries: Mutex<Vec<Arc<ChildRecoveryEntry>>>,
+    child_barriers: Mutex<Vec<Arc<ChildAbandonmentBarrierEntry>>>,
     supervised: Mutex<Vec<Arc<SupervisedSettlementEntry>>>,
     background: Option<Arc<crate::background::TaskBook>>,
     live_presentations: Option<Arc<ToolPresentationLive>>,
@@ -307,6 +348,7 @@ impl SettlementRegistry {
             appends: Mutex::new(Vec::new()),
             child_diagnostics: Mutex::new(Vec::new()),
             child_recoveries: Mutex::new(Vec::new()),
+            child_barriers: Mutex::new(Vec::new()),
             supervised: Mutex::new(Vec::new()),
             background,
             live_presentations,
@@ -688,7 +730,75 @@ impl SettlementRegistry {
         }
     }
 
+    pub(crate) fn register_child_abandonment(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        caller_scope: &Scope,
+    ) -> ChildAbandonmentRegistration {
+        let (sender, _receiver) = watch::channel(None);
+        let entry = Arc::new(ChildAbandonmentBarrierEntry {
+            agent_id: agent_id.clone(),
+            caller_lineage: caller_scope.lineage(),
+            abandoned: AtomicBool::new(false),
+            sender,
+        });
+        lock_or_recover(&self.child_barriers).push(Arc::clone(&entry));
+        ChildAbandonmentRegistration {
+            entry,
+            registry: Arc::downgrade(self),
+        }
+    }
+
+    async fn wait_abandoned_child_barriers(
+        &self,
+        filter: ChildBarrierMatch<'_>,
+    ) -> CoreResult<()> {
+        // Clone handles out of the registry lock before awaiting; never hold locks across waits.
+        let candidates: Vec<Arc<ChildAbandonmentBarrierEntry>> =
+            lock_or_recover(&self.child_barriers)
+                .iter()
+                .filter(|entry| {
+                    if !entry.abandoned.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    match &filter {
+                        ChildBarrierMatch::All => true,
+                        ChildBarrierMatch::Agent(agent_id) => &entry.agent_id == *agent_id,
+                        ChildBarrierMatch::Scope(scope_id) => {
+                            entry.caller_lineage.contains(scope_id)
+                        }
+                    }
+                })
+                .cloned()
+                .collect();
+        let mut first_error = None;
+        for entry in candidates {
+            if !entry.abandoned.load(Ordering::SeqCst) {
+                continue;
+            }
+            let mut receiver = entry.sender.subscribe();
+            let outcome = loop {
+                let current = receiver.borrow().clone();
+                if let Some(result) = current {
+                    break result;
+                }
+                if receiver.changed().await.is_err() {
+                    break Ok(());
+                }
+            };
+            if let Err(error) = outcome {
+                if first_error.is_none() {
+                    first_error = Some(clone_recovery_error(&error));
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub(crate) async fn settle_all(&self, root_scope: &Scope) -> CoreResult<()> {
+        let barrier_result = self
+            .wait_abandoned_child_barriers(ChildBarrierMatch::All)
+            .await;
         let result = self.settle_matching(|_| true, |_| true).await;
         let supervised_result = self
             .settle_supervised(root_scope, SupervisedDrain::All)
@@ -698,7 +808,10 @@ impl SettlementRegistry {
             .settle_child_recoveries(|_| true, settlement_failed)
             .await;
         self.settle_child_diagnostics(|_| true, root_scope).await;
-        result.and(supervised_result).and(recovery_result)
+        barrier_result
+            .and(result)
+            .and(supervised_result)
+            .and(recovery_result)
     }
 
     pub(crate) async fn settle_agent(
@@ -706,6 +819,9 @@ impl SettlementRegistry {
         agent_id: &AgentId,
         root_scope: &Scope,
     ) -> CoreResult<()> {
+        let barrier_result = self
+            .wait_abandoned_child_barriers(ChildBarrierMatch::Agent(agent_id))
+            .await;
         let supervised_result = self
             .settle_supervised(root_scope, SupervisedDrain::Abandoned)
             .await;
@@ -747,7 +863,10 @@ impl SettlementRegistry {
             root_scope,
         )
         .await;
-        result.and(supervised_result).and(recovery_result)
+        barrier_result
+            .and(result)
+            .and(supervised_result)
+            .and(recovery_result)
     }
 
     /// Publishes cancellation diagnostics for child executions whose owning future was dropped.
@@ -774,6 +893,9 @@ impl SettlementRegistry {
         root_scope: &Scope,
     ) -> CoreResult<()> {
         let scope_id = scope.id();
+        let barrier_result = self
+            .wait_abandoned_child_barriers(ChildBarrierMatch::Scope(scope_id))
+            .await;
         let result = self
             .settle_matching(
                 |entry| entry.scope_lineage.contains(&scope_id),
@@ -795,7 +917,10 @@ impl SettlementRegistry {
             root_scope,
         )
         .await;
-        result.and(supervised_result).and(recovery_result)
+        barrier_result
+            .and(result)
+            .and(supervised_result)
+            .and(recovery_result)
     }
 
     async fn settle_matching(
@@ -1914,6 +2039,37 @@ async fn publish_interrupted_presentations(entry: &Arc<ToolBatchEntry>) {
     }
 }
 
+/// Builds one durable paired result row for an observed handoff receipt outcome, preserving its
+/// metadata (`TOOL_RESULT_IS_ERROR_KEY`, presentation metadata and wait links) verbatim.
+fn build_handoff_result_write(
+    entry: &Arc<ToolBatchEntry>,
+    owner: &ToolPresentationOwner,
+    result: &ToolCallResult,
+) -> (AppendFuture, Option<ToolPresentation>) {
+    let PreparedResultRow {
+        message,
+        sealed,
+        wait_commit,
+    } = build_result_row(&entry.scope, owner, result);
+    let write = match wait_commit {
+        Some((execution_id, report_execution_ids)) => append_wait_result(
+            Arc::clone(&entry.lease),
+            entry.identity.agent_id.clone(),
+            message,
+            Arc::clone(entry),
+            owner.clone(),
+            execution_id,
+            report_execution_ids,
+        ),
+        None => append_owned(
+            Arc::clone(&entry.lease),
+            entry.identity.agent_id.clone(),
+            message,
+        ),
+    };
+    (write, sealed)
+}
+
 async fn drive_entry(
     entry: &Arc<ToolBatchEntry>,
     settle_unresolved: bool,
@@ -1932,6 +2088,8 @@ async fn drive_entry(
                 return Err(error);
             }
         }
+        let mut observed_tools: Vec<ToolCallResult> = Vec::new();
+        let mut observe_harvested_metrics = false;
         let next = {
             let mut state = lock_or_recover(&entry.state);
             if state.outcome == BatchOutcome::Recording {
@@ -1948,6 +2106,11 @@ async fn drive_entry(
                     }
                     BatchOutcome::Dispatched if settle_unresolved => {
                         state.outcome = BatchOutcome::Unknown;
+                        let handoff_receipt = entry
+                            .scope
+                            .get_inherited(&keys::TOOL_HANDOFF_RECEIPT)
+                            .ok()
+                            .flatten();
                         let mut failure = None;
                         for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
                             let ack = background_ack(entry, owner);
@@ -1979,6 +2142,30 @@ async fn drive_entry(
                                 continue;
                             }
                             discard_inline_delivery(owner);
+                            // AGT-API-04, AGT-ACC-29: harvest an observed executor outcome once,
+                            // before the unknown fallback, verbatim and never replaced.
+                            if let Some(result) = handoff_receipt
+                                .as_ref()
+                                .and_then(|receipt| receipt.outcome(&call.id))
+                            {
+                                if result.call_id == call.id && result.name == call.name {
+                                    let (write, sealed) = build_handoff_result_write(
+                                        entry,
+                                        owner,
+                                        &result,
+                                    );
+                                    if let Some(snapshot) = sealed {
+                                        crate::child_display::apply_settled_presentation(
+                                            &entry.scope,
+                                            &snapshot,
+                                        );
+                                        state.pending_presentations.push_back(snapshot);
+                                    }
+                                    state.writes.push_back(write);
+                                    observed_tools.push(result);
+                                    continue;
+                                }
+                            }
                             let sealed = crate::tool_presentation::seal_invocation(
                                 owner,
                                 ToolPresentationStatus::OutcomeUnknown,
@@ -2002,7 +2189,13 @@ async fn drive_entry(
                         }
                         match failure {
                             Some(error) => DriveNext::Fail(error),
-                            None => DriveNext::Continue,
+                            None => {
+                                if !observed_tools.is_empty() && !state.metrics_observed {
+                                    state.metrics_observed = true;
+                                    observe_harvested_metrics = true;
+                                }
+                                DriveNext::Continue
+                            }
                         }
                     }
                     BatchOutcome::Known if finish_known || settle_unresolved => {
@@ -2025,6 +2218,16 @@ async fn drive_entry(
                 }
             }
         };
+        if observe_harvested_metrics {
+            if let Some(metrics) = entry
+                .scope
+                .get_inherited(&EXECUTION_METRICS)
+                .ok()
+                .flatten()
+            {
+                metrics.observe_tools(&observed_tools);
+            }
+        }
         match next {
             DriveNext::Continue => continue,
             DriveNext::WaitRecording => {
@@ -4427,5 +4630,201 @@ mod tests {
         assert_eq!(sealed.expect("sealed ack").status, ToolPresentationStatus::Backgrounded);
         assert_eq!(message.tool_call_id.as_deref(), Some("first-call"));
         assert!(ack_entry.presentations[0].take_delivery().is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatched_interruption_harvests_receipt_outcomes_before_unknown_fallback_once() {
+        let (entry, metrics, lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        let receipt = rcode_protocol::ToolHandoffReceipt::new();
+        entry
+            .scope
+            .set_local(&keys::TOOL_HANDOFF_RECEIPT, receipt.clone());
+        let observed = ToolCallResult {
+            call_id: "first-call".to_string(),
+            name: "tool".to_string(),
+            output: "observed-real".to_string(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        };
+        assert!(receipt.try_settle(observed.clone()));
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe completions");
+
+        drive_entry(&entry, true, true)
+            .await
+            .expect("settle interrupted batch");
+
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tool_call_id.as_deref(), Some("first-call"));
+        assert_eq!(messages[0].content, "observed-real");
+        assert_eq!(
+            messages[0].extra.get(TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(false))
+        );
+        assert!(messages[0].extra.get(TOOL_RESULT_OUTCOME_KEY).is_none());
+        assert!(messages[0]
+            .extra
+            .contains_key(rcode_protocol::TOOL_PRESENTATION_KEY));
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("second-call"));
+        assert_eq!(
+            messages[1]
+                .extra
+                .get(TOOL_RESULT_OUTCOME_KEY)
+                .and_then(|value| value.as_str()),
+            Some(rcode_protocol::TOOL_RESULT_OUTCOME_UNKNOWN)
+        );
+        assert_eq!(
+            messages[1].extra.get(TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            entry.presentations[0].handle().snapshot().status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert_eq!(
+            entry.presentations[1].handle().snapshot().status,
+            ToolPresentationStatus::OutcomeUnknown
+        );
+        let published = drain_presentations(&mut receiver);
+        assert_eq!(published.len(), 2);
+        let record = metrics
+            .record(TurnCompletionStatus::Completed)
+            .expect("record");
+        assert_eq!(record.totals.tool_successes, 1);
+        assert_eq!(record.totals.tool_failures, 0);
+
+        // First-wins receipt: duplicate settle never mutates; a later settle for the
+        // unobserved call is permitted in the receipt but never rewrites persisted history.
+        assert!(!receipt.try_settle(ToolCallResult {
+            call_id: "first-call".to_string(),
+            name: "tool".to_string(),
+            output: "poison".to_string(),
+            is_error: true,
+            truncated: false,
+            images: Vec::new(),
+        }));
+        assert_eq!(
+            receipt.outcome("first-call").expect("observed").output,
+            "observed-real"
+        );
+        assert!(receipt.try_settle(ToolCallResult {
+            call_id: "second-call".to_string(),
+            name: "tool".to_string(),
+            output: "late-remote".to_string(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        }));
+        drive_entry(&entry, true, true).await.expect("idempotent");
+        assert_eq!(lease.messages().len(), 2);
+        assert!(receiver.recv().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn dropped_batch_harvests_receipt_and_keeps_executor_unknown_result_verbatim() {
+        let session_id = SessionId::new("settlement-session");
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let lease_handle: Arc<dyn SessionLease> = lease.clone();
+        let agent_id = AgentId::new("settlement-session.agent-0");
+        let turn_id = TurnId::new("settlement-turn");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let metrics = ExecutionMetrics::root(
+            agent_id.clone(),
+            turn_id.clone(),
+            session_id.clone(),
+            Arc::new(crate::execution_metrics::ActiveTurnIntervals::default()),
+        );
+        metrics.observe_provider_with_request_output(
+            rcode_protocol::TokenMeasurements::default(),
+            None,
+        );
+        scope.set_local(&EXECUTION_METRICS, metrics.clone());
+        let calls = vec![call("first-call"), call("second-call")];
+        let presentations = calls
+            .iter()
+            .enumerate()
+            .map(|(position, call)| {
+                crate::tool_presentation::new_invocation_owner(
+                    metrics.execution_record_id(),
+                    0,
+                    position,
+                    &session_id,
+                    &agent_id,
+                    &turn_id,
+                    None,
+                    true,
+                    call,
+                )
+            })
+            .collect::<Vec<_>>();
+        let receipt = rcode_protocol::ToolHandoffReceipt::new();
+        scope.set_local(&keys::TOOL_HANDOFF_RECEIPT, receipt.clone());
+        let registry = install_root_state(&scope, None, None).expect("root state");
+        let batch = registry
+            .enroll(
+                &scope,
+                &agent_id,
+                "dropped-batch".to_string(),
+                calls.clone(),
+                presentations,
+                lease_handle,
+                DialogMessage::assistant("calling", calls, 1),
+                None,
+            )
+            .expect("enroll batch");
+        batch.mark_dispatched().expect("mark dispatched");
+        let executor_unknown = ToolCallResult {
+            call_id: "first-call".to_string(),
+            name: "tool".to_string(),
+            output: "executor observed outcome-unknown".to_string(),
+            is_error: true,
+            truncated: false,
+            images: Vec::new(),
+        };
+        assert!(receipt.try_settle(executor_unknown.clone()));
+        // Dropping the batch handle/future leaves the lease-owned receipt and registry
+        // settlement responsibility intact (AGT-ACC-29).
+        drop(batch);
+        assert_eq!(
+            receipt.outcome("first-call").expect("observed").output,
+            "executor observed outcome-unknown"
+        );
+        registry
+            .settle_scope_tree(&scope, &scope)
+            .await
+            .expect("settle dropped batch");
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, Role::Assistant);
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("first-call"));
+        assert_eq!(messages[1].content, "executor observed outcome-unknown");
+        assert_eq!(
+            messages[1].extra.get(TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            messages[1].extra.get(TOOL_RESULT_OUTCOME_KEY).is_none(),
+            "an observed executor result is never replaced by a synthetic unknown marker"
+        );
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("second-call"));
+        assert_eq!(
+            messages[2]
+                .extra
+                .get(TOOL_RESULT_OUTCOME_KEY)
+                .and_then(|value| value.as_str()),
+            Some(rcode_protocol::TOOL_RESULT_OUTCOME_UNKNOWN)
+        );
+        assert!(lock_or_recover(&registry.entries).is_empty());
+        assert!(!receipt.try_settle(executor_unknown));
+        let record = metrics
+            .record(TurnCompletionStatus::Completed)
+            .expect("record");
+        assert_eq!(record.totals.tool_successes, 0);
+        assert_eq!(record.totals.tool_failures, 1);
     }
 }

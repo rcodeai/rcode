@@ -30,7 +30,7 @@ After configuration, startup validates and initializes discovered extensions in 
 
 Sessions are not loaded or restored globally at startup. Each session initializes missing `NewSession` settings only when attached, without re-resolving a selected role. Malformed stored roles reject attach, and missing role selections remain unroled. Stored metadata is never replaced by a global snapshot.
 
-Model preset aliases are captured with each session. Stored physical selections remain unchanged on reload, and reloads never reinterpret a session's captured `agent_runtime.model_presets` map. See [session settings](/configuration/session-store#session-settings).
+Model preset aliases are captured with each session. Stored resolved selections (physical or virtual provider targets, never aliases) remain unchanged on reload, and reloads never reinterpret a session's captured `agent_runtime.model_presets` map. See [session settings](/configuration/session-store#session-settings).
 
 ## Recovery and explicit retry
 

@@ -41,7 +41,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 - **`rcode/contracts/provider_auth/` (`rcode-provider-auth-contract`)**: Independent typed account lifecycle registry and handler contract, usable before inference provider activation (`PAU-API-01`).
 - **`rcode/extensions/provider_command/` (`rcode-provider-command`)**: Shared `/provider` command consuming that contract without depending on sibling extensions. Chatbot and daemon include it; minimal does not (`PCM-EXC-01`).
 - **`rcode/contracts/vault/` (`rcode-vault-contract`) & `rcode/extensions/vault/` (`rcode-vault`)**: Typed encrypted local key-value storage capability (`VLT-API-01`) and its OS/file custody backend.
-- **`rcode/extensions/llm_balancer/` (`rcode-llm-balancer`)**: Hot-reloadable virtual provider groups, model aliasing, session affinity, bounded failover, and the shared `/balance` command (`BAL-API-01..05`).
+- **`rcode/extensions/llm_balancer/` (`rcode-llm-balancer`)**: Hot-reloadable virtual provider groups, model aliasing, `cache_aware` segment and `least_sessions` session affinity, bounded failover, and the shared `/balance` command (`BAL-API-01..05`).
 
 ## Project layout
 

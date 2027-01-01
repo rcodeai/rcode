@@ -64,7 +64,11 @@ For image files, `read` detects and validates the actual format before returning
 
 `read` selects line bounds first, then applies `start_char` and `end_char` relative to the selected text, including its line endings. Bounds are one-based and inclusive: LF separates lines, CRLF counts as one break, and no phantom final line exists. Omitted bounds mean the beginning or end, oversized ends clamp, ranges past EOF return empty, and invalid or reversed bounds are rejected. Images reject explicit ranges.
 
-Without any explicit bounds, `read` returns at most the first 8,000 source characters (Unicode scalar values). When it omits content, the tool tells the agent the full line and character totals and how to continue with explicit bounds. Any explicit bound bypasses only this 8,000-character default; the hard output character budget, cancellation, and timeouts still apply, and actual clipping is marked as truncation.
+Without any explicit bounds, `read` returns at most the first `tool_runtime.default_read_chars` source characters (Unicode scalar values; default `8000`). When that default cap omits content, the tool reports the full line and character totals and how to continue with explicit bounds. `default_read_chars` accepts a nonnegative integer or a strict base-1000 `CountResolver` quantity string such as `"8k"` or `"1.5k"` (1500); byte-size and bare numeric strings are rejected.
+
+Setting `default_read_chars = 0` disables only this default character cap and its omission hint, leaving all source characters eligible. Explicit line or character bounds bypass the default cap for every value, including `0`. The independent hard `max_output_chars` budget (default `65536`), provider and envelope bounds, cancellation, and timeouts still apply, and actual clipping is marked as truncation.
+
+`default_read_chars` is hot-reloadable with `ApplyTiming::NextUse` (`NextUse`). Each `read` invocation samples it once at admission before its first await and keeps that captured value across broker waits, multi-hop approvals, and reloads; later invocations capture the new value. Physical plain and hashline reads use the same captured selection.
 
 The same selection applies to the final virtual or forwarded text, preserving the serialized envelope, target privacy, feedback, and per-target truncation.
 
@@ -241,7 +245,9 @@ Rules are evaluated in order and the first match wins. Unmatched targets are all
 
 File approval requests use the shared broker and carry `action`, `workspace_root`, requested `path`, and `resolved_path`. Move operations also carry `destination` and `resolved_destination`; absent destinations are omitted. No target content is read to construct a request. An `ask` operation fails closed when no responder is available, distinguishing automatic unavailability from an explicit denial; denial with advice reports `User denied. What to do instead:`.
 
-`preview` is display-only and excluded from logs and events: `read` with optional inclusive bounds (all absent means the default first 8,000 characters), `edit_preimage` for a full pre-edit read, `write` with the complete submitted content, or `edit` with the mode and complete effective instructions. It never replaces operation paths, changes authority, or denotes an applied result. Clients escape controls inertly and preserve line breaks; Plain prints the complete preview, while TUI details keep it scrollable.
+`preview` is display-only and excluded from logs and events: `read` carries optional inclusive `start_line`, `end_line`, `start_char`, and `end_char` plus `default_read_chars`, the invocation-captured default read budget (serialized as an integer and defaulting via serde to `8000` when an older sender omits it). All four bounds absent means the default first `default_read_chars` characters, or no default cap when it is `0`; explicit bounds ignore `default_read_chars`.
+
+`edit_preimage` identifies a full pre-edit read, `write` carries the complete submitted content, and `edit` carries the mode and complete effective instructions. A preview never replaces operation paths, changes authority, or denotes an applied result. Clients escape controls inertly and preserve line breaks; Plain prints the complete preview, while TUI details keep it scrollable.
 
 ## Virtual files
 
@@ -369,6 +375,7 @@ default_timeout_ms = 1800000
 bgtask_auto_after_ms = 120000
 bgtask_wake_delay_ms = 5000
 max_output_chars = 65536
+default_read_chars = 8000
 max_parallel_calls = 8
 enable_builtin_fs = true
 enable_bgtask = true
@@ -412,6 +419,6 @@ All `tool_runtime` fields are hot-reloadable; no tool runtime setting requires a
 
 `enable_bgtask`, `enable_dynamic_tool`, `enable_result_capture`, and `enable_result_read` hot-reload without restart for subsequent resolutions and invocations. Accepted in-flight work keeps its original execution semantics, and disabling a capability retains stored results and other durable data.
 
-A call already running keeps its original workspace boundary, file policy, virtual file policy, timeout, output limit, and captured background-transfer timing. A rejected candidate leaves the active policy, edit selection, and built-in visibility unchanged.
+A call already running keeps its original workspace boundary, file policy, virtual file policy, timeout, output limit, captured default read character budget, and captured background-transfer timing. A rejected candidate leaves the active policy, edit selection, and built-in visibility unchanged.
 
 The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent. See [Shell configuration](/configuration/shell#reload-behavior) for `[shell]` reload rules.

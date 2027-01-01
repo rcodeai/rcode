@@ -292,15 +292,49 @@ pub(crate) fn success_with_feedback_fits(
     counter.0 <= max_chars
 }
 
-fn bounded(mut value: Envelope, max_chars: usize) -> String {
+fn bounded(value: Envelope, max_chars: usize) -> String {
+    serialize(&bounded_envelope(value, max_chars, &[]))
+}
+
+/// Largest `body` prefix (followed by `suffix`) that serializes within `max_chars`, or `None`
+/// when even `suffix` alone cannot fit alongside the current envelope metadata.
+fn fit_with_suffix(
+    value: &mut Envelope,
+    index: usize,
+    body: &str,
+    suffix: &str,
+    max_chars: usize,
+) -> Option<String> {
+    let (mut low, mut high) = (0, body.len() + 1);
+    while low < high {
+        let mid = (low + high) / 2;
+        let mut boundary = mid;
+        while !body.is_char_boundary(boundary) { boundary -= 1; }
+        value.results[index].output = Some(format!("{}{suffix}", &body[..boundary]));
+        if serialized_len(value) <= max_chars { low = mid + 1; } else { high = mid; }
+    }
+    if low == 0 {
+        value.results[index].output = None;
+        return None;
+    }
+    let mut boundary = low - 1;
+    while !body.is_char_boundary(boundary) { boundary -= 1; }
+    Some(format!("{}{suffix}", &body[..boundary]))
+}
+
+fn bounded_envelope(
+    mut value: Envelope,
+    max_chars: usize,
+    hints: &[Option<String>],
+) -> Envelope {
     normalize_feedback_in(&mut value.results);
-    if serialized_len(&value) <= max_chars { return serialize(&value); }
+    if serialized_len(&value) <= max_chars { return value; }
     // Feedback is optional observational metadata: drop each whole object rather than cutting
     // any field, marking affected targets truncated.
     for index in (0..value.results.len()).rev() {
         if value.results[index].feedback.take().is_some() {
             value.results[index].truncated = true;
-            if serialized_len(&value) <= max_chars { return serialize(&value); }
+            if serialized_len(&value) <= max_chars { return value; }
         }
     }
     // Remove variable details from the end first, retaining as much of earlier results as fits.
@@ -310,6 +344,19 @@ fn bounded(mut value: Envelope, max_chars: usize) -> String {
             let Some(original) = field.take() else { continue };
             value.results[index].truncated = true;
             if serialized_len(&value) > max_chars { continue; }
+            if !error {
+                if let Some((body, hint)) = hints
+                    .get(index)
+                    .and_then(Option::as_deref)
+                    .filter(|hint| !hint.is_empty())
+                    .and_then(|hint| original.strip_suffix(hint).map(|body| (body, hint)))
+                {
+                    if let Some(fitted) = fit_with_suffix(&mut value, index, body, hint, max_chars) {
+                        value.results[index].output = Some(fitted);
+                        return value;
+                    }
+                }
+            }
             let (mut low, mut high) = (0, original.len() + 1);
             while low < high {
                 let mid = (low + high) / 2;
@@ -324,7 +371,7 @@ fn bounded(mut value: Envelope, max_chars: usize) -> String {
                 while !original.is_char_boundary(boundary) { boundary -= 1; }
                 original[..boundary].to_owned()
             });
-            return serialize(&value);
+            return value;
         }
     }
     // The fixed metadata is authoritative even when larger than the budget.
@@ -334,12 +381,138 @@ fn bounded(mut value: Envelope, max_chars: usize) -> String {
         result.feedback = None;
         result.truncated = true;
     }
-    serialize(&value)
+    value
 }
 
 pub(crate) fn envelope(results: Vec<TargetResult>, max_chars: usize) -> String {
     let value = Envelope { status: status(&results).to_owned(), results };
     bounded(value, max_chars)
+}
+
+/// Builds a single-target successful `read` envelope, keeping the default-omission `hint`
+/// (when supplied and `body` is present) reserved inside the serialized JSON budget.
+///
+/// `body` excludes `hint`; the visible output is `body + hint`. When serialized framing and
+/// escaping exceed `max_chars`, the body prefix is shortened before the hint and the target
+/// is marked truncated; if the hint alone cannot fit, ordinary prefix clipping applies.
+/// Withheld (`None`) body never gains hint or fabricated content.
+///
+/// Spec: PROTO-API-04, TOOL-API-04, TOOL-API-06
+pub(crate) fn read_envelope(
+    path: &str,
+    body: Option<&str>,
+    hint: Option<&str>,
+    truncated: bool,
+    feedback: Option<VirtualFileFeedback>,
+    max_chars: usize,
+) -> String {
+    let output = body.map(|body| {
+        let mut output = String::with_capacity(body.len() + hint.map_or(0, str::len));
+        output.push_str(body);
+        if let Some(hint) = hint {
+            output.push_str(hint);
+        }
+        output
+    });
+    let reserved = if body.is_some() { hint.map(str::to_owned) } else { None };
+    let hints = [reserved];
+    let value = Envelope {
+        status: "success".to_owned(),
+        results: vec![TargetResult {
+            path: path.to_string(),
+            status: "success".to_string(),
+            output,
+            error: None,
+            truncated,
+            feedback,
+        }],
+    };
+    let envelope = bounded_envelope(value, max_chars, &hints);
+    let _ = DETAIL_READ_TRACKING.try_with(|tracking| {
+        let mut tracking = tracking.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = tracking.pending.take() {
+            let outer_success = envelope.status == "success"
+                && envelope.results.len() == 1
+                && envelope.results[0].status == "success";
+            let delivered_provider_excerpt_nonempty = outer_success
+                && envelope.results[0]
+                    .output
+                    .as_deref()
+                    .is_some_and(|delivered| {
+                        // `delivered` is a prefix of `body + hint` or `body_prefix + hint`;
+                        // strip the exact trailing hint before inspecting body characters.
+                        let body_part = hints
+                            .first()
+                            .and_then(Option::as_deref)
+                            .and_then(|hint| delivered.strip_suffix(hint))
+                            .unwrap_or(delivered);
+                        body_part
+                            .chars()
+                            .take(pending.provider_body_chars)
+                            .any(|character| !character.is_whitespace())
+                    });
+            tracking.completed = Some(DetailReadReceipt {
+                request: pending.request,
+                version: pending.version,
+                outer_success,
+                delivered_provider_excerpt_nonempty,
+            });
+        }
+    });
+    serialize(&envelope)
+}
+
+/// Invocation-local trusted post-clipping receipt for one candidate detail read.
+///
+/// Spec: TOOL-API-03, TOOL-ACC-19
+#[derive(Clone, Debug)]
+pub(crate) struct DetailReadReceipt {
+    pub(crate) request: rcode_protocol::VirtualFileRequest,
+    pub(crate) version: rcode_protocol::VirtualFileVersion,
+    pub(crate) outer_success: bool,
+    pub(crate) delivered_provider_excerpt_nonempty: bool,
+}
+
+struct PendingDetailRead {
+    request: rcode_protocol::VirtualFileRequest,
+    version: rcode_protocol::VirtualFileVersion,
+    provider_body_chars: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct DetailReadTracking {
+    pending: Option<PendingDetailRead>,
+    pub(crate) completed: Option<DetailReadReceipt>,
+}
+
+tokio::task_local! {
+    static DETAIL_READ_TRACKING: Arc<Mutex<DetailReadTracking>>;
+}
+
+pub(crate) async fn track_detail_read<F: Future>(
+    tracking: Arc<Mutex<DetailReadTracking>>,
+    future: F,
+) -> F::Output {
+    DETAIL_READ_TRACKING.scope(tracking, future).await
+}
+
+/// Records the trusted source request/version and exact provider body (excluding hints).
+///
+/// Spec: TOOL-API-03, TOOL-ACC-19
+pub(crate) fn record_detail_candidate(
+    request: &rcode_protocol::VirtualFileRequest,
+    version: &rcode_protocol::VirtualFileVersion,
+    provider_body: &str,
+) {
+    let _ = DETAIL_READ_TRACKING.try_with(|tracking| {
+        let mut tracking = tracking.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracking.pending = Some(PendingDetailRead {
+            request: request.clone(),
+            version: version.clone(),
+            provider_body_chars: provider_body.chars().count(),
+        });
+        tracking.completed = None;
+    });
 }
 
 /// A confirmed success without output has unavailable content, including withheld commits and
@@ -405,6 +578,66 @@ pub(crate) fn edit_outputs(output: &str) -> Option<Vec<(String, Option<String>, 
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn detail_excerpt_provenance_excludes_hint_and_envelope_survival() {
+        let request = rcode_protocol::VirtualFileRequest {
+            agent: rcode_protocol::AgentContextState {
+                session_id: rcode_protocol::SessionId("s".into()),
+                agent_id: rcode_protocol::AgentId("a".into()),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: rcode_protocol::ContextMode::Isolated,
+                allowed_tools: None,
+                role: None,
+            },
+            turn: rcode_protocol::TurnState {
+                session_id: rcode_protocol::SessionId("s".into()),
+                agent_id: rcode_protocol::AgentId("a".into()),
+                turn_id: rcode_protocol::TurnId("t".into()),
+                iteration: 0,
+                provider: "p".into(),
+                model: "m".into(),
+                started_at_ms: 0,
+            },
+            intent: rcode_protocol::FileOperation::Read,
+            path: "tools/abc".to_string(),
+            detail_max_chars: Some(100),
+        };
+        let version = rcode_protocol::VirtualFileVersion("v1".to_string());
+        let body = "x".repeat(200);
+
+        let run = |cap: usize, body: &str| {
+            let tracking = Arc::new(Mutex::new(DetailReadTracking::default()));
+            let clone = Arc::clone(&tracking);
+            let body = body.to_string();
+            let request = request.clone();
+            let version = version.clone();
+            (track_detail_read(clone, async move {
+                record_detail_candidate(&request, &version, &body);
+                let _ = read_envelope("mcp://tools/abc", Some(&body), Some("\nHINT"), true, None, cap);
+            }), tracking)
+        };
+
+        // Budget too small for body/hint inside JSON framing: excerpt flag false.
+        let (fut, tracking) = run(20, &body);
+        fut.await;
+        let receipt = tracking.lock().unwrap().completed.clone().unwrap();
+        assert!(receipt.outer_success);
+        assert!(!receipt.delivered_provider_excerpt_nonempty);
+
+        // Generous budget keeps real provider characters.
+        let (fut, tracking) = run(2000, &body);
+        fut.await;
+        let receipt = tracking.lock().unwrap().completed.clone().unwrap();
+        assert!(receipt.delivered_provider_excerpt_nonempty);
+
+        // Whitespace-only provider slice never counts as a surviving excerpt.
+        let (fut, tracking) = run(2000, "   \n  ");
+        fut.await;
+        let receipt = tracking.lock().unwrap().completed.clone().unwrap();
+        assert!(!receipt.delivered_provider_excerpt_nonempty);
+    }
 
     fn target(text: &str) -> TargetResult {
         TargetResult {
@@ -766,6 +999,73 @@ mod tests {
         assert_eq!(edit_outputs(&output), Some(vec![
             ("mem://a".into(), None, false),
         ]));
+    }
+
+    #[test]
+    fn read_envelope_reserves_omission_hint_after_json_framing_and_escaping() {
+        let hint = "\n\n[omitted content: file has 12 lines and 9000 characters; use start_line and end_line to select lines]";
+        let body = "\"é\\\n".repeat(40);
+        let full_output = format!("{body}{hint}");
+        let full = read_envelope("mem://a", Some(&body), Some(&hint), true, None, usize::MAX);
+        assert_eq!(parse(&full).unwrap().results[0].output.as_deref(), Some(full_output.as_str()));
+
+        let budget = full.chars().count() - 37;
+        let clipped_plain = envelope(vec![target(&full_output)], budget);
+        let plain_parsed = parse(&clipped_plain).unwrap();
+        let plain_body = plain_parsed.results[0].output.as_deref().unwrap();
+        assert!(!plain_body.ends_with(hint), "plain tail clipping loses the hint");
+
+        let bounded = read_envelope("mem://a", Some(&body), Some(&hint), true, None, budget);
+        assert!(bounded.chars().count() <= budget);
+        assert!(is_envelope(&bounded));
+        assert!(is_truncated(&bounded));
+        let (visible, truncated) = read_output(&bounded).unwrap();
+        assert!(truncated);
+        assert!(visible.ends_with(hint));
+        let kept_body = visible.strip_suffix(hint).unwrap();
+        assert!(!kept_body.is_empty());
+        assert!(body.starts_with(kept_body));
+        assert!(kept_body.len() < body.len());
+
+        let exact = read_envelope("mem://a", Some(&body), Some(&hint), true, None, full.chars().count());
+        assert_eq!(exact, full);
+    }
+
+    #[test]
+    fn read_envelope_without_hint_and_tiny_budget_never_forge_content_or_credit() {
+        let hint = "\n\n[omitted content: file has 3 lines and 50 characters; use start_line]";
+        let body = "abcdef\n".repeat(20);
+
+        // default_read_chars == 0 / no default omission: hint None follows normal prefix clipping.
+        let no_hint = read_envelope("mem://a", Some(&body), None, false, None, 180);
+        assert!(no_hint.chars().count() <= 180);
+        assert!(is_envelope(&no_hint));
+        let (no_hint_body, truncated) = read_output(&no_hint).unwrap();
+        assert!(truncated);
+        assert!(!no_hint_body.contains("[omitted content:"));
+        assert!(body.starts_with(&no_hint_body));
+
+        // Hint alone cannot fit: fall back to ordinary clipping, then null output under tiny cap.
+        let tiny = read_envelope("mem://a", Some(&body), Some(&hint), true, None, 190);
+        assert!(is_envelope(&tiny));
+        if let Some((visible, truncated)) = read_output(&tiny) {
+            assert!(truncated);
+            assert!(is_truncated(&tiny));
+            if let Some(kept_body) = visible.strip_suffix(hint) {
+                assert!(body.starts_with(kept_body));
+            } else {
+                assert!(format!("{body}{hint}").starts_with(&visible));
+            }
+        }
+
+        let metadata_only = read_envelope("mem://a", Some(&body), Some(&hint), true, None, 1);
+        assert!(is_envelope(&metadata_only));
+        assert_eq!(read_output(&metadata_only), None);
+
+        // Withheld body never receives hint text or read credit.
+        let withheld = read_envelope("mem://a", None, Some(&hint), true, None, usize::MAX);
+        assert_eq!(read_output(&withheld), None);
+        assert_eq!(edit_outputs(&withheld), Some(vec![("mem://a".into(), None, true)]));
     }
 
     fn virtual_extra() -> Map<String, Value> {

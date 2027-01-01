@@ -868,6 +868,96 @@ mod tests {
         assert!(!rendered.contains("..."));
     }
 
+    #[tokio::test]
+    async fn plain_renders_read_default_budget_and_disabled_cap() {
+        use rcode_protocol::{
+            AgentId, ApprovalRequest, ApprovalOperation, FileApprovalPreview, FileOperation,
+            SessionId, TurnId,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let legacy: FileApprovalPreview =
+            serde_json::from_str(r#"{"kind":"read"}"#).expect("legacy read preview decodes");
+        for (preview, expected, forbidden) in [
+            (
+                legacy,
+                "First 8,000 characters",
+                &["First 12500"][..],
+            ),
+            (
+                FileApprovalPreview::Read {
+                    start_line: None,
+                    end_line: None,
+                    start_char: None,
+                    end_char: None,
+                    default_read_chars: 12500,
+                },
+                "First 12500 characters",
+                &["8,000"][..],
+            ),
+            (
+                FileApprovalPreview::Read {
+                    start_line: None,
+                    end_line: None,
+                    start_char: None,
+                    end_char: None,
+                    default_read_chars: 0,
+                },
+                "Default character cap is disabled",
+                &["8,000", "First 0 characters"][..],
+            ),
+        ] {
+            let request = ApprovalRequest {
+                request_id: "request".into(),
+                session_id: SessionId::new("session"),
+                agent_id: AgentId::new("agent"),
+                turn_id: TurnId::new("turn"),
+                call_id: "call".into(),
+                description: "read a file".into(),
+                operation: ApprovalOperation::File {
+                    action: FileOperation::Read,
+                    workspace_root: "/workspace".into(),
+                    path: "notes.txt".into(),
+                    resolved_path: "/workspace/notes.txt".into(),
+                    destination: None,
+                    resolved_destination: None,
+                },
+                preview: Some(preview),
+            };
+            let (input, _input_writer) = tokio::io::duplex(64);
+            let (output, mut output_reader) = tokio::io::duplex(8192);
+            let mut surface = PlainSurface::new(
+                Box::new(tokio::io::BufReader::new(input)),
+                Box::new(output),
+            );
+            surface.interactive = true;
+            surface
+                .set_approvals(std::slice::from_ref(&request))
+                .await
+                .unwrap();
+            let mut rendered = String::new();
+            let mut bytes = [0; 1024];
+            loop {
+                let count = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    output_reader.read(&mut bytes),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_ne!(count, 0);
+                rendered.push_str(&String::from_utf8_lossy(&bytes[..count]));
+                if rendered.contains("Deny with feedback: ") {
+                    break;
+                }
+            }
+            assert!(rendered.contains(expected), "{rendered}");
+            for text in forbidden {
+                assert!(!rendered.contains(text), "{rendered}");
+            }
+        }
+    }
+
     #[test]
     fn allow_code_requires_exact_request_code() {
         assert!(line_is_allow("allow 4821", "4821"));

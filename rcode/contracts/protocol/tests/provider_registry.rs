@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use futures_core::Stream;
 use rcode_core::{ConfigDocument, CoreError, CoreResult, Scope};
-use rcode_protocol::{DialogMessage, FinishReason, InvocationRetryPolicy, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus, ModelSpec, ProviderAdmission, ProviderDeclaration, ProviderFailure, ProviderModelCatalog, ProviderRegistry, ProviderRouter, RouteFeedback, RouteOutcome, RoutePreference, RouteRequest, RouteSelection, SessionId, TokenUsage};
+use rcode_protocol::{DialogMessage, FinishReason, InvocationRetryPolicy, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus, ModelSpec, ProviderAdmission, ProviderDeclaration, ProviderFailure, ProviderModelCatalog, ProviderRegistry, ProviderRouter, RebalanceOutcome, RouteFeedback, RouteLoadGuard, RouteLoadScope, RouteOutcome, RoutePreference, RouteRequest, RouteSelection, SessionId, TokenUsage};
 use serde_json::Map;
 use std::{future::Future, pin::Pin, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Mutex, Weak}, task::{Context, Poll, Wake, Waker}, time::Duration};
 
@@ -115,6 +115,11 @@ fn direct_route_distinguishes_fresh_and_pinned_admission() {
         preferences: Vec::new(),
         excluded_members: Vec::new(),
         physical_candidates: vec!["a".into()],
+        session_incarnation: root.id(),
+        agent_id: rcode_protocol::AgentId("agent".into()),
+        parent_agent_id: None,
+        segment_epoch: 0,
+        native_pinned: false,
     };
     let route = poll_ready(registry.resolve_route(&root, &request)).unwrap();
     assert_eq!(route.physical_provider, "a");
@@ -283,6 +288,7 @@ impl ProviderRouter for CatalogRouter {
             respect_retry_after: false,
             preference: RoutePreference { group: "group".into(), model: None, member: self.selected.into() },
             reservation: 1,
+            segment_scoped: false,
         })
     }
     fn feedback(&self, _: &RouteSelection, _: &ProviderFailure, _: Option<&str>) -> RouteFeedback { RouteFeedback::OrdinaryRetry }
@@ -364,7 +370,7 @@ fn rejected_router_selections_settle_their_reservation() {
     group.install_router(Arc::new(CatalogRouter { on_project: None, on_resolve: None, selected: "foreign", settled: settled.clone() })).unwrap();
     registry.publish_initial().unwrap();
     physical.replace_all(registry.generation(), vec![provider("a")]).unwrap();
-    let request = RouteRequest { session_id: SessionId("session".into()), logical: ModelSpec { provider: "group".into(), model: "model".into(), thinking_level: None }, preferences: Vec::new(), excluded_members: Vec::new(), physical_candidates: vec!["a".into()] };
+    let request = RouteRequest { session_id: SessionId("session".into()), logical: ModelSpec { provider: "group".into(), model: "model".into(), thinking_level: None }, preferences: Vec::new(), excluded_members: Vec::new(), physical_candidates: vec!["a".into()], session_incarnation: root.id(), agent_id: rcode_protocol::AgentId("agent".into()), parent_agent_id: None, segment_epoch: 0, native_pinned: false };
     assert!(poll_ready(registry.resolve_route(&root, &request)).is_err());
     assert_eq!(settled.load(Ordering::SeqCst), 1);
 }
@@ -419,7 +425,7 @@ fn stale_router_selection_settles_the_reservation() {
         on_resolve: Some(Arc::new(move || replace.replace_all(generation, vec![provider("a")]).unwrap())),
         selected: "a", settled: settled.clone(),
     })).unwrap();
-    let request = RouteRequest { session_id: SessionId("session".into()), logical: ModelSpec { provider: "group".into(), model: "model".into(), thinking_level: None }, preferences: Vec::new(), excluded_members: Vec::new(), physical_candidates: vec!["a".into()] };
+    let request = RouteRequest { session_id: SessionId("session".into()), logical: ModelSpec { provider: "group".into(), model: "model".into(), thinking_level: None }, preferences: Vec::new(), excluded_members: Vec::new(), physical_candidates: vec!["a".into()], session_incarnation: root.id(), agent_id: rcode_protocol::AgentId("agent".into()), parent_agent_id: None, segment_epoch: 0, native_pinned: false };
     assert!(poll_ready(registry.resolve_route(&root, &request)).is_err());
     assert_eq!(settled.load(Ordering::SeqCst), 1);
 }
@@ -674,4 +680,63 @@ fn model_discovery_capability_defaults_to_unsupported_and_round_trips() {
         let decoded: ModelDiscoveryCapability = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, capability);
     }
+}
+
+// Spec: PROTO-ACC-28, PROTO-API-05, BAL-API-05
+#[test]
+fn route_load_default_and_extended_fields_and_rebalance_message() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RouteLoadScope>();
+    assert_send_sync::<Arc<dyn RouteLoadGuard>>();
+
+    let root = Scope::new_root(ConfigDocument::new());
+    let session = root.fork();
+    let request = RouteRequest {
+        session_id: SessionId("session".into()),
+        logical: ModelSpec { provider: "group".into(), model: "model".into(), thinking_level: None },
+        preferences: Vec::new(),
+        excluded_members: Vec::new(),
+        physical_candidates: vec!["a".into()],
+        session_incarnation: session.id(),
+        agent_id: rcode_protocol::AgentId("child".into()),
+        parent_agent_id: Some(rcode_protocol::AgentId("root".into())),
+        segment_epoch: 7,
+        native_pinned: true,
+    };
+    assert_eq!(request.session_incarnation, session.id());
+    assert_eq!(request.agent_id, rcode_protocol::AgentId("child".into()));
+    assert_eq!(request.parent_agent_id, Some(rcode_protocol::AgentId("root".into())));
+    assert_eq!(request.segment_epoch, 7);
+    assert!(request.native_pinned);
+
+    let router = TestRouter;
+    let selection = RouteSelection {
+        physical_provider: "a".into(),
+        physical_model: "model".into(),
+        thinking_level: None,
+        effective_window: None,
+        outcome: RouteOutcome { group_id: "group".into(), member_id: "a".into(), model: "model".into(), generation: 1, activation_identity: "id".into(), account_identity: None, revision: 1 },
+        retry_policy: InvocationRetryPolicy::default(),
+        cooldown_secs: 0,
+        respect_retry_after: false,
+        preference: RoutePreference { group: "group".into(), model: None, member: "a".into() },
+        reservation: 1,
+        segment_scoped: true,
+    };
+    assert!(selection.segment_scoped);
+    assert_eq!(RouteLoadScope::Segment, RouteLoadScope::Segment);
+    assert_ne!(RouteLoadScope::Segment, RouteLoadScope::Attempt);
+    assert!(router.retain_load(&selection, RouteLoadScope::Segment).is_none());
+    assert!(router.retain_load(&selection, RouteLoadScope::Attempt).is_none());
+
+    let wire = serde_json::to_value(RebalanceOutcome { moved: 2, pending: 0, unchanged: 5 }).unwrap();
+    assert_eq!(wire, serde_json::json!({"moved": 2, "pending": 0, "unchanged": 5}));
+    assert_eq!(
+        RebalanceOutcome { moved: 2, pending: 0, unchanged: 5 }.message(),
+        "Balance rebalance: 2 moved, 0 pending, 5 unchanged."
+    );
+    assert_eq!(
+        RebalanceOutcome { moved: 1, pending: 3, unchanged: 4 }.message(),
+        "Balance rebalance: 1 applied, 3 queued, 4 unchanged. Queued moves take effect on the next safe request for each agent. Active requests and native continuations stay on their current provider. No restart required."
+    );
 }

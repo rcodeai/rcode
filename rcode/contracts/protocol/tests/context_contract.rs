@@ -24,7 +24,7 @@ fn image_metadata_roundtrips_and_changes_prefix_without_debug_disclosure() {
     let message = DialogMessage::tool_result(&result, 1);
     assert_eq!(message.extra[IMAGE_ATTACHMENTS_KEY], json!({"version":1,"images":[image]}));
     assert!(!format!("{message:?} {result:?}").contains("cHJpdmF0ZQ=="));
-    let mut request = LlmRequest { provider: "p".into(), model: "m".into(), system_prompt: None, messages: vec![message], tools: vec![], temperature: None, max_tokens: None, timeout_ms: None, streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Map::new() };
+    let mut request = LlmRequest { provider: "p".into(), model: "m".into(), system_prompt: None, messages: vec![message], tools: vec![], temperature: None, max_tokens: None, timeout_ms: None, streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Map::new(), native_tool_appends: Vec::new() };
     let with_image = native_continuation_prefix_bytes(&request, 1).unwrap();
     request.messages[0].extra.remove(IMAGE_ATTACHMENTS_KEY);
     assert_ne!(with_image, native_continuation_prefix_bytes(&request, 1).unwrap());

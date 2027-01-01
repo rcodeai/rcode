@@ -7,8 +7,8 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    call, caller, caller_with_policy, execute, initialized, policy, register_tool, section,
-    section_with, EchoTool,
+    call, caller, caller_with_policy, config_document, execute, init, initialized, policy,
+    register_tool, section, section_with, workspace_policy, EchoTool, PinnedRun,
 };
 use rcode_core::{
     BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter, StateKey,
@@ -2904,6 +2904,7 @@ async fn approval_preview_disk_read_default_and_explicit() {
                     end_line: None,
                     start_char: None,
                     end_char: None,
+                    default_read_chars: 8_000,
                 })
             );
             assert_eq!(
@@ -2940,6 +2941,7 @@ async fn approval_preview_disk_read_default_and_explicit() {
                     end_line: Some(3),
                     start_char: Some(1),
                     end_char: Some(2),
+                    default_read_chars: 8_000,
                 })
             );
             ApprovalResponse::Allow
@@ -2995,4 +2997,126 @@ async fn approval_preview_disk_write_content_and_no_io_before_grant() {
         content
     );
     assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn read_preview_default_read_chars_pinned_across_broker_wait_and_reload() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = create_canonical_dir(&temp, "workspace");
+    let outside = create_canonical_dir(&temp, "outside");
+    let target = outside.join("pin-preview.txt");
+    let content: String = (0..150)
+        .map(|line| format!("L{line:03}-{}\n", "x".repeat(94)))
+        .collect();
+    assert_eq!(content.chars().count(), 15_000);
+    write(&target, &content);
+
+    let (root, authority) =
+        Scope::new_root_with_config_source(config_document(section_with(
+            &workspace,
+            json!({ "default_read_chars": 12_000, "max_output_chars": 30_000 }),
+        )));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let owner = session_approval_owner(&root);
+    let caller = caller(&root);
+    assert!(workspace_policy(&root).max_output_chars == 30_000);
+
+    let first_scope = caller.clone();
+    let first_path = target.to_string_lossy().into_owned();
+    let first_task = tokio::spawn(async move {
+        execute(
+            &first_scope,
+            vec![call("pinned-read", "read", json!({ "path": first_path }))],
+        )
+        .await
+    });
+
+    let mut revision = owner.revision();
+    let first_request = loop {
+        if let Some(request) = owner.snapshot().into_iter().next() {
+            break request;
+        }
+        revision = owner
+            .wait_for_change(revision)
+            .await
+            .expect("approval owner open");
+    };
+    assert_eq!(
+        first_request.preview,
+        Some(FileApprovalPreview::Read {
+            start_line: None,
+            end_line: None,
+            start_char: None,
+            end_char: None,
+            default_read_chars: 12_000,
+        })
+    );
+
+    // Commit a reload to 0 while the first read is parked inside the ApprovalBroker wait.
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({ "default_read_chars": 0, "max_output_chars": 30_000 }),
+    )))
+    .await;
+
+    let sibling_scope = caller.clone();
+    let sibling_path = target.to_string_lossy().into_owned();
+    let sibling_task = tokio::spawn(async move {
+        execute(
+            &sibling_scope,
+            vec![call("sibling-read", "read", json!({ "path": sibling_path }))],
+        )
+        .await
+    });
+
+    // Respond to the sibling first (captures 0), then the in-flight first call (retains 12,000).
+    loop {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| request.request_id != first_request.request_id)
+        {
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Read {
+                    start_line: None,
+                    end_line: None,
+                    start_char: None,
+                    end_char: None,
+                    default_read_chars: 0,
+                })
+            );
+            owner
+                .respond(&request.request_id, true, None)
+                .expect("allow sibling approval");
+            break;
+        }
+        revision = owner
+            .wait_for_change(revision)
+            .await
+            .expect("approval owner open");
+    }
+    let sibling_results = sibling_task.await.expect("sibling task joins");
+    let sibling = &sibling_results[0];
+    assert_eq!(sibling.output, content);
+    assert!(!sibling.truncated);
+
+    owner
+        .respond(&first_request.request_id, true, None)
+        .expect("allow first approval");
+    let first_results = first_task.await.expect("first task joins");
+    let first = &first_results[0];
+    assert!(first.truncated, "in-flight read retains captured 12,000 cap");
+    let prefix: String = content.chars().take(12_000).collect();
+    assert!(first.output.starts_with(&prefix), "{}", first.output);
+    assert!(first.output.contains("15000 characters"));
+    assert!(first.output.contains("150 lines"));
+
+    let policy_json = serde_json::to_value(workspace_policy(&root)).expect("policy json");
+    assert!(policy_json.get("default_read_chars").is_none());
+    run.stop().await;
 }

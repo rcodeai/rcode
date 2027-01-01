@@ -1,11 +1,12 @@
 //! Runtime-owned session routing preferences (`AGT-API-04`, `PROTO-API-05`).
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use crate::runtime::{RuntimeServiceBinding, SessionHandle, SessionLeaseParticipant};
 use crate::util::lock_or_recover;
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::{keys, BalanceService, ProviderRouter, RoutePreference, RoutePreferenceMove, RouteSelection, SessionLease, SessionStore};
+use rcode_protocol::{keys, AgentId, BalanceService, ModelSpec, ProviderRouter, RouteLoadGuard, RouteLoadScope, RoutePreference, RoutePreferenceMove, RouteSelection, SessionLease, SessionStore};
 
 #[derive(Default)]
 pub(crate) struct RouteState {
@@ -13,6 +14,9 @@ pub(crate) struct RouteState {
     pub preferences: Vec<RoutePreference>,
     pub initialized: bool,
     pub pending: Vec<(RoutePreferenceMove, u64)>,
+    pub segment_epochs: HashMap<AgentId, u64>,
+    pub segment_targets: HashMap<AgentId, (String, String)>,
+    pub segment_revision: u64,
 }
 
 struct Reservation {
@@ -140,6 +144,7 @@ impl SessionHandle {
     }
 
     /// Synchronously transfers reservation and lease ownership before the caller can be cancelled.
+    #[cfg(test)]
     pub(crate) fn commit_route_preference(self: &Arc<Self>, lease: Arc<dyn SessionLease>, expected: Option<RoutePreference>, selection: RouteSelection, router: Arc<dyn ProviderRouter>) -> impl Future<Output = CoreResult<bool>> + Send + 'static {
         let reservation = Reservation { router, selection, revision: None, settled: false };
         let participant = self.route_participant(&lease);
@@ -152,6 +157,101 @@ impl SessionHandle {
                 if handle.scope.cancellation().is_cancelled() { return Err(CoreError::Cancelled); }
                 let replacement = reservation.selection.preference.clone();
                 let matched = handle.patch_locked(lease.as_ref(), &mut state, expected, replacement).await?;
+                if matched { reservation.revision = Some(state.revision); }
+                Ok(matched)
+            }.await;
+            let admitted = handle.settle_route(reservation.router.as_ref(), &reservation.selection, reservation.revision);
+            reservation.settled = true;
+            drop(reservation);
+            if let Some(participant) = participant { participant.release().await?; }
+            if !admitted { return Err(CoreError::Cancelled); }
+            result
+        });
+        async move { task.await.map_err(|_| CoreError::Cancelled)? }
+    }
+
+    /// Returns the current per-agent segment epoch, advancing once on an unpinned target switch.
+    // Spec: AGT-API-04, BAL-API-03
+    pub(crate) async fn segment_epoch_for(&self, agent_id: &AgentId, logical: &ModelSpec, check_switch: bool) -> CoreResult<u64> {
+        let mut state = self.routes.lock().await;
+        let current = state.segment_epochs.get(agent_id).copied().unwrap_or(0);
+        let target = (logical.provider.clone(), logical.model.clone());
+        let next_epoch = if check_switch && state.segment_targets.get(agent_id).is_some_and(|prior| *prior != target) {
+            current.checked_add(1).ok_or_else(|| CoreError::Config("segment epoch exhausted".into()))?
+        } else { current };
+        if next_epoch != current { state.segment_epochs.insert(agent_id.clone(), next_epoch); }
+        state.segment_targets.insert(agent_id.clone(), target);
+        Ok(next_epoch)
+    }
+
+    pub(crate) async fn advance_segment_epoch(&self, agent_id: &AgentId) -> CoreResult<u64> {
+        let mut state = self.routes.lock().await;
+        let current = state.segment_epochs.get(agent_id).copied().unwrap_or(0);
+        let next = current.checked_add(1).ok_or_else(|| CoreError::Config("segment epoch exhausted".into()))?;
+        state.segment_epochs.insert(agent_id.clone(), next);
+        Ok(next)
+    }
+
+    /// Synchronous per-segment safe-cutover permit and Attempt-first handoff under the route lock.
+    // Spec: AGT-API-04, PROTO-API-05, BAL-API-03
+    pub(crate) async fn adopt_segment_route(
+        &self,
+        agent_id: &AgentId,
+        epoch: u64,
+        router: &Arc<dyn ProviderRouter>,
+        selection: &RouteSelection,
+    ) -> (Option<Arc<dyn RouteLoadGuard>>, Option<Arc<dyn RouteLoadGuard>>, bool) {
+        let mut state = self.routes.lock().await;
+        let admitted = self.is_accepting_turns() && !self.scope.cancellation().is_cancelled()
+            && state.segment_epochs.get(agent_id).copied().unwrap_or(0) == epoch
+            && selection.segment_scoped;
+        let Some(revision) = state.segment_revision.checked_add(1) else {
+            router.settle(selection, None);
+            return (None, None, false);
+        };
+        if !admitted {
+            router.settle(selection, None);
+            return (None, None, false);
+        }
+        // Attempt guard FIRST converts the outstanding reservation before segment commit.
+        let attempt_guard = router.retain_load(selection, RouteLoadScope::Attempt);
+        state.segment_revision = revision;
+        router.settle(selection, Some(revision));
+        let segment_guard = router.retain_load(selection, RouteLoadScope::Segment);
+        (attempt_guard, segment_guard, true)
+    }
+
+    /// Fenced legacy CAS for one live iteration: skips or restores tentative writes once abandoned.
+    // Spec: AGT-API-04, PROTO-API-05
+    pub(crate) fn commit_route_preference_fenced(
+        self: &Arc<Self>,
+        lease: Arc<dyn SessionLease>,
+        expected: Option<RoutePreference>,
+        selection: RouteSelection,
+        router: Arc<dyn ProviderRouter>,
+        abandoned: Arc<AtomicBool>,
+        cancel_scope: rcode_core::Scope,
+    ) -> impl Future<Output = CoreResult<bool>> + Send + 'static {
+        let reservation = Reservation { router, selection, revision: None, settled: false };
+        let participant = self.route_participant(&lease);
+        let handle = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let aborted = |handle: &SessionHandle| {
+                abandoned.load(Ordering::Acquire) || cancel_scope.cancellation().is_cancelled()
+                    || handle.scope.cancellation().is_cancelled() || !handle.is_accepting_turns()
+            };
+            let mut reservation = reservation;
+            let participant = participant?;
+            let result = async {
+                let mut state = handle.routes.lock().await;
+                if aborted(&handle) { return Err(CoreError::Cancelled); }
+                let replacement = reservation.selection.preference.clone();
+                let matched = handle.patch_locked(lease.as_ref(), &mut state, expected.clone(), replacement.clone()).await?;
+                if aborted(&handle) {
+                    // Best-effort conditional restore: only restores if no winner superseded us.
+                    if matched { let _ = handle.restore_locked(lease.as_ref(), &mut state, replacement, expected).await; }
+                    return Err(CoreError::Cancelled);
+                }
                 if matched { reservation.revision = Some(state.revision); }
                 Ok(matched)
             }.await;

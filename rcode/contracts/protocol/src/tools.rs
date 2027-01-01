@@ -309,14 +309,14 @@ impl ExecutableDefinitionError {
     }
 }
 
-fn validate_executable_definition(
+pub(crate) fn validate_executable_definition(
     definition: &ToolDefinition,
-) -> Result<(), ExecutableDefinitionError> {
+) -> CoreResult<()> {
     if definition.validate().is_err() || declares_reserved_argument(definition) {
-        return Err(ExecutableDefinitionError::Invalid);
+        return Err(ExecutableDefinitionError::Invalid.into_core_error());
     }
     validation::validate_framework_projection(definition)
-        .map_err(ExecutableDefinitionError::UnsafeProjection)
+        .map_err(|projection| ExecutableDefinitionError::UnsafeProjection(projection).into_core_error())
 }
 
 fn valid_executable_definition(definition: &ToolDefinition) -> bool {
@@ -378,6 +378,20 @@ pub trait Tool: Send + Sync {
         _presentation: ToolPresentationHandle,
     ) -> CoreResult<String> {
         self.execute(scope, workspace_policy, args).await
+    }
+    /// Executes with an optional executor-bound MCP invocation route binding.
+    ///
+    /// The default delegates unchanged to [`Tool::execute_presented`] and ignores `route_binding`.
+    /// Spec: PROTO-API-04
+    async fn execute_with_route(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        args: serde_json::Map<String, Value>,
+        presentation: ToolPresentationHandle,
+        _route_binding: Option<crate::McpInvocationBinding>,
+    ) -> CoreResult<String> {
+        self.execute_presented(scope, workspace_policy, args, presentation).await
     }
     /// Renders deterministic display-only result hints from the original assistant call, the
     /// validated canonical tool result after hooks and output limits, the optional accepted
@@ -500,8 +514,7 @@ impl ToolOverlay {
             ));
         }
         let definition = tool.definition();
-        validate_executable_definition(&definition)
-            .map_err(ExecutableDefinitionError::into_core_error)?;
+        validate_executable_definition(&definition)?;
         self.add.insert(
             definition.name,
             ToolOverlayEntry {
@@ -639,7 +652,7 @@ impl ToolCacheEpoch {
     }
 }
 
-fn valid_epoch_definition(definition: &ToolDefinition) -> bool {
+pub(crate) fn valid_epoch_definition(definition: &ToolDefinition) -> bool {
     if validate_executable_definition(definition).is_ok() {
         return true;
     }
@@ -836,8 +849,7 @@ impl ToolRegistry {
     pub fn register(&self, tool: Arc<dyn Tool>) -> CoreResult<()> {
         let name = {
             let definition = tool.definition();
-            validate_executable_definition(&definition)
-                .map_err(ExecutableDefinitionError::into_core_error)?;
+            validate_executable_definition(&definition)?;
             definition.name
         };
         let mut state = self.write();
@@ -872,8 +884,7 @@ impl ToolRegistry {
         }
         let definition_name = {
             let definition = tool.definition();
-            validate_executable_definition(&definition)
-                .map_err(ExecutableDefinitionError::into_core_error)?;
+            validate_executable_definition(&definition)?;
             definition.name
         };
         if definition_name != reservation.name {
@@ -967,8 +978,7 @@ impl ToolRegistry {
     /// Spec: PROTO-API-04, PROTO-INV-07
     pub fn register_dynamic(&self, tool: Arc<dyn Tool>) -> CoreResult<ToolRegistration> {
         let definition = tool.definition();
-        validate_executable_definition(&definition)
-            .map_err(ExecutableDefinitionError::into_core_error)?;
+        validate_executable_definition(&definition)?;
         let name = definition.name;
         let mut state = self.write();
         if state.reservations.contains(&name) || state.tools.contains_key(&name) {
@@ -1038,8 +1048,7 @@ impl ToolRegistry {
             ));
         }
         let definition = tool.definition();
-        validate_executable_definition(&definition)
-            .map_err(ExecutableDefinitionError::into_core_error)?;
+        validate_executable_definition(&definition)?;
         let definition_name = definition.name;
         let mut state = self.write();
         let Some(existing) = state.tools.get(registration.name.as_str()) else {

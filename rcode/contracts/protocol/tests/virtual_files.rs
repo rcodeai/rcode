@@ -37,6 +37,7 @@ fn trusted_request(intent: FileOperation, path: &str) -> VirtualFileRequest {
         },
         intent,
         path: path.into(),
+        detail_max_chars: None,
     }
 }
 

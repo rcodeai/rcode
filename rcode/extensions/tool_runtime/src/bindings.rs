@@ -22,6 +22,7 @@ const DEFAULT_TIMEOUT_MS_FIELD: FieldKey = FieldKey::new("default_timeout_ms");
 const BGTASK_AUTO_AFTER_MS_FIELD: FieldKey = FieldKey::new("bgtask_auto_after_ms");
 const BGTASK_WAKE_DELAY_MS_FIELD: FieldKey = FieldKey::new("bgtask_wake_delay_ms");
 const MAX_OUTPUT_CHARS_FIELD: FieldKey = FieldKey::new("max_output_chars");
+const DEFAULT_READ_CHARS_FIELD: FieldKey = FieldKey::new("default_read_chars");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
 const ENABLE_BGTASK_FIELD: FieldKey = FieldKey::new("enable_bgtask");
@@ -36,12 +37,13 @@ const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 17] = [
+const DECLARED_FIELDS: [FieldKey; 18] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
     BGTASK_WAKE_DELAY_MS_FIELD,
     MAX_OUTPUT_CHARS_FIELD,
+    DEFAULT_READ_CHARS_FIELD,
     MAX_PARALLEL_CALLS_FIELD,
     ENABLE_BUILTIN_FS_FIELD,
     ENABLE_BGTASK_FIELD,
@@ -66,6 +68,8 @@ const BGTASK_WAKE_DELAY_MS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "bgtask_wake_delay_ms"]);
 const MAX_OUTPUT_CHARS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_output_chars"]);
+const DEFAULT_READ_CHARS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "default_read_chars"]);
 const MAX_PARALLEL_CALLS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_parallel_calls"]);
 const ENABLE_BUILTIN_FS_PATH: FieldPath =
@@ -97,6 +101,8 @@ const BGTASK_WAKE_DELAY_MS_DEFAULT: FactKey<u64> =
     FactKey::new("tool_runtime.owner_default.bgtask_wake_delay_ms");
 const MAX_OUTPUT_CHARS_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_output_chars");
+const DEFAULT_READ_CHARS_DEFAULT: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_default.default_read_chars");
 const MAX_PARALLEL_CALLS_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_parallel_calls");
 const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
@@ -132,6 +138,8 @@ const BGTASK_WAKE_DELAY_MS_FINAL: FactKey<u64> =
     FactKey::new("tool_runtime.owner_value.bgtask_wake_delay_ms");
 const MAX_OUTPUT_CHARS_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_output_chars");
+const DEFAULT_READ_CHARS_FINAL: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_value.default_read_chars");
 const MAX_PARALLEL_CALLS_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_parallel_calls");
 const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
@@ -171,6 +179,8 @@ const BGTASK_WAKE_DELAY_MS_PRESENTATION: PresentationKey = PresentationKey::new(
 );
 const MAX_OUTPUT_CHARS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_output_chars", MAX_OUTPUT_CHARS_PATH);
+const DEFAULT_READ_CHARS_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.default_read_chars", DEFAULT_READ_CHARS_PATH);
 const MAX_PARALLEL_CALLS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_parallel_calls", MAX_PARALLEL_CALLS_PATH);
 const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
@@ -218,6 +228,13 @@ const OUTPUT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
         InputSyntax::ConstrainedString("exact base-1000 decimal count with k, m, g, or t unit, case-insensitive"),
     ],
     rule: Some("converted count must be at least 256 Unicode scalar values"),
+});
+const DEFAULT_READ_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: None, rule: None }),
+        InputSyntax::ConstrainedString("exact base-1000 decimal count with k, m, g, or t unit, case-insensitive"),
+    ],
+    rule: Some("default 8000; applies at NextUse with per-invocation capture; 0 disables only the default whole-file read character cap and its omission hint, while explicit selectors and max_output_chars/timeout/cancellation bounds stay unchanged"),
 });
 const FILE_OPERATIONS: &[&str] = &["read", "write", "edit"];
 const ACTIONS: &[&str] = &["allow", "deny", "ask"];
@@ -307,6 +324,21 @@ Synthetic example (illustrative only):
 ```toml
 [tool_runtime]
 max_output_chars = "32k"
+```"#;
+
+const DEFAULT_READ_CHARS_GUIDE: &str = r#"`default_read_chars` sets the default whole-file read character budget for `read` when the call supplies no explicit `start_line`, `end_line`, `start_char`, or `end_char` selector.
+
+Use a nonnegative JSON integer (default `8000`) or an exact base-1000 decimal count string with a case-insensitive `k`, `m`, `g`, or `t` unit (for example `"8k"` = 8000 or `"1.5k"` = 1500 Unicode scalar values). Byte-size strings, bare numeric strings, signs, whitespace, exponents, inexact fractions, and overflowing values are rejected.
+
+`default_read_chars` applies at `NextUse` and is captured once per invocation (`DIR-INV-09`): foreground, queued, background/managed-transferred, and direct reads pin the value when execution starts, so a committed reload changes future calls only and in-flight calls (including calls waiting on approval or multi-hop virtual routes) keep their captured value.
+
+Setting `default_read_chars = 0` disables only this default whole-file read character cap and its default-omission hint. Any explicit selector bypasses only this default cap; the hard `max_output_chars` output limit, timeout, and cancellation bounds stay unchanged, and this value is never injected into tool schemas or model arguments. It is not stored in `WorkspacePolicy`.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+default_read_chars = "8k"
 ```"#;
 
 const EDIT_SELECTION_GUIDE: &str = r#"`edit_mode` selects the default edit grammar; `edit_rules` can override it by ordered rules. Both are captured into a session when it starts: a reload changes future sessions and the default `edit_mode` for unbound invocations, but not an existing bound session's captured mode and rules. An unbound or legacy invocation without captured settings uses the current owner default `edit_mode` and no rules.
@@ -465,6 +497,7 @@ impl OwnerBindings {
             bgtask_auto_after_ms: *evaluation.get(&BGTASK_AUTO_AFTER_MS_FINAL)?,
             bgtask_wake_delay_ms: *evaluation.get(&BGTASK_WAKE_DELAY_MS_FINAL)?,
             max_output_chars: *evaluation.get(&MAX_OUTPUT_CHARS_FINAL)?,
+            default_read_chars: *evaluation.get(&DEFAULT_READ_CHARS_FINAL)?,
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
             enable_bgtask: *evaluation.get(&ENABLE_BGTASK_FINAL)?,
@@ -514,6 +547,10 @@ impl OwnerBindings {
         if let Some(value) = object.get(MAX_OUTPUT_CHARS_FIELD.name()) {
             configuration.max_output_chars =
                 resolve_max_output_chars(value, context, MAX_OUTPUT_CHARS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(DEFAULT_READ_CHARS_FIELD.name()) {
+            configuration.default_read_chars =
+                resolve_default_read_chars(value, context, DEFAULT_READ_CHARS_FIELD.name())?;
         }
         if let Some(value) = object.get(MAX_PARALLEL_CALLS_FIELD.name()) {
             configuration.max_parallel_calls =
@@ -633,6 +670,15 @@ pub(crate) fn register(
         MAX_OUTPUT_CHARS_FINAL,
         default_max_output_chars,
         max_output_chars,
+    )?;
+    register_field(
+        &registration,
+        context,
+        DEFAULT_READ_CHARS_FIELD,
+        DEFAULT_READ_CHARS_DEFAULT,
+        DEFAULT_READ_CHARS_FINAL,
+        default_default_read_chars,
+        default_read_chars,
     )?;
     register_field(
         &registration,
@@ -805,6 +851,13 @@ fn declaration() -> OwnerDeclaration {
                 MAX_OUTPUT_CHARS_PATH,
                 MAX_OUTPUT_CHARS_FINAL,
                 MAX_OUTPUT_CHARS_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                DEFAULT_READ_CHARS_FIELD,
+                DEFAULT_READ_CHARS_PATH,
+                DEFAULT_READ_CHARS_FINAL,
+                DEFAULT_READ_CHARS_DEFAULT,
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
@@ -1002,6 +1055,16 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         MAX_OUTPUT_CHARS_FIELD,
         MAX_OUTPUT_CHARS_DEFAULT,
         MAX_OUTPUT_CHARS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        DEFAULT_READ_CHARS_PRESENTATION,
+        "set the default whole-file read character budget when no explicit selector is given",
+        Some(DEFAULT_READ_CHARS_GUIDE),
+        Some(DEFAULT_READ_SYNTAX),
+        DEFAULT_READ_CHARS_FIELD,
+        DEFAULT_READ_CHARS_DEFAULT,
+        DEFAULT_READ_CHARS_FINAL,
     )?;
     register_presentation(
         registration,
@@ -1263,6 +1326,17 @@ fn present(
             MAX_OUTPUT_CHARS_FIELD,
             MAX_OUTPUT_CHARS_DEFAULT,
             MAX_OUTPUT_CHARS_FINAL,
+            project_usize,
+        );
+    }
+    if selected == DEFAULT_READ_CHARS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            DEFAULT_READ_CHARS_PRESENTATION,
+            DEFAULT_READ_CHARS_FIELD,
+            DEFAULT_READ_CHARS_DEFAULT,
+            DEFAULT_READ_CHARS_FINAL,
             project_usize,
         );
     }
@@ -1578,6 +1652,10 @@ fn default_max_output_chars(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreRe
     Ok(ToolRuntimeConfig::default().max_output_chars)
 }
 
+fn default_default_read_chars(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+    Ok(ToolRuntimeConfig::default().default_read_chars)
+}
+
 fn default_max_parallel_calls(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
     Ok(ToolRuntimeConfig::default().max_parallel_calls)
 }
@@ -1691,6 +1769,19 @@ fn max_output_chars(
         &MAX_OUTPUT_CHARS_FIELD,
         &MAX_OUTPUT_CHARS_DEFAULT,
         resolve_max_output_chars,
+    )
+}
+
+fn default_read_chars(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<usize> {
+    resolve_field(
+        candidate,
+        inputs,
+        &DEFAULT_READ_CHARS_FIELD,
+        &DEFAULT_READ_CHARS_DEFAULT,
+        resolve_default_read_chars,
     )
 }
 
@@ -1995,6 +2086,16 @@ fn resolve_max_output_chars(
     })
 }
 
+fn resolve_default_read_chars(
+    value: &Value,
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<usize, ConfigDiagnostic> {
+    config::resolve_default_read_chars(value).map_err(|error| {
+        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), "use a nonnegative integer or exact base-1000 count string (default 8000; 0 disables the default cap)")
+    })
+}
+
 fn parse_usize(
     value: &Value,
     _context: &ConfigResolutionContext,
@@ -2075,6 +2176,7 @@ mod tests {
         assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
         assert_eq!(defaults.max_output_chars, 64 * 1024);
+        assert_eq!(defaults.default_read_chars, 8_000);
         assert!(defaults.enable_builtin_fs);
         assert!(defaults.enable_bgtask);
         assert!(defaults.enable_dynamic_tool);
@@ -2103,6 +2205,7 @@ mod tests {
         assert_eq!(minimal.bgtask_auto_after_ms, 2_000);
         assert_eq!(minimal.bgtask_wake_delay_ms, 5_000);
         assert_eq!(minimal.max_output_chars, 64 * 1024);
+        assert_eq!(minimal.default_read_chars, 8_000);
         assert_eq!(minimal.max_parallel_calls, 8);
         assert!(!minimal.enable_builtin_fs);
         assert!(minimal.enable_bgtask);
@@ -2137,6 +2240,9 @@ mod tests {
             ("bgtask_auto_after_ms", json!("1.5s")),
             ("bgtask_wake_delay_ms", json!(false)),
             ("max_output_chars", json!("not-a-size")),
+            ("default_read_chars", json!(null)),
+            ("default_read_chars", json!("8KiB")),
+            ("default_read_chars", json!("8000")),
             ("max_parallel_calls", json!(1.5)),
             ("enable_builtin_fs", json!(1)),
             ("enable_bgtask", json!("true")),
@@ -2318,7 +2424,7 @@ mod tests {
     #[test]
     fn edit_session_fields_are_new_session_and_other_fields_are_next_use() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 17);
+        assert_eq!(declaration.fields.len(), 18);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
         assert!(declaration.fields.iter().all(|field| {
@@ -2381,6 +2487,7 @@ mod tests {
         assert_eq!(syntax("tool_runtime.bgtask_auto_after_ms"), Some(DURATION_SYNTAX));
         assert_eq!(syntax("tool_runtime.bgtask_wake_delay_ms"), Some(DURATION_SYNTAX));
         assert_eq!(syntax("tool_runtime.max_output_chars"), Some(OUTPUT_SYNTAX));
+        assert_eq!(syntax("tool_runtime.default_read_chars"), Some(DEFAULT_READ_SYNTAX));
         assert!(matches!(syntax("tool_runtime.max_parallel_calls"), Some(InputSyntax::Integer(IntegerSyntax { min: Some(1), .. }))));
     }
 
@@ -2402,6 +2509,7 @@ mod tests {
             "tool_runtime.default_timeout_ms",
             "tool_runtime.bgtask_auto_after_ms",
             "tool_runtime.bgtask_wake_delay_ms",
+            "tool_runtime.default_read_chars",
             "tool_runtime.enable_builtin_fs",
             "tool_runtime.enable_bgtask",
             "tool_runtime.enable_dynamic_tool",
@@ -2436,7 +2544,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 13);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -2457,6 +2565,10 @@ mod tests {
         assert_eq!(
             row("tool_runtime.bgtask_wake_delay_ms").default,
             Disclosure::Known(Some(SafeDisplayValue::integer(5_000)))
+        );
+        assert_eq!(
+            row("tool_runtime.default_read_chars").default,
+            Disclosure::Known(Some(SafeDisplayValue::integer(8_000)))
         );
         assert_eq!(
             row("tool_runtime.enable_builtin_fs").default,
@@ -2492,6 +2604,65 @@ mod tests {
             assert_eq!(row.pending, Disclosure::Withheld);
             assert_eq!(row.origin, Disclosure::Withheld);
             assert_eq!(row.source, Disclosure::Withheld);
+        }
+    }
+
+    #[test]
+    fn default_read_chars_declaration_facts_syntax_rule_and_guide() {
+        let declaration = declaration();
+        let field = declaration
+            .fields
+            .iter()
+            .find(|field| field.key == DEFAULT_READ_CHARS_FIELD)
+            .expect("default_read_chars declared");
+        assert_eq!(field.absent, FieldAbsent::DefaultFact);
+        assert_eq!(field.null, FieldNull::Reject);
+        assert_eq!(field.apply, ApplyTiming::NextUse);
+        assert!(field.restart.is_none());
+
+        let default_scope = scope(None);
+        let owner = owner(&default_scope);
+        let metadata = owner
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let item = metadata
+            .iter()
+            .find(|item| item.key().name() == "tool_runtime.default_read_chars")
+            .expect("default_read_chars presentation");
+        assert_eq!(item.syntax(), Some(DEFAULT_READ_SYNTAX));
+        let Some(InputSyntax::OneOf(one_of)) = item.syntax() else {
+            panic!("expected OneOf syntax");
+        };
+        assert!(matches!(
+            one_of.alternatives[0],
+            InputSyntax::Integer(IntegerSyntax { min: Some(0), .. })
+        ));
+        assert!(matches!(
+            one_of.alternatives[1],
+            InputSyntax::ConstrainedString(_)
+        ));
+        let rule = one_of.rule.expect("static rule text");
+        assert!(rule.contains("8000") && rule.contains("0") && rule.contains("NextUse"));
+        let guide = item.guide().expect("usage guide");
+        assert!(guide.contains("8000") && guide.contains("NextUse") && guide.contains("0"));
+
+        for (raw, expected) in [
+            (json!(0), 0usize),
+            (json!(12_000), 12_000),
+            (json!("8k"), 8_000),
+            (json!("1.5k"), 1_500),
+        ] {
+            let candidate = scope(Some(json!({ "default_read_chars": raw })));
+            let resolved = owner
+                .evaluate_snapshot(candidate.config())
+                .expect("default_read_chars evaluates");
+            assert_eq!(resolved.default_read_chars, expected, "{raw}");
+            assert!(resolved.validate().is_ok());
+        }
+        for invalid in [json!(-1), json!(null), json!("8KiB"), json!("8000"), json!("1e3k")] {
+            let candidate = scope(Some(json!({ "default_read_chars": invalid })));
+            assert!(owner.evaluate_snapshot(candidate.config()).is_err(), "{invalid}");
         }
     }
 

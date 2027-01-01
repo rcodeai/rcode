@@ -5,7 +5,7 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    as_cache_provider, as_executor, as_provider, as_store, subagent_spec, within, FakeExecutor, FakeProvider,
+    as_cache_provider, as_executor, as_provider, as_store, subagent_spec, wait_until, within, FakeExecutor, FakeProvider,
     Gate, Harness, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
 };
 use futures_util::FutureExt;
@@ -1901,6 +1901,9 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
         let release_resume = Gate::new();
         let child_id = Arc::new(Mutex::new(None::<AgentId>));
         let child_attempts = Arc::new(AtomicUsize::new(0));
+        let settle_entered = Gate::new();
+        let settle_release = Gate::new();
+        let store = MemoryStore::new();
         let responder: Respond = Arc::new({
             let child_entered = child_entered.clone();
             let child_dropped = child_dropped.clone();
@@ -1909,6 +1912,9 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
             let release_resume = release_resume.clone();
             let child_id = Arc::clone(&child_id);
             let child_attempts = Arc::clone(&child_attempts);
+            let settle_entered = settle_entered.clone();
+            let settle_release = settle_release.clone();
+            let store = Arc::clone(&store);
             move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
                 'static,
                 CoreResult<LlmResponse>,
@@ -1938,10 +1944,18 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                 let release_resume = release_resume.clone();
                 let child_id = Arc::clone(&child_id);
                 let child_attempts = Arc::clone(&child_attempts);
+                let settle_entered = settle_entered.clone();
+                let settle_release = settle_release.clone();
+                let store = Arc::clone(&store);
                 Box::pin(async move {
                     assert_eq!(user, "outer timeout child");
-                    *child_id.lock().unwrap() = Some(agent_id);
+                    *child_id.lock().unwrap() = Some(agent_id.clone());
                     if child_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        store.gate_recovery_store(
+                            &agent_id,
+                            settle_entered,
+                            settle_release,
+                        );
                         child_entered.open();
                         let _drop_signal = DropSignal(child_dropped);
                         hold_child.wait().await;
@@ -1959,6 +1973,8 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
             let child_id = Arc::clone(&child_id);
             let child_dropped = child_dropped.clone();
             let hold_child = hold_child.clone();
+            let settle_entered = settle_entered.clone();
+            let settle_release = settle_release.clone();
             move |scope: Scope,
                   _batch_id: String,
                   calls: Vec<ToolCallRequest>|
@@ -1966,6 +1982,8 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                 let child_id = Arc::clone(&child_id);
                 let child_dropped = child_dropped.clone();
                 let hold_child = hold_child.clone();
+                let settle_entered = settle_entered.clone();
+                let settle_release = settle_release.clone();
                 Box::pin(async move {
                     let _keep_hold = hold_child;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
@@ -1977,17 +1995,40 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                     .await;
                     assert!(timed.is_err(), "outer call timeout must drop the child future");
                     child_dropped.wait().await;
+                    settle_entered.wait().await;
                     let id = child_id.lock().unwrap().clone().expect("child id captured");
-                    let resumed = spawner
-                        .resume_subagent(&scope, None, common::direct_resume(id, None))
-                        .await?;
+                    let premature = spawner
+                        .resume_subagent(&scope, None, common::direct_resume(id.clone(), None))
+                        .await
+                        .expect_err("same-ID resume must reject while settlement is gated");
+                    assert!(
+                        premature.to_string().contains("already executing"),
+                        "unexpected premature resume error: {premature}"
+                    );
+                    settle_release.open();
+                    let mut resumed = None;
+                    for _ in 0..10_000 {
+                        match spawner
+                            .resume_subagent(&scope, None, common::direct_resume(id.clone(), None))
+                            .await
+                        {
+                            Ok(result) => {
+                                resumed = Some(result);
+                                break;
+                            }
+                            Err(error) if error.to_string().contains("already executing") => {
+                                tokio::task::yield_now().await;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let resumed = resumed.expect("claim released after gated settlement");
                     assert_eq!(resumed.status, TurnCompletionStatus::Completed);
                     assert_eq!(resumed.output, "outer-retried answer");
                     Ok(common::ok_results(&calls))
                 })
             }
         }));
-        let store = MemoryStore::new();
         let harness = Harness::start(&config, {
             let provider = Arc::clone(&provider);
             let executor = Arc::clone(&executor);
@@ -3025,10 +3066,16 @@ async fn child_recovery_write_failure_sticks_for_same_id_and_lease_owner() {
         let child_id = Arc::new(Mutex::new(None::<AgentId>));
         let first_resume_error = Arc::new(Mutex::new(None::<String>));
         let second_resume_error = Arc::new(Mutex::new(None::<String>));
+        let settle_entered = Gate::new();
+        let settle_release = Gate::new();
+        let store = MemoryStore::new();
         let responder: Respond = Arc::new({
             let child_dropped = child_dropped.clone();
             let hold_child = hold_child.clone();
             let child_id = Arc::clone(&child_id);
+            let settle_entered = settle_entered.clone();
+            let settle_release = settle_release.clone();
+            let store = Arc::clone(&store);
             move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
                 'static,
                 CoreResult<LlmResponse>,
@@ -3051,9 +3098,13 @@ async fn child_recovery_write_failure_sticks_for_same_id_and_lease_owner() {
                 let child_dropped = child_dropped.clone();
                 let hold_child = hold_child.clone();
                 let child_id = Arc::clone(&child_id);
+                let settle_entered = settle_entered.clone();
+                let settle_release = settle_release.clone();
+                let store = Arc::clone(&store);
                 Box::pin(async move {
                     assert_eq!(user, "sticky child");
-                    *child_id.lock().unwrap() = Some(agent_id);
+                    *child_id.lock().unwrap() = Some(agent_id.clone());
+                    store.gate_recovery_store(&agent_id, settle_entered, settle_release);
                     let _drop_signal = DropSignal(child_dropped);
                     hold_child.wait().await;
                     Ok(common::text_response("late unreachable answer"))
@@ -3061,13 +3112,14 @@ async fn child_recovery_write_failure_sticks_for_same_id_and_lease_owner() {
             }
         });
         let provider = FakeProvider::new("fake", responder);
-        let store = MemoryStore::new();
         let executor = FakeExecutor::new(Arc::new({
             let child_id = Arc::clone(&child_id);
             let child_dropped = child_dropped.clone();
             let hold_child = hold_child.clone();
             let first_resume_error = Arc::clone(&first_resume_error);
             let second_resume_error = Arc::clone(&second_resume_error);
+            let settle_entered = settle_entered.clone();
+            let settle_release = settle_release.clone();
             let store = Arc::clone(&store);
             move |scope: Scope,
                   _batch_id: String,
@@ -3078,6 +3130,8 @@ async fn child_recovery_write_failure_sticks_for_same_id_and_lease_owner() {
                 let hold_child = hold_child.clone();
                 let first_resume_error = Arc::clone(&first_resume_error);
                 let second_resume_error = Arc::clone(&second_resume_error);
+                let settle_entered = settle_entered.clone();
+                let settle_release = settle_release.clone();
                 let store = Arc::clone(&store);
                 Box::pin(async move {
                     let _keep_hold = hold_child;
@@ -3090,19 +3144,40 @@ async fn child_recovery_write_failure_sticks_for_same_id_and_lease_owner() {
                     .await;
                     assert!(timed.is_err(), "child must be dropped mid model wait");
                     child_dropped.wait().await;
+                    settle_entered.wait().await;
                     let id = child_id.lock().unwrap().clone().expect("child id captured");
                     store.set_recovery_store_error(
                         &id,
                         Some("injected recovery write failure".to_string()),
                     );
-                    let error = spawner
-                        .resume_subagent(
-                            &scope,
-                            None,
-                            common::direct_resume(id.clone(), None),
-                        )
-                        .await
-                        .expect_err("failed recovery write must reject same-ID resume");
+                    settle_release.open();
+                    let mut first_failure = None;
+                    for _ in 0..10_000 {
+                        match spawner
+                            .resume_subagent(
+                                &scope,
+                                None,
+                                common::direct_resume(id.clone(), None),
+                            )
+                            .await
+                        {
+                            Ok(result) => {
+                                return Err(CoreError::Config(format!(
+                                    "same-ID resume unexpectedly succeeded: {:?}",
+                                    result.status
+                                )));
+                            }
+                            Err(error) if error.to_string().contains("already executing") => {
+                                tokio::task::yield_now().await;
+                            }
+                            Err(error) => {
+                                first_failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    let error = first_failure
+                        .expect("failed recovery write must reject same-ID resume");
                     *first_resume_error.lock().unwrap() = Some(error.to_string());
                     store.set_recovery_store_error(&id, None);
                     let error = spawner
@@ -3557,6 +3632,230 @@ async fn mailbox_routed_during_backpressured_spawn_event_survives_child_timeout(
             .messages
             .iter()
             .any(|message| message.content == "keep me"));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dropped_child_waiter_settles_abandonment_before_claim_release() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let child_started = Gate::new();
+        let child_dropped = Gate::new();
+        let hold_child = Gate::new();
+        let cleanup_store_entered = Gate::new();
+        let cleanup_store_release = Gate::new();
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let completion_hooks = Arc::new(AtomicUsize::new(0));
+        let store = MemoryStore::new();
+
+        let responder: Respond = Arc::new({
+            let child_id = Arc::clone(&child_id);
+            let child_started = child_started.clone();
+            let child_dropped = child_dropped.clone();
+            let hold_child = hold_child.clone();
+            let cleanup_store_entered = cleanup_store_entered.clone();
+            let cleanup_store_release = cleanup_store_release.clone();
+            let store = Arc::clone(&store);
+            move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let (agent_id, depth, _) = request_context(&scope);
+                let user = last_user(&request).to_string();
+                let last_role = request.messages.last().map(|message| message.role);
+                if depth > 0 {
+                    if user == "child task" {
+                        store.gate_recovery_store(
+                            &agent_id,
+                            cleanup_store_entered.clone(),
+                            cleanup_store_release.clone(),
+                        );
+                        let child_id = Arc::clone(&child_id);
+                        let child_started = child_started.clone();
+                        let child_dropped = child_dropped.clone();
+                        let hold_child = hold_child.clone();
+                        return Box::pin(async move {
+                            *child_id.lock().unwrap() = Some(agent_id);
+                            child_started.open();
+                            let _drop_signal = DropSignal(child_dropped);
+                            hold_child.wait().await;
+                            Ok(common::text_response("late unreachable answer"))
+                        });
+                    }
+                    return Box::pin(async move {
+                        Ok(common::text_response("resumed answer"))
+                    });
+                }
+                Box::pin(async move {
+                    Ok(if last_role == Some(Role::User) {
+                        common::tool_response(
+                            "delegate",
+                            vec![common::tool_call("settle-parent-call", "delegate", &[])],
+                        )
+                    } else {
+                        common::text_response("parent done")
+                    })
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let executor = FakeExecutor::new(Arc::new({
+            let child_started = child_started.clone();
+            let child_dropped = child_dropped.clone();
+            let cleanup_store_entered = cleanup_store_entered.clone();
+            let cleanup_store_release = cleanup_store_release.clone();
+            let child_id = Arc::clone(&child_id);
+            let completion_hooks = Arc::clone(&completion_hooks);
+            let store = Arc::clone(&store);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let child_started = child_started.clone();
+                let child_dropped = child_dropped.clone();
+                let cleanup_store_entered = cleanup_store_entered.clone();
+                let cleanup_store_release = cleanup_store_release.clone();
+                let child_id = Arc::clone(&child_id);
+                let completion_hooks = Arc::clone(&completion_hooks);
+                let store = Arc::clone(&store);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let mut child_run = Box::pin(spawner.run_subagent(
+                        &scope,
+                        None,
+                        subagent_spec("Settled Child", "child task", ContextMode::Isolated),
+                    ));
+                    tokio::select! {
+                        biased;
+                        _ = child_started.wait() => {}
+                        result = child_run.as_mut() => {
+                            let result = result?;
+                            panic!(
+                                "child completed before waiter drop: {:?}",
+                                result.status
+                            );
+                        }
+                    }
+                    // Dropping the public waiter future cancels the supervised child while its
+                    // model call is still running; abandonment settlement stays gated below.
+                    drop(child_run);
+                    cleanup_store_entered.wait().await;
+                    child_dropped.wait().await;
+
+                    let child_agent = child_id
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("child id captured before model call");
+                    let premature = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(child_agent.clone(), Some("premature")),
+                        )
+                        .await
+                        .expect_err("claim stays held until child settlement finishes");
+                    assert!(
+                        premature.to_string().contains("already executing"),
+                        "unexpected premature resume error: {premature}"
+                    );
+                    assert_eq!(
+                        completion_hooks.load(Ordering::SeqCst),
+                        0,
+                        "abandoned child must not synthesize a completion hook"
+                    );
+
+                    cleanup_store_release.open();
+                    let session_id = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)?
+                        .expect("agent context")
+                        .session_id;
+                    wait_until(|| {
+                        store
+                            .agent_recovery(&session_id, &child_agent)
+                            .and_then(|record| record.terminal_outcome)
+                            .map(|outcome| outcome.status == TurnCompletionStatus::Cancelled)
+                            .unwrap_or(false)
+                    })
+                    .await;
+
+                    let mut resumed = None;
+                    for _ in 0..10_000 {
+                        match spawner
+                            .resume_subagent(
+                                &scope,
+                                None,
+                                common::direct_resume(
+                                    child_agent.clone(),
+                                    Some("resume after settlement"),
+                                ),
+                            )
+                            .await
+                        {
+                            Ok(result) => {
+                                resumed = Some(result);
+                                break;
+                            }
+                            Err(error) if error.to_string().contains("already executing") => {
+                                tokio::task::yield_now().await;
+                            }
+                            Err(error) => {
+                                return Err(CoreError::Config(format!(
+                                    "same-ID resume failed after child settlement: {error}"
+                                )));
+                            }
+                        }
+                    }
+                    let resumed = resumed.expect("claim eventually released for resume");
+                    assert_eq!(resumed.child_agent_id, child_agent);
+                    assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+                    assert_eq!(resumed.output, "resumed answer");
+                    assert_eq!(completion_hooks.load(Ordering::SeqCst), 1);
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_AFTER_SUBAGENT_COMPLETE,
+                0,
+                {
+                    let completion_hooks = Arc::clone(&completion_hooks);
+                    move |_scope: &Scope, _payload: &mut SubagentResultHookPayload| {
+                        completion_hooks.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Ok(HookOutcome::Continue) })
+                    }
+                },
+            )
+            .unwrap();
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "settle-parent", "parent task")
+            .await;
+        let parent = Harness::next_completion(&mut completed, &TurnId::new("settle-parent")).await;
+        assert_eq!(parent.status, TurnCompletionStatus::Completed);
+        assert_eq!(parent.final_content.as_deref(), Some("parent done"));
         harness.stop().await;
     })
     .await;

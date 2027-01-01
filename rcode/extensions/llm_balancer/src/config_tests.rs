@@ -8,8 +8,8 @@ use rcode_core::{
 };
 use rcode_protocol::{
     DynamicProviderOwner, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelSpec,
-    ProviderDeclaration, ProviderOwner, ProviderRegistry, RouteRequest, SessionId,
-    ThinkingLevel,
+    ProviderDeclaration, ProviderOwner, ProviderRegistry, ProviderRouter, RoutePreference, RouteRequest, SessionId,
+    AgentId, ThinkingLevel,
 };
 use serde_json::{json, Value};
 
@@ -140,6 +140,11 @@ impl Harness {
             preferences: Vec::new(),
             excluded_members: Vec::new(),
             physical_candidates: vec![member.into()],
+            session_incarnation: self.scope.id(),
+            agent_id: AgentId::new("config-test-agent"),
+            parent_agent_id: None,
+            segment_epoch: 0,
+            native_pinned: false,
         };
         let route = self
             .registry
@@ -436,4 +441,48 @@ async fn pending_physical_removal_cannot_publish_an_effective_owner_collision() 
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     assert!(immediate.registry.get("shared").is_none());
     assert_eq!(immediate.members("shared"), vec!["node".to_string()]);
+}
+
+// Spec: BAL-API-01, BAL-ACC-01 — committed strategy hot reload without restart and rejected reload retention.
+#[tokio::test]
+async fn strategy_hot_reload_and_rejected_reload_preserve_segment_state() {
+    let ids = ["node-a", "node-b"];
+    let harness = Harness::new(document(&ids, json!({ "pool": { "members": ["node-a", "node-b"] } })), false, None).await;
+    harness.activate(vec![provider("node-a"), provider("node-b")]);
+    let balancer = harness.scope.service::<crate::scheduler::Balancer>().expect("balancer service registered");
+    let make_request = |candidates: &[&str], preferred: &str| RouteRequest {
+        session_id: SessionId::new("seg-session"),
+        logical: ModelSpec { provider: "pool".into(), model: "regular".into(), thinking_level: None },
+        preferences: vec![RoutePreference { group: "pool".into(), model: None, member: preferred.into() }],
+        excluded_members: Vec::new(),
+        physical_candidates: candidates.iter().map(|s| (*s).into()).collect(),
+        session_incarnation: harness.scope.id(), agent_id: AgentId::new("agent-1"),
+        parent_agent_id: None, segment_epoch: 0, native_pinned: false,
+    };
+    let first = balancer.resolve(&harness.scope, &make_request(&["node-a"], "node-b")).await.unwrap();
+    assert!(first.segment_scoped);
+    assert_eq!(first.physical_provider, "node-a");
+    balancer.settle(&first, Some(1));
+
+    let version = harness.scope.config().version();
+    let invalid = document(&ids, json!({ "pool": { "members": ["node-a", "node-b"], "strategy": "sticky" } }));
+    assert_rejected(harness.authority.propose_reload(&harness.scope, invalid).await.unwrap_err());
+    assert_eq!(harness.scope.config().version(), version);
+
+    let least = document(&ids, json!({ "pool": { "members": ["node-a", "node-b"], "strategy": "least_sessions" } }));
+    let outcome = harness.authority.propose_reload(&harness.scope, least).await.unwrap();
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    let warm = balancer.resolve(&harness.scope, &make_request(&["node-a", "node-b"], "node-b")).await.unwrap();
+    assert!(warm.segment_scoped, "reusable warm segment stays on segment settle commit path");
+    assert_eq!(warm.physical_provider, "node-a", "remembered segment keeps affinity over session preference on warm reload");
+    balancer.settle(&warm, Some(2));
+    assert!(!balancer.has_allocation(&SessionId::new("seg-session"), &RoutePreference { group: "pool".into(), model: None, member: "node-a".into() }));
+
+    let aware = document(&ids, json!({ "pool": { "members": ["node-a", "node-b"], "strategy": "cache_aware" } }));
+    let outcome = harness.authority.propose_reload(&harness.scope, aware).await.unwrap();
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    let back = balancer.resolve(&harness.scope, &make_request(&["node-a", "node-b"], "node-b")).await.unwrap();
+    assert!(back.segment_scoped);
+    assert_eq!(back.physical_provider, "node-a");
+    balancer.settle(&back, None);
 }

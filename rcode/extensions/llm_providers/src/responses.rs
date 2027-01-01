@@ -65,6 +65,7 @@ pub struct ResponsesProvider {
     dialect: ResponsesDialect,
     binding: NativeBinding,
     thinking_source: ThinkingSource,
+    native_tool_append: bool,
 }
 
 impl ResponsesProvider {
@@ -96,6 +97,7 @@ impl ResponsesProvider {
     ) -> CoreResult<Self> {
         let provider_id = provider_id.into();
         let thinking_source = settings.thinking_source;
+        let native_tool_append = settings.native_tool_append;
         let binding = NativeBinding::new(
             dialect.native_continuation_dialect(),
             settings.native_context_scope.clone(),
@@ -120,6 +122,7 @@ impl ResponsesProvider {
             dialect,
             binding,
             thinking_source,
+            native_tool_append,
         })
     }
 
@@ -130,12 +133,15 @@ impl ResponsesProvider {
         cache: Option<&PromptCacheContext>,
         capability: &NativeContinuationCapability,
     ) -> CoreResult<PreparedResponsesRequest> {
+        let append_capability = self.native_tool_append_capability(&req.model);
         let (mut body, continuation) = request_body(
             self.wire.provider_id(),
             self.dialect,
             req,
             stream,
             Some(capability),
+            append_capability.as_ref(),
+            self.wire.endpoint_str(),
         )?;
         let (candidate, cache_controlled) = cache.map_or((None, false), |cache| {
             apply_prompt_cache(&self.wire, self.dialect, &req.model, &mut body, cache)
@@ -144,7 +150,7 @@ impl ResponsesProvider {
             body,
             continuation,
             candidate,
-            redirect_mode: if cache_controlled {
+            redirect_mode: if cache_controlled || !req.native_tool_appends.is_empty() {
                 RedirectMode::Disabled
             } else {
                 RedirectMode::Normal
@@ -302,6 +308,32 @@ impl LlmProvider for ResponsesProvider {
         self.binding.current(&self.wire)
     }
 
+    // Spec: PROTO-API-05, LLM-API-03: additive-only OpenAI Responses opt-in mechanism.
+    fn native_tool_append_capability(
+        &self,
+        _model: &str,
+    ) -> Option<rcode_protocol::NativeToolAppendCapability> {
+        if !self.native_tool_append || self.dialect != ResponsesDialect::Openai {
+            return None;
+        }
+        Some(rcode_protocol::NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            endpoint: self.wire.endpoint_str().to_string(),
+            supports_replace: false,
+            supports_remove: false,
+        })
+    }
+
+    fn preflight_native_tool_appends(&self, request: &LlmRequest) -> bool {
+        (|| -> CoreResult<()> {
+            let credential = self.wire.resolve_dispatch()?;
+            let capability = self.binding.capability(&self.wire, &credential);
+            self.prepare_request(request, false, None, &capability)?;
+            Ok(())
+        })()
+        .is_ok()
+    }
+
     // Spec: PROTO-API-05, LLM-API-03: Responses preserves injected system messages in place
     // rather than hoisting them into instructions.
     fn positional_system_injection(&self) -> bool {
@@ -319,8 +351,10 @@ impl LlmProvider for ResponsesProvider {
         if req.provider != self.wire.provider_id() || capability.dialect != NativeContinuationDialect::OpenaiResponses {
             return Err(external("native compaction does not match the physical provider"));
         }
+        let append_capability = self.native_tool_append_capability(&req.model);
         let (mut effective, _) = request_body(
             self.wire.provider_id(), self.dialect, req, false, Some(&capability),
+            append_capability.as_ref(), self.wire.endpoint_str(),
         )?;
         apply_native_compaction(scope, self.wire.provider_id(), self.dialect, req, &capability, &credential, &mut effective)?;
         let input = effective.as_object_mut().and_then(|body| body.remove("input"))
@@ -522,7 +556,16 @@ fn request_body(
     req: &LlmRequest,
     stream: bool,
     capability: Option<&NativeContinuationCapability>,
+    append_capability: Option<&rcode_protocol::NativeToolAppendCapability>,
+    resolved_endpoint: &str,
 ) -> CoreResult<(Value, Option<ContinuationContext>)> {
+    crate::native_append::validate_ledger(
+        provider_id,
+        req,
+        append_capability,
+        dialect.native_continuation_dialect(),
+        resolved_endpoint,
+    )?;
     let input = build_input(provider_id, dialect, req, capability)?;
     let canonical_prefix_len =
         crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
@@ -686,8 +729,24 @@ fn build_input(
     let mut pending_calls: HashMap<String, ()> = HashMap::new();
     let mut seen_call_ids = HashSet::new();
     let mut tool_images = Vec::new();
+    let appends = &req.native_tool_appends;
+    let mut append_cursor = 0usize;
 
     for (message_index, message) in req.messages.iter().enumerate() {
+        while append_cursor < appends.len() && appends[append_cursor].before_message == message_index {
+            if !tool_images.is_empty() {
+                input.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
+            }
+            if !pending_calls.is_empty() {
+                return Err(external(format!(
+                    "{provider_id} native tool append boundary splits a tool-call/output pair"
+                )));
+            }
+            input.push(crate::native_append::openai_additional_tools_item(
+                &appends[append_cursor],
+            ));
+            append_cursor += 1;
+        }
         if message.role != Role::Tool && !tool_images.is_empty() {
             input.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
         }
@@ -814,6 +873,12 @@ fn build_input(
         return Err(external(format!(
             "{provider_id} received assistant tool calls without matching tool results"
         )));
+    }
+    while append_cursor < appends.len() {
+        input.push(crate::native_append::openai_additional_tools_item(
+            &appends[append_cursor],
+        ));
+        append_cursor += 1;
     }
     Ok(input)
 }
@@ -1583,6 +1648,7 @@ fn test_dispatch_credential(provider_id: &str) -> DispatchCredential {
         provider_id.to_string(),
         ProviderSettings {
             base_url: "https://example.test/v1".to_string(),
+            native_tool_append: false,
             ..ProviderSettings::default()
         },
         &["responses"],
@@ -3252,6 +3318,7 @@ mod prompt_cache_tests {
             api_key: Some(crate::config::ApiKeySource::Secret(
                 secrecy::SecretString::from("responses-cache-test-key".to_string()),
             )),
+            native_tool_append: false,
             ..ProviderSettings::default()
         };
         let cache = explicit_writes.map(|explicit_writes| PromptCacheConfig {
@@ -3284,6 +3351,7 @@ mod prompt_cache_tests {
             )
             .expect("build test native binding"),
             thinking_source: crate::ThinkingSource::LiveFirst,
+            native_tool_append: false,
         }
     }
 
@@ -3308,6 +3376,7 @@ mod prompt_cache_tests {
             max_retries: Some(0),
             thinking_level: None,
             extra: Map::new(),
+            native_tool_appends: Vec::new(),
         }
     }
     #[test]
@@ -4361,6 +4430,7 @@ mod model_listing_tests {
                     ))),
                     default_timeout_ms: Some(1_000),
                     default_max_retries: Some(0),
+                    native_tool_append: false,
                     ..ProviderSettings::default()
                 },
                 dialect,
@@ -4395,3 +4465,187 @@ mod model_listing_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod native_tool_append_tests {
+    use super::*;
+    use crate::config::ThinkingSource;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{NativeToolAppend, ToolDefinition};
+
+    fn tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: format!("{name} description"),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn append(before_message: usize, add: &[&str], remove: &[&str]) -> NativeToolAppend {
+        NativeToolAppend {
+            before_message,
+            add: add.iter().map(|name| tool(name)).collect(),
+            remove: remove.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    fn provider(base_url: &str, dialect: ResponsesDialect, opted_in: bool) -> ResponsesProvider {
+        let settings = ProviderSettings {
+            base_url: base_url.to_string(),
+            thinking_source: ThinkingSource::LiveFirst,
+            native_tool_append: opted_in,
+            native_context_scope: Some("responses-append-scope".to_string()),
+            ..ProviderSettings::default()
+        };
+        ResponsesProvider::new("openai", settings, dialect, Arc::new(crate::config::SystemEnv))
+            .expect("build Responses provider")
+    }
+
+    fn fixture_request() -> LlmRequest {
+        let call = ToolCallRequest {
+            id: "c1".to_string(),
+            name: "base_tool".to_string(),
+            arguments: Map::new(),
+        };
+        let result = rcode_protocol::ToolCallResult {
+            call_id: "c1".to_string(),
+            name: "base_tool".to_string(),
+            output: "done".to_string(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        };
+        LlmRequest {
+            provider: "openai".to_string(),
+            model: "future-arbitrary-model".to_string(),
+            system_prompt: Some("instructions".to_string()),
+            messages: vec![
+                DialogMessage::user("start", 1),
+                DialogMessage::assistant("", vec![call], 2),
+                DialogMessage::tool_result(&result, 3),
+                DialogMessage::user("continue", 4),
+            ],
+            tools: vec![tool("base_tool")],
+            native_tool_appends: vec![append(3, &["mcp_tool"], &[])],
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: Map::new(),
+        }
+    }
+
+    // Spec: LLM-ACC-19(b), LLM-ACC-19(d)
+    #[test]
+    fn openai_additional_tools_placement_and_replay() {
+        let opted = provider("http://127.0.0.1:18091/custom", ResponsesDialect::Openai, true);
+        for model in ["", "unknown-future-model"] {
+            let cap = opted.native_tool_append_capability(model).expect("Some capability");
+            assert_eq!(cap.dialect, NativeContinuationDialect::OpenaiResponses);
+            assert_eq!(cap.endpoint, opted.wire.endpoint_str());
+            assert!(!cap.supports_replace && !cap.supports_remove);
+        }
+
+        let req = fixture_request();
+        let cap = opted.native_tool_append_capability(&req.model);
+        let (body, _) = request_body(
+            "openai",
+            ResponsesDialect::Openai,
+            &req,
+            false,
+            None,
+            cap.as_ref(),
+            opted.wire.endpoint_str(),
+        )
+        .expect("valid OpenAI append body");
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let input = body["input"].as_array().unwrap();
+        let append_pos = input
+            .iter()
+            .position(|item| item["type"] == json!("additional_tools"))
+            .expect("additional_tools item");
+        assert_eq!(input[append_pos]["role"], json!("developer"));
+        assert_eq!(input[append_pos - 1]["type"], json!("function_call_output"));
+        assert_eq!(input[append_pos + 1]["role"], json!("user"));
+        assert_eq!(input[append_pos]["tools"][0]["type"], json!("function"));
+        assert_eq!(input[append_pos]["tools"][0]["name"], json!("mcp_tool"));
+        assert_eq!(input[append_pos]["tools"][0]["strict"], json!(false));
+        assert!(opted.preflight_native_tool_appends(&req));
+
+        // Historical entries stay at unchanged relative positions when later entries append.
+        let mut two_entries = req.clone();
+        two_entries.messages.push(DialogMessage::assistant("later", Vec::new(), 5));
+        two_entries.messages.push(DialogMessage::user("again", 6));
+        two_entries.native_tool_appends.push(append(5, &["mcp_second"], &[]));
+        assert!(opted.preflight_native_tool_appends(&two_entries));
+        let (body2, _) = request_body(
+            "openai",
+            ResponsesDialect::Openai,
+            &two_entries,
+            false,
+            None,
+            cap.as_ref(),
+            opted.wire.endpoint_str(),
+        )
+        .unwrap();
+        let input2 = body2["input"].as_array().unwrap();
+        let positions: Vec<usize> = input2
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["type"] == json!("additional_tools"))
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0], append_pos);
+        assert!(positions[1] > positions[0]);
+        assert_eq!(input2[positions[1] + 1]["role"], json!("user"));
+    }
+
+    // Spec: LLM-ACC-19(e): additive-only flags, unsupported dialects and local fail-closed checks.
+    #[tokio::test]
+    async fn openai_and_deepseek_fail_closed_append_rejection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = fixture_request();
+
+        let non_opted = provider(&base_url, ResponsesDialect::Openai, false);
+        assert!(non_opted.native_tool_append_capability(&req.model).is_none());
+        assert!(!non_opted.preflight_native_tool_appends(&req));
+        assert!(non_opted.complete(&scope, &req).await.is_err());
+        assert!(non_opted.stream(&scope, &req).await.is_err());
+
+        // deepseek_responses dialect never exposes capability even if settings flag were set.
+        let deepseek = provider(&base_url, ResponsesDialect::Deepseek, true);
+        assert!(deepseek.native_tool_append_capability(&req.model).is_none());
+        assert!(!deepseek.preflight_native_tool_appends(&req));
+        assert!(deepseek.complete(&scope, &req).await.is_err());
+        assert!(deepseek.stream(&scope, &req).await.is_err());
+
+        let opted = provider(&base_url, ResponsesDialect::Openai, true);
+        let mut removal = req.clone();
+        removal.native_tool_appends = vec![append(3, &[], &["base_tool"])];
+        assert!(!opted.preflight_native_tool_appends(&removal));
+        assert!(opted.complete(&scope, &removal).await.is_err());
+
+        let mut replacement = req.clone();
+        replacement.native_tool_appends = vec![append(3, &["dup"], &[]), append(4, &["dup"], &[])];
+        assert!(!opted.preflight_native_tool_appends(&replacement));
+
+        let mut compacted = req.clone();
+        compacted.extra.insert(NATIVE_COMPACTION_KEY.to_string(), json!({}));
+        assert!(!opted.preflight_native_tool_appends(&compacted));
+
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero HTTP connections, got {other:?}"),
+        }
+    }
+}
+

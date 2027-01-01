@@ -1243,6 +1243,7 @@ mod tests {
             max_retries: None,
             thinking_level: None,
             extra: serde_json::Map::new(),
+            native_tool_appends: Vec::new(),
         };
         let scope = Scope::new_root(ConfigDocument::new());
         let cache = PromptCacheContext::new(Vec::new(), [7; 32]);

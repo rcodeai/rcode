@@ -562,7 +562,7 @@ impl SessionHandle {
     }
 
     /// Whether the worker still accepts new turns or autonomous wake dispatches.
-    fn is_accepting_turns(&self) -> bool {
+    pub(crate) fn is_accepting_turns(&self) -> bool {
         lock_or_recover(&self.activity).accepting_turns
     }
 
@@ -3785,6 +3785,14 @@ impl RuntimeCore {
         // Session Scope: session metadata + collaborative artifacts (`CTR-API-03`).
         let scope = self.root.fork();
         scope.set_local(&keys::SESSION_META, meta.clone());
+        // Spec: AGT-API-01, PROTO-API-04: process-local handle on the exact live Session Scope
+        // only, missing-only so live re-attach never resets selections and cold re-attach is empty.
+        if matches!(scope.get_local(&keys::NATIVE_TOOL_SELECTIONS), Ok(None)) {
+            scope.set_local(
+                &keys::NATIVE_TOOL_SELECTIONS,
+                rcode_protocol::NativeToolSelections::new(session_id.clone()),
+            );
+        }
         let artifacts = restored
             .map(|state| ArtifactStore::from_snapshot(&state.artifacts))
             .unwrap_or_default();
@@ -7399,6 +7407,7 @@ mod tests {
             preference: rcode_protocol::RoutePreference { group: "pool".into(), model: None, member: member.into() },
             reservation: token,
             effective_window: None,
+            segment_scoped: false,
         }
     }
 
@@ -7568,6 +7577,132 @@ mod tests {
         assert_eq!(*lock_or_recover(&router.settlements), vec![(3, Some(2)), (2, Some(3))]);
         runtime.set_worker_turn_lease(&handle, &turn, None);
         lease.release().await.unwrap();
+    }
+
+    struct NoopLoadGuard;
+    impl rcode_protocol::RouteLoadGuard for NoopLoadGuard {}
+
+    async fn quick<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(5), future)
+            .await
+            .expect("route test wait exceeded 5s")
+    }
+
+    struct PermitRouter {
+        events: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl rcode_protocol::ProviderRouter for PermitRouter {
+        async fn resolve(&self, _: &Scope, _: &rcode_protocol::RouteRequest) -> CoreResult<rcode_protocol::RouteSelection> { Err(CoreError::Cancelled) }
+        fn feedback(&self, _: &rcode_protocol::RouteSelection, _: &rcode_protocol::ProviderFailure, _: Option<&str>) -> rcode_protocol::RouteFeedback { rcode_protocol::RouteFeedback::OrdinaryRetry }
+        fn settle(&self, _: &rcode_protocol::RouteSelection, revision: Option<u64>) {
+            lock_or_recover(&self.events).push(format!("settle:{revision:?}"));
+        }
+        fn retain_load(&self, _: &rcode_protocol::RouteSelection, scope: rcode_protocol::RouteLoadScope) -> Option<Arc<dyn rcode_protocol::RouteLoadGuard>> {
+            lock_or_recover(&self.events).push(format!("retain:{scope:?}"));
+            Some(Arc::new(NoopLoadGuard))
+        }
+        fn project_catalog(&self, _: &str, _: &rcode_protocol::ModelCatalogSnapshot) -> Option<rcode_protocol::ProviderModelCatalog> { None }
+        fn catalog_members(&self, _: &str) -> Vec<String> { Vec::new() }
+    }
+
+    // Spec: AGT-API-04, PROTO-API-05, BAL-API-03
+    #[tokio::test]
+    async fn segment_epochs_are_per_agent_and_safe_cutover_checks_current_epoch() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let id = SessionId::new("segment-epoch-permit");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let (handle, _) = runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
+        let root_agent = AgentId::new("root-agent");
+        let child_agent = AgentId::new("child-agent");
+        let logical_a = ModelSpec { provider: "pool".into(), model: "a".into(), thinking_level: None };
+        let logical_b = ModelSpec { provider: "pool".into(), model: "b".into(), thinking_level: None };
+        assert_eq!(quick(handle.segment_epoch_for(&root_agent, &logical_a, true)).await.unwrap(), 0);
+        assert_eq!(quick(handle.segment_epoch_for(&child_agent, &logical_a, true)).await.unwrap(), 0);
+        assert_eq!(quick(handle.advance_segment_epoch(&root_agent)).await.unwrap(), 1);
+        assert_eq!(quick(handle.segment_epoch_for(&root_agent, &logical_a, true)).await.unwrap(), 1);
+        assert_eq!(quick(handle.segment_epoch_for(&child_agent, &logical_a, true)).await.unwrap(), 0);
+        assert_eq!(quick(handle.segment_epoch_for(&root_agent, &logical_b, true)).await.unwrap(), 2);
+        assert_eq!(quick(handle.segment_epoch_for(&root_agent, &logical_b, true)).await.unwrap(), 2);
+
+        let router = Arc::new(PermitRouter { events: Mutex::new(Vec::new()) });
+        let router_dyn: Arc<dyn rcode_protocol::ProviderRouter> = router.clone();
+        let mut selection = route_selection("one", 41);
+        selection.segment_scoped = true;
+        let (attempt, segment, committed) = quick(handle.adopt_segment_route(&root_agent, 2, &router_dyn, &selection)).await;
+        assert!(committed && attempt.is_some() && segment.is_some());
+        assert_eq!(*lock_or_recover(&router.events), vec!["retain:Attempt", "settle:Some(1)", "retain:Segment"]);
+        // Stale epoch is fenced without taking an Attempt guard or committing affinity.
+        let (attempt, segment, committed) = quick(handle.adopt_segment_route(&root_agent, 1, &router_dyn, &selection)).await;
+        assert!(!committed && attempt.is_none() && segment.is_none());
+        assert_eq!(lock_or_recover(&router.events).last().map(String::as_str), Some("settle:None"));
+    }
+
+    // Spec: AGT-API-04, PROTO-API-05 — dropped/abandoned iteration never persists tentative CAS.
+    #[tokio::test]
+    async fn fenced_cas_restores_in_flight_tentative_write_on_abandonment() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        root.register_service::<dyn SessionStore>(store.clone()).unwrap();
+        let id = SessionId::new("fenced-cas-abandon");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        quick(store.create_session(meta.clone())).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta.clone(), store.clone(), &AgentRuntimeConfig::default(), None);
+        let inner_lease = quick(store.lease_session(&id)).await.unwrap();
+        let wrapped = Arc::new(PausedRouteLease { inner: inner_lease, meta: Mutex::new(meta), entered: tokio::sync::Notify::new(), proceed: tokio::sync::Notify::new() });
+        let lease: Arc<dyn SessionLease> = wrapped.clone();
+        let turn = TurnId::new("turn");
+        runtime.prepare_worker_turn(&handle, &turn);
+        runtime.set_worker_turn_lease(&handle, &turn, Some(lease.clone()));
+        let router = Arc::new(RouteTestRouter { settlements: Mutex::new(Vec::new()), notified: tokio::sync::Notify::new() });
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let future = handle.commit_route_preference_fenced(
+            lease, None, route_selection("one", 9), router.clone(), abandoned.clone(), handle.scope.clone(),
+        );
+        let task = tokio::spawn(future);
+        quick(wrapped.entered.notified()).await;
+        abandoned.store(true, Ordering::Release);
+        wrapped.proceed.notify_one();
+        let outcome: CoreResult<bool> = quick(task).await.expect("commit task join");
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert_eq!(*lock_or_recover(&router.settlements), vec![(9, None)]);
+        assert!(rcode_protocol::route_preferences(&lock_or_recover(&wrapped.meta)).unwrap().is_empty());
+        // Participant release leaves the base worker lease (participants == 1); release it before store reads.
+        runtime.set_worker_turn_lease(&handle, &turn, None);
+        quick(wrapped.inner.release()).await.unwrap();
+        let stored = quick(store.load_session(&id)).await.unwrap();
+        assert!(rcode_protocol::route_preferences(&stored).unwrap().is_empty());
+    }
+
+    // Spec: AGT-API-04, PROTO-API-05 — CAS loser settles None without clobbering winning preference.
+    #[tokio::test]
+    async fn fenced_cas_conflict_preserves_winner_and_settles_without_commit() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let id = SessionId::new("fenced-cas-loser");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        quick(store.create_session(meta.clone())).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default(), None);
+        let lease = quick(store.lease_session(&id)).await.unwrap();
+        let turn = TurnId::new("turn");
+        runtime.prepare_worker_turn(&handle, &turn);
+        runtime.set_worker_turn_lease(&handle, &turn, Some(lease.clone()));
+        let winner = rcode_protocol::RoutePreference { group: "pool".into(), model: None, member: "winner".into() };
+        assert!(quick(handle.test_patch_route(lease.as_ref(), None, winner.clone())).await.unwrap());
+        let router = Arc::new(RouteTestRouter { settlements: Mutex::new(Vec::new()), notified: tokio::sync::Notify::new() });
+        let committed = quick(handle.commit_route_preference_fenced(
+            lease.clone(), None, route_selection("loser", 11), router.clone(),
+            Arc::new(AtomicBool::new(false)), handle.scope.clone(),
+        )).await.unwrap();
+        assert!(!committed);
+        assert_eq!(*lock_or_recover(&router.settlements), vec![(11, None)]);
+        assert_eq!(quick(handle.route_preferences(lease.clone())).await.unwrap(), vec![winner]);
+        runtime.set_worker_turn_lease(&handle, &turn, None);
+        quick(lease.release()).await.unwrap();
     }
 
     fn queued_test_job(

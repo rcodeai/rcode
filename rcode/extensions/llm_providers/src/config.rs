@@ -201,6 +201,9 @@ pub struct ProviderEntryConfig {
     /// Automatic model discovery override; `None` defers to provider eligibility policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_discover: Option<bool>,
+    /// Explicit per-provider opt-in to native tool append wire mechanisms; default off.
+    #[serde(default)]
+    pub native_tool_append: bool,
     /// Public-safe model metadata supplied manually; an empty list is the default.
     #[serde(default)]
     pub models: Vec<rcode_protocol::ProviderModelInfo>,
@@ -236,6 +239,7 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("api_key_env", &self.api_key_env)
             .field("chat_protocol", &self.chat_protocol)
             .field("thinking_source", &self.thinking_source)
+            .field("native_tool_append", &self.native_tool_append)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
@@ -301,6 +305,8 @@ pub struct ProviderSettings {
     pub chat_protocol: Option<String>,
     /// Resolved OpenAI Responses readable-thinking source policy.
     pub thinking_source: ThinkingSource,
+    /// Explicit per-entry native tool append mechanism opt-in; defaults to off.
+    pub native_tool_append: bool,
     /// Optional nonsecret identity scope; intentionally omitted from `Debug` output.
     pub native_context_scope: Option<String>,
     pub api_key: Option<ApiKeySource>,
@@ -318,6 +324,7 @@ impl fmt::Debug for ProviderSettings {
             .field("base_url", &redacted_url(&self.base_url))
             .field("chat_protocol", &self.chat_protocol)
             .field("thinking_source", &self.thinking_source)
+            .field("native_tool_append", &self.native_tool_append)
             .field("api_key", &self.api_key)
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
@@ -469,6 +476,13 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), ConfigD
                 "thinking_source",
                 "kind_restricted",
                 "use thinking_source only with kind \"openai\" or remove it",
+            ));
+        }
+        if entry.native_tool_append && !matches!(kind, "anthropic" | "openai") {
+            return Err(diagnostic(
+                "native_tool_append",
+                "kind_restricted",
+                "enable native_tool_append only with kind \"anthropic\" or \"openai\"",
             ));
         }
         if entry.chat_protocol.is_some() && !descriptor.supports_chat_protocol() {
@@ -844,6 +858,25 @@ fn diagnose_provider_entry(entry: &Value) -> Option<ConfigDiagnostic> {
         if let Some(error) = diagnose_prompt_cache(value) {
             return Some(error);
         }
+    }
+    if let Some(error) = diagnose_bool_field(
+        entry,
+        "native_tool_append",
+        "use true or false for native_tool_append",
+    ) {
+        return Some(error);
+    }
+    if entry.get("native_tool_append") == Some(&Value::Bool(true))
+        && !matches!(
+            entry.get("kind").and_then(Value::as_str),
+            Some("anthropic" | "openai")
+        )
+    {
+        return Some(diagnostic(
+            "native_tool_append",
+            "kind_restricted",
+            "enable native_tool_append only with kind \"anthropic\" or \"openai\"",
+        ));
     }
     if let Some(error) = diagnose_bool_field(
         entry,

@@ -168,6 +168,7 @@ mod tests {
             system_prompt: Some("base".to_string()),
             messages,
             tools: Vec::new(),
+            native_tool_appends: Vec::new(),
             temperature: None,
             max_tokens: None,
             timeout_ms: None,

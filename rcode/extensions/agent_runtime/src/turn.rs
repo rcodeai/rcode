@@ -35,7 +35,7 @@ use rcode_protocol::{
     NativeContinuationDialect, OperationId, OperationSource, ProviderContinuation,
     ProviderRegistry, Role, SessionId, SessionLease, SessionMeta, SessionModelConfig, ThinkingDisplay,
     InvocationFailureFeedback, InvocationRetryPolicy, ProviderAdmission, ProviderFailure,
-    RouteFeedback,
+    RouteFeedback, RouteLoadGuard, RouteSelection,
     TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext, TokenUsage, ToolCallRequest,
     ToolCallResult, ToolExecutor, ToolOverlay, ToolPresentationHandle, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
@@ -227,10 +227,12 @@ struct LlmSuccess {
     cache_candidate: Option<ProviderCacheCandidate>,
     effective_window: Option<u64>,
     prompt_binding: crate::volatile::AcceptedPromptBinding,
+    routed: Option<(Arc<dyn rcode_protocol::ProviderRouter>, RouteSelection)>,
 }
 
 enum ToolFailure {
     Cancelled,
+    Timeout,
     Error(CoreError),
 }
 
@@ -251,6 +253,7 @@ struct ProviderAttempt {
     cache_candidate: Option<ProviderCacheCandidate>,
     effective_window: Option<u64>,
     prompt_binding: crate::volatile::AcceptedPromptBinding,
+    routed: Option<(Arc<dyn rcode_protocol::ProviderRouter>, RouteSelection)>,
 }
 
 struct PinnedNativeProvider {
@@ -261,6 +264,7 @@ struct PinnedNativeProvider {
     logical: ModelSpec,
     admission: Option<Arc<ProviderAdmission>>,
     effective_window: Option<u64>,
+    routed: Option<(Arc<dyn rcode_protocol::ProviderRouter>, RouteSelection)>,
 }
 
 struct ResumedNativeDispatch {
@@ -727,6 +731,362 @@ fn projected_provider_request(
     crate::volatile::projected_provider_request(provider, canonical, tail)
 }
 
+/// Canonical message count excluding trailing trusted `VOLATILE_TAIL_KEY` notices (`PROTO-API-05`).
+fn canonical_message_count(messages: &[DialogMessage]) -> usize {
+    let mut end = messages.len();
+    while end > 0
+        && messages[end - 1]
+            .extra
+            .get(rcode_protocol::VOLATILE_TAIL_KEY)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        end -= 1;
+    }
+    end
+}
+
+/// Active ledger definitions keyed by name, paired with the exact accepted declaration version.
+/// Entries lacking recorded provenance are never admitted by definition/schema equality alone.
+fn fold_ledger_active_provenance(
+    ledger: &[rcode_protocol::NativeToolAppend],
+    provenance: &[Vec<(String, u64)>],
+) -> std::collections::BTreeMap<String, (u64, rcode_protocol::ToolDefinition)> {
+    let mut active = std::collections::BTreeMap::new();
+    for (index, entry) in ledger.iter().enumerate() {
+        let entry_provenance = provenance.get(index);
+        for definition in &entry.add {
+            let version = entry_provenance.and_then(|items| {
+                items
+                    .iter()
+                    .find(|(name, _)| name == &definition.name)
+                    .map(|(_, version)| *version)
+            });
+            match version {
+                Some(version) => {
+                    active.insert(definition.name.clone(), (version, definition.clone()));
+                }
+                None => {
+                    active.remove(&definition.name);
+                }
+            }
+        }
+        for name in &entry.remove {
+            active.remove(name);
+        }
+    }
+    active
+}
+
+fn ledger_admits_selection(
+    selection: &rcode_protocol::NativeToolSelection,
+    epoch: &rcode_protocol::ToolCacheEpoch,
+    active_prior: &std::collections::BTreeMap<String, (u64, rcode_protocol::ToolDefinition)>,
+) -> bool {
+    !epoch.contains_name(selection.name())
+        && active_prior.get(selection.name()).is_some_and(|(version, definition)| {
+            *version == selection.version() && definition == selection.definition()
+        })
+}
+
+/// Whether a supported same-lineage append delta can legally place this selection on the current
+/// dispatch (before considering append preflight). Replacement of an active or previously
+/// introduced name requires `supports_replace`, even when the wire definition is byte-identical.
+fn append_plan_places_selection(
+    selection: &rcode_protocol::NativeToolSelection,
+    epoch: &rcode_protocol::ToolCacheEpoch,
+    active_prior: &std::collections::BTreeMap<String, (u64, rcode_protocol::ToolDefinition)>,
+    prior_added: &HashSet<String>,
+    base_tools: &[rcode_protocol::ToolDefinition],
+    cap: Option<&rcode_protocol::NativeToolAppendCapability>,
+) -> bool {
+    let Some(cap) = cap else {
+        return false;
+    };
+    if epoch.contains_name(selection.name())
+        || base_tools
+            .iter()
+            .any(|definition| definition.name == selection.name())
+    {
+        return false;
+    }
+    if let Some((version, definition)) = active_prior.get(selection.name()) {
+        if *version == selection.version() && definition == selection.definition() {
+            return true;
+        }
+        return cap.supports_replace;
+    }
+    if prior_added.contains(selection.name()) {
+        return cap.supports_replace;
+    }
+    true
+}
+
+/// Whether a projection transition may reset the retained ledger as a verified cold lineage
+/// reset. False means some retained native continuation envelope (or the projection's native
+/// compaction layer) still depends on the old ledger, so it must be retained verbatim or the
+/// projection declined.
+fn projection_ledger_reset_safe(
+    projection: &rcode_protocol::ContextProjection,
+    request: &LlmRequest,
+    authoritative_messages: &[DialogMessage],
+    native_history: &[NativeHistoryEntry],
+    prior_ledger: &[rcode_protocol::NativeToolAppend],
+    provider: &dyn LlmProvider,
+    capability: Option<&NativeContinuationCapability>,
+) -> bool {
+    if prior_ledger.is_empty() {
+        return true;
+    }
+    for entry in native_history {
+        let Some(authoritative) = authoritative_messages.get(entry.index) else {
+            continue;
+        };
+        let Ok(effective_index) = effective_message_index(authoritative, &projection.messages) else {
+            return false;
+        };
+        let Some(effective_index) = effective_index else {
+            continue;
+        };
+        let previous_index = effective_message_index(authoritative, &request.messages)
+            .ok()
+            .flatten();
+        if prior_ledger.iter().any(|item| {
+            item.before_message <= effective_index
+                || previous_index.is_some_and(|index| item.before_message <= index)
+        }) {
+            return false;
+        }
+    }
+    if let Some(native) = projection.native.as_ref() {
+        let mut probe = request.clone();
+        probe.messages = projection.messages.clone();
+        probe.native_tool_appends.clear();
+        probe.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY);
+        if attach_compaction(&mut probe, native, provider, capability).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Proposed ledger delta from the currently admitted native set to target native selections:
+/// `add` for new/replacement definitions (replacement only when `supports_replace`), and
+/// `remove` ONLY for active prior-ledger names that leave the target when `supports_remove`
+/// (`AGT-API-11`, `PROTO-API-05`). Unsupported swaps/removals are deferred (never emitted).
+struct NativeAppendDeltaPlan {
+    add: Vec<rcode_protocol::ToolDefinition>,
+    provenance: Vec<(String, u64)>,
+    remove: Vec<String>,
+}
+
+fn plan_native_append_delta(
+    eligible: &[rcode_protocol::NativeToolSelection],
+    mode_of: &dyn Fn(&str) -> rcode_protocol::DeferredToolMode,
+    epoch: &rcode_protocol::ToolCacheEpoch,
+    cold_placed: &[rcode_protocol::NativeToolSelection],
+    base_tools: &[rcode_protocol::ToolDefinition],
+    prior_ledger: &[rcode_protocol::NativeToolAppend],
+    prior_ledger_provenance: &[Vec<(String, u64)>],
+    prior_projected_native: &[(String, u64, rcode_protocol::ToolDefinition)],
+    cap: Option<&rcode_protocol::NativeToolAppendCapability>,
+) -> NativeAppendDeltaPlan {
+    let active_prior = fold_ledger_active_provenance(prior_ledger, prior_ledger_provenance);
+    let prior_added: std::collections::HashSet<&str> = prior_ledger
+        .iter()
+        .flat_map(|entry| entry.add.iter().map(|definition| definition.name.as_str()))
+        .collect();
+    let base_names: std::collections::HashSet<&str> = base_tools
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    let supports_replace = cap.is_some_and(|cap| cap.supports_replace);
+    let supports_remove = cap.is_some_and(|cap| cap.supports_remove);
+
+    let mut target: std::collections::BTreeMap<&str, &rcode_protocol::NativeToolSelection> =
+        std::collections::BTreeMap::new();
+    for selection in eligible {
+        let name = selection.name();
+        if mode_of(name) == rcode_protocol::DeferredToolMode::Dynamic
+            || cold_placed.iter().any(|placed| placed.name() == name)
+            || epoch.contains_name(name)
+            || base_names.contains(name)
+        {
+            continue;
+        }
+        target.insert(name, selection);
+    }
+
+    let mut add = Vec::new();
+    let mut provenance = Vec::new();
+    let mut remove = Vec::new();
+    let mut add_names = std::collections::HashSet::new();
+    if cap.is_some() {
+        for (name, selection) in &target {
+            let definition = selection.definition();
+            if active_prior
+                .get(*name)
+                .is_some_and(|(version, active_definition)| {
+                    *version == selection.version() && active_definition == definition
+                })
+            {
+                continue;
+            }
+            if prior_added.contains(*name) && !supports_replace {
+                continue;
+            }
+            add.push(definition.clone());
+            provenance.push((name.to_string(), selection.version()));
+            add_names.insert(name.to_string());
+        }
+        for (name, (active_version, active_definition)) in &active_prior {
+            if base_names.contains(name.as_str()) || add_names.contains(name) {
+                continue;
+            }
+            let retained = target.get(name.as_str()).is_some_and(|selection| {
+                selection.version() == *active_version
+                    && selection.definition() == active_definition
+            });
+            if retained {
+                continue;
+            }
+            let replaced_in_add = add_names.contains(name);
+            if replaced_in_add {
+                continue;
+            }
+            if supports_remove {
+                remove.push(name.clone());
+            }
+        }
+        // Previously projected cold-epoch selections are never in the ledger; their revocation
+        // or definition change emits a supported remove for the still base-admitted name.
+        if supports_remove {
+            for (name, _version, _definition) in prior_projected_native {
+                if add_names.contains(name) || remove.contains(name) {
+                    continue;
+                }
+                if !base_tools.iter().any(|tool| tool.name == *name) {
+                    continue;
+                }
+                if cold_placed
+                    .iter()
+                    .any(|selection| selection.name() == name.as_str())
+                {
+                    continue;
+                }
+                remove.push(name.clone());
+            }
+        }
+    }
+    add.sort_by(|left, right| left.name.cmp(&right.name));
+    provenance.sort_by(|left, right| left.0.cmp(&right.0));
+    remove.sort();
+    remove.dedup();
+    NativeAppendDeltaPlan {
+        add,
+        provenance,
+        remove,
+    }
+}
+
+/// Builds exact accepted `P` only from `E_live` triples placed in this candidate's cold epoch
+/// or active cumulative append ledger, excluding `Dynamic` and superseded selections (`AGT-API-11`).
+fn build_projected_native_set(
+    eligible: &[rcode_protocol::NativeToolSelection],
+    policy: Option<&dyn rcode_protocol::DeferredToolPresentationPolicy>,
+    epoch: &rcode_protocol::ToolCacheEpoch,
+    cold_placed: &[rcode_protocol::NativeToolSelection],
+    ledger: &[rcode_protocol::NativeToolAppend],
+    ledger_provenance: &[Vec<(String, u64)>],
+) -> CoreResult<rcode_protocol::ProjectedNativeToolSet> {
+    let active = fold_ledger_active_provenance(ledger, ledger_provenance);
+    let mut projected = std::collections::BTreeMap::new();
+    for selection in eligible {
+        let mode = policy
+            .map_or(rcode_protocol::DeferredToolMode::Auto, |policy| {
+                policy.tool_mode(selection.name())
+            });
+        if mode == rcode_protocol::DeferredToolMode::Dynamic {
+            continue;
+        }
+        let in_cold = cold_placed.iter().any(|placed| {
+            placed.name() == selection.name()
+                && placed.version() == selection.version()
+                && placed.definition() == selection.definition()
+        });
+        let in_ledger = !epoch.contains_name(selection.name())
+            && active.get(selection.name()).is_some_and(|(version, definition)| {
+                *version == selection.version() && definition == selection.definition()
+            });
+        if in_cold || in_ledger {
+            projected.insert(selection.name().to_string(), selection.clone());
+        }
+    }
+    rcode_protocol::ProjectedNativeToolSet::new(projected.into_values().collect())
+}
+
+/// Unified nonempty-ledger capability/dialect guard plus adapter preflight on the exact final
+/// outgoing request (`AGT-API-11`, `PROTO-API-05`).
+fn native_append_preflight_passes(
+    provider: &dyn LlmProvider,
+    request: &LlmRequest,
+    target_dialect: Option<NativeContinuationDialect>,
+) -> bool {
+    (request.native_tool_appends.is_empty()
+        || provider
+            .native_tool_append_capability(&request.model)
+            .is_some_and(|cap| Some(cap.dialect) == target_dialect))
+        && provider.preflight_native_tool_appends(request)
+}
+
+/// Spec: PROTO-API-05, AGT-API-11: continuation preimages are compared ONLY at retained/bound
+/// original envelope boundaries and retained ledger boundaries, never every `0..=N` boundary.
+fn original_boundary_preimages_preserved(
+    before: &LlmRequest,
+    after: &LlmRequest,
+    authoritative: &[DialogMessage],
+    continuations: &[NativeHistoryEntry],
+    provider: &dyn LlmProvider,
+    capability: Option<&NativeContinuationCapability>,
+) -> bool {
+    let mut boundaries = std::collections::BTreeSet::new();
+    for entry in continuations {
+        if !native_identity_matches(&entry.continuation, provider, before, capability) {
+            continue;
+        }
+        if let Some(message) = authoritative.get(entry.index) {
+            match effective_message_index(message, &before.messages) {
+                Ok(Some(index)) => {
+                    boundaries.insert(index);
+                }
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    for item in &before.native_tool_appends {
+        boundaries.insert(item.before_message);
+    }
+    let after_canonical = canonical_message_count(&after.messages);
+    for boundary in boundaries {
+        if boundary > after_canonical {
+            return false;
+        }
+        let (Ok(before_prefix), Ok(after_prefix), Ok(before_replay), Ok(after_replay)) = (
+            rcode_protocol::native_continuation_prefix_bytes(before, boundary),
+            rcode_protocol::native_continuation_prefix_bytes(after, boundary),
+            rcode_protocol::native_continuation_replay_prefix_bytes(before, boundary),
+            rcode_protocol::native_continuation_replay_prefix_bytes(after, boundary),
+        ) else {
+            return false;
+        };
+        if before_prefix != after_prefix || before_replay != after_replay {
+            return false;
+        }
+    }
+    true
+}
+
 
 fn native_identity_matches(
     continuation: &ProviderContinuation,
@@ -1144,6 +1504,7 @@ fn pin_active_native_provider(
         },
         admission: None,
         effective_window: None,
+        routed: None,
     })
 }
 
@@ -2680,6 +3041,7 @@ impl RuntimeCore {
         let mut total_usage = TokenUsage::default();
         let mut last_content: Option<String> = None;
         let mut pinned_provider: Option<PinnedNativeProvider> = None;
+        let mut projection_native_pin: Option<(String, String)> = None;
         let mut committed_native: Vec<CommittedNativeState> = Vec::new();
         let mut next_llm_call_id = Some(0_u64);
         let prompt_bindings = turn_scope
@@ -2687,8 +3049,10 @@ impl RuntimeCore {
             .unwrap_or_else(|| Arc::new(crate::volatile::AgentPromptBindings::new()));
         let mut prompt_binding_guard = prompt_bindings.inner.lock().await;
         let prompt_state = &mut *prompt_binding_guard;
+        let mut lease_tool_handoff_receipts: Vec<rcode_protocol::ToolHandoffReceipt> = Vec::new();
         if let Some(bound) = prompt_state.bound.as_ref() {
             turn_scope.set_local(&keys::TOOL_CACHE_EPOCH, bound.epoch.clone());
+            turn_scope.set_local(&keys::TOOL_PROJECTED_NATIVE, bound.projected_native.clone());
         }
 
         'iterations: for iteration in 1..=max_iterations {
@@ -2991,6 +3355,7 @@ impl RuntimeCore {
                     system_prompt: pre_hook_static.clone(),
                     messages: authoritative_messages.clone(),
                     tools: pre_hook_epoch.definitions().to_vec(),
+                    native_tool_appends: Vec::new(),
                     temperature,
                     max_tokens,
                     timeout_ms: Some(limits.request_timeout_ms),
@@ -3039,6 +3404,7 @@ impl RuntimeCore {
                     Err(error) => return TurnOutcome::failed(error),
                     Ok(HookOutcome::ShortCircuit) => {
                         mask_request_message_keys(&mut request_payload.request);
+                        request_payload.request.native_tool_appends.clear();
                         let active_native_history = native_history
                             .iter()
                             .any(|entry| entry.index >= active_history_start);
@@ -3100,16 +3466,17 @@ impl RuntimeCore {
                             };
                             let native_target = native_history.iter().find(|entry| entry.index >= active_history_start)
                                 .map(|entry| (entry.continuation.provider.as_str(), entry.continuation.model.as_str()));
+                            let segment_epoch = session.segment_epoch_for(&iteration_agent.agent_id, &logical, false).await.unwrap_or(0);
                             let resolved = tokio::select! {
                                 biased;
                                 _ = turn_scope.cancellation().cancelled() => return TurnOutcome::cancelled(total_usage),
-                                result = dispatch::resolve(turn_scope, &registry, session, lease, &logical, &[], native_target) => result,
+                                result = dispatch::resolve(turn_scope, &registry, session, lease, &logical, &[], native_target, native_target.is_some(), &iteration_agent, segment_epoch) => result,
                             };
                             match resolved {
                                 Ok(resolved) => {
                                     let mut physical_request = request_payload.request.clone();
-                                    physical_request.provider = resolved.physical_provider;
-                                    physical_request.model = resolved.physical_model;
+                                    physical_request.provider = resolved.physical_provider.clone();
+                                    physical_request.model = resolved.physical_model.clone();
                                     match registry.admit(&resolved.admission).ok_or_else(|| continuation_error("provider ownership changed before native pin"))
                                         .and_then(|provider| pin_active_native_provider(&physical_request, &authoritative_messages, &native_history, active_history_start, provider)) {
                                         Ok(mut pinned) => {
@@ -3118,7 +3485,8 @@ impl RuntimeCore {
                                                 None => context_route_window(&registry.model_catalog_snapshot(), &logical),
                                             };
                                             pinned.logical = logical;
-                                            pinned.admission = Some(Arc::new(resolved.admission));
+                                            pinned.admission = Some(Arc::clone(&resolved.admission));
+                                            pinned.routed = resolved.routed.clone();
                                             new_pin = Some(pinned);
                                         }
                                         Err(error) => native_error = Some(error),
@@ -3175,6 +3543,9 @@ impl RuntimeCore {
                 let mut request = request_payload.request;
                 // Hook-injected reserved keys are never authoritative native state.
                 mask_request_message_keys(&mut request);
+                // Spec: PROTO-API-05, AGT-API-11: hook-supplied append ledgers are ignored;
+                // only the trusted retained cumulative ledger is restored in invoke_llm.
+                request.native_tool_appends.clear();
                 let prompt_baseline = crate::volatile::PromptBaseline {
                     system_prompt_edited: request.system_prompt != pre_hook_static,
                     tools_edited: request.tools != pre_hook_epoch.definitions(),
@@ -3248,6 +3619,7 @@ impl RuntimeCore {
                             &prompt_baseline,
                             prompt_state,
                             &mut context_recovery_used,
+                            &mut projection_native_pin,
                             &mut next_llm_call_id,
                         ),
                     )
@@ -3372,6 +3744,7 @@ impl RuntimeCore {
                             cache_candidate,
                             effective_window,
                             prompt_binding,
+                            routed,
                         } = success;
                         trusted_post_hook = Some(post_hook_request);
                         response = Some(success_response);
@@ -3387,6 +3760,7 @@ impl RuntimeCore {
                             cache_candidate,
                             effective_window,
                             prompt_binding,
+                            routed,
                         });
                         break;
                     }
@@ -3398,6 +3772,7 @@ impl RuntimeCore {
                         }
                         if turn_scope.cancellation().is_cancelled()
                             || pinned_provider.is_some()
+                            || projection_native_pin.is_some()
                             || native_history.iter().any(|entry| entry.index >= active_history_start)
                         {
                             self.report_llm_error(turn_scope, session, agent, turn_id, &request.provider, error.to_string(), false).await;
@@ -3430,7 +3805,7 @@ impl RuntimeCore {
                                 return TurnOutcome::failed(barrier);
                             }
                         }
-                        if pinned_provider.is_some() || native_history.iter().any(|entry| entry.index >= active_history_start) {
+                        if pinned_provider.is_some() || projection_native_pin.is_some() || native_history.iter().any(|entry| entry.index >= active_history_start) {
                             self.report_llm_error(
                                 turn_scope,
                                 session,
@@ -3489,6 +3864,7 @@ impl RuntimeCore {
                         emitted_progress,
                     }) => {
                         if !emitted_progress && pinned_provider.is_none()
+                            && projection_native_pin.is_none()
                             && !native_history.iter().any(|entry| entry.index >= active_history_start)
                             && candidate_index + 1 < candidates.len() {
                             tracing::warn!(
@@ -3814,6 +4190,20 @@ impl RuntimeCore {
                     .history_gate(&agent.agent_id);
                 let history_guard = history_gate.lock_owned().await;
                 let batch_scope = iteration_scope.fork();
+                // Spec: AGT-API-04, PROTO-API-04: one receipt per batch on the batch child Scope;
+                // batch_scope is retained by the lease-owned ToolBatchEntry (independent of the
+                // execute_batch future) and passed directly to execute_batch_presented below.
+                batch_scope.set_local(
+                    &keys::TOOL_HANDOFF_RECEIPT,
+                    rcode_protocol::ToolHandoffReceipt::new(),
+                );
+                if let Ok(Some(receipt)) =
+                    batch_scope.get_local(&keys::TOOL_HANDOFF_RECEIPT)
+                {
+                    // Root-turn execution state owning the shared lease retains this handle
+                    // independently of the batch future's frame and lifetime.
+                    lease_tool_handoff_receipts.push(receipt);
+                }
                 let owner = crate::background::owner(
                     self.this(),
                     Arc::clone(session),
@@ -4042,6 +4432,7 @@ impl RuntimeCore {
                         admission: Some(Arc::clone(&attempt.admission)),
                         capability: capability.clone(),
                         effective_window: attempt.effective_window,
+                        routed: attempt.routed.clone(),
                     });
                 }
             }
@@ -4151,6 +4542,52 @@ impl RuntimeCore {
                     ),
                 )
                 .await;
+            // AGT-API-04, AGT-ACC-29: a `tool_batch_timeout_ms` expiry after dispatch settles
+            // under the same lease (harvesting observed receipt outcomes, unknown only for
+            // unobserved calls), then retains the existing batch continuation strategy.
+            let raced_tools = match raced_tools {
+                IterationRace::Completed(Err(ToolFailure::Timeout)) => {
+                    if let Err(error) = self
+                        .settle_interrupted_iteration(
+                            turn_scope,
+                            &iteration_scope,
+                            recovery.as_ref(),
+                            true,
+                        )
+                        .await
+                    {
+                        return TurnOutcome::failed(error);
+                    }
+                    drop(history_boundary);
+                    match self
+                        .claim_after_interruption(
+                            turn_scope,
+                            &agent.agent_id,
+                            lease,
+                            queue,
+                            recovery.as_ref(),
+                            iteration,
+                            max_iterations,
+                        )
+                        .await
+                    {
+                        Ok(InterruptionContinuation::Continue) => continue 'iterations,
+                        Ok(InterruptionContinuation::Exhausted) => {
+                            return TurnOutcome {
+                                status: TurnCompletionStatus::MaxIterationsReached,
+                                final_content: last_content.clone(),
+                                error: None,
+                                total_usage,
+                            }
+                        }
+                        Ok(InterruptionContinuation::Cancelled) => {
+                            return TurnOutcome::cancelled(total_usage)
+                        }
+                        Err(error) => return TurnOutcome::failed(error),
+                    }
+                }
+                other => other,
+            };
             let tool_results = match raced_tools {
                 IterationRace::Completed(result) => result,
                 IterationRace::Interrupted => {
@@ -4194,17 +4631,43 @@ impl RuntimeCore {
                     }
                 }
                 IterationRace::Cancelled => {
+                    // AGT-ACC-29: explicit cancellation still settles an already-dispatched
+                    // batch under the owning lease before returning Cancelled; settlement
+                    // errors are retained without replacing the authoritative cancellation.
+                    let mut outcome = TurnOutcome::cancelled(total_usage);
+                    if let Err(error) = self
+                        .settle_interrupted_scope(turn_scope, &iteration_scope)
+                        .await
+                    {
+                        apply_settlement_failure(
+                            &mut outcome.status,
+                            &mut outcome.final_content,
+                            &mut outcome.error,
+                            error,
+                        );
+                    }
                     if let Some(recovery) = recovery.as_ref() {
                         if let Err(error) = recovery
                             .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
                             .await
                         {
-                            return TurnOutcome::failed(error);
+                            apply_recovery_failure(
+                                &mut outcome.status,
+                                &mut outcome.final_content,
+                                &mut outcome.error,
+                                error,
+                            );
                         }
                     }
-                    return TurnOutcome::cancelled(total_usage);
+                    return outcome;
                 }
                 IterationRace::Closed => {
+                    if let Err(error) = self
+                        .settle_interrupted_scope(turn_scope, &iteration_scope)
+                        .await
+                    {
+                        return TurnOutcome::failed(error);
+                    }
                     if let Some(recovery) = recovery.as_ref() {
                         if let Err(error) = recovery
                             .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
@@ -4224,6 +4687,12 @@ impl RuntimeCore {
             let tool_results = match tool_results {
                 Ok(results) => (results, true),
                 Err(ToolFailure::Cancelled) => {
+                    if let Err(error) = self
+                        .settle_interrupted_scope(turn_scope, &iteration_scope)
+                        .await
+                    {
+                        return TurnOutcome::failed(error);
+                    }
                     if let Some(recovery) = recovery.as_ref() {
                         if let Err(error) = recovery
                             .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
@@ -4233,6 +4702,9 @@ impl RuntimeCore {
                         }
                     }
                     return TurnOutcome::cancelled(total_usage);
+                }
+                Err(ToolFailure::Timeout) => {
+                    unreachable!("tool batch timeout is converted before dispatch result handling")
                 }
                 Err(ToolFailure::Error(error)) => {
                     if let Some(recovery) = recovery.as_ref() {
@@ -4381,6 +4853,17 @@ impl RuntimeCore {
             }
         }
         Ok(())
+    }
+
+    /// Settles retained batch writes under the owning lease without debiting or rewriting
+    /// recovery iteration state (`AGT-API-04`, `AGT-ACC-29` cancellation/drop paths).
+    async fn settle_interrupted_scope(
+        &self,
+        turn_scope: &Scope,
+        iteration_scope: &Scope,
+    ) -> CoreResult<()> {
+        let settlement = turn_scope.require_service::<SettlementRegistry>()?;
+        settlement.settle_scope_tree(iteration_scope, &self.root).await
     }
 
     async fn claim_after_interruption(
@@ -4607,10 +5090,13 @@ impl RuntimeCore {
         prompt_baseline: &crate::volatile::PromptBaseline,
         prompt_state: &mut crate::volatile::PromptBindingState,
         context_recovery_used: &mut bool,
+        projection_native_pin: &mut Option<(String, String)>,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
         let timeout_ms = limits.request_timeout_ms;
         let mut attempt = 0u32;
+        let mut cas_retries = 0u8;
+        let mut native_replay_pin: Option<(String, String)> = projection_native_pin.clone();
         let mut emitted_progress = false;
         let mut excluded = Vec::new();
         let mut last_failure = None;
@@ -4618,6 +5104,7 @@ impl RuntimeCore {
         let mut prompt_static_cache = std::collections::BTreeMap::new();
         let mut prompt_epoch_cache = std::collections::BTreeMap::new();
         let mut cold_boundary = false;
+        let mut cold_ledger_reset = false;
         let registry = turn_scope.require_service::<ProviderRegistry>().map_err(LlmFailure::Unavailable)?;
         let logical = ModelSpec {
             provider: request.provider.clone(),
@@ -4628,17 +5115,20 @@ impl RuntimeCore {
         let manager = turn_scope.service::<dyn rcode_protocol::ContextManager>();
         let mut recovered_projection = None;
         let mut pending_epoch_tools: Option<Vec<rcode_protocol::ToolDefinition>> = None;
+        let mut segment_guard: Option<Arc<dyn RouteLoadGuard>> = None;
         loop {
             if dispatch_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
             }
+            let mut provisional: Option<dispatch::ProvisionalRoute> = None;
+            let mut segment_epoch = 0u64;
             let resumed = resumed_provider.is_some();
-            let (provider, capability, admission, routed, mut attempt_request) = if let Some(pinned) = pinned_provider {
+            let (mut provider, mut capability, mut admission, mut routed, mut attempt_request) = if let Some(pinned) = pinned_provider {
                 let admission = pinned.admission.as_ref().ok_or_else(|| LlmFailure::Unavailable(continuation_error("native provider admission is missing")))?;
                 let mut physical = request.clone();
                 physical.provider = pinned.provider_id.clone();
                 physical.model = pinned.model.clone();
-                (Arc::clone(&pinned.provider), Some(pinned.capability.clone()), Arc::clone(admission), None, physical)
+                (Arc::clone(&pinned.provider), Some(pinned.capability.clone()), Arc::clone(admission), pinned.routed.clone(), physical)
             } else if let Some(pinned) = resumed_provider.as_ref() {
                 let mut physical = request.clone();
                 physical.provider = pinned.physical_provider.clone();
@@ -4647,20 +5137,32 @@ impl RuntimeCore {
             } else {
                 let native_target = native_history.iter().find(|entry| entry.index >= active_history_start)
                     .map(|entry| (entry.continuation.provider.as_str(), entry.continuation.model.as_str()));
-                let resolved = match dispatch::resolve(dispatch_scope, &registry, session, lease, &logical, &excluded, native_target).await {
+                let pin_target = native_target.or_else(|| native_replay_pin.as_ref().map(|(p, m)| (p.as_str(), m.as_str())));
+                segment_epoch = match session.segment_epoch_for(&agent.agent_id, &logical, pin_target.is_none()).await {
+                    Ok(epoch) => epoch,
+                    Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
+                    Err(error) => return Err(LlmFailure::Unavailable(error)),
+                };
+                let candidate = match dispatch::resolve(
+                    dispatch_scope, &registry, session, lease, &logical, &excluded,
+                    pin_target, pin_target.is_some(), agent, segment_epoch,
+                ).await {
                     Ok(resolved) => resolved,
                     Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
                     Err(error) => return Err(last_failure.unwrap_or(LlmFailure::Unavailable(error))),
                 };
-                let provider = registry.admit(&resolved.admission).ok_or_else(|| LlmFailure::Unavailable(continuation_error("provider ownership changed during resolution")))?;
+                let provider = registry.admit(&candidate.admission).ok_or_else(|| LlmFailure::Unavailable(continuation_error("provider ownership changed during resolution")))?;
                 let capability = provider.native_continuation();
                 let mut physical = request.clone();
-                physical.provider = resolved.physical_provider;
-                physical.model = resolved.physical_model;
-                physical.thinking_level = resolved.thinking_level;
-                (provider, capability, Arc::new(resolved.admission), resolved.routed, physical)
+                physical.provider = candidate.physical_provider.clone();
+                physical.model = candidate.physical_model.clone();
+                physical.thinking_level = candidate.thinking_level.clone();
+                let admission = Arc::clone(&candidate.admission);
+                let routed = candidate.routed.clone();
+                provisional = Some(candidate);
+                (provider, capability, admission, routed, physical)
             };
-            let effective_window = if let Some(pinned) = pinned_provider {
+            let mut effective_window = if let Some(pinned) = pinned_provider {
                 pinned.effective_window
             } else if let Some((_, selection)) = routed.as_ref() {
                 selection.effective_window
@@ -4681,7 +5183,7 @@ impl RuntimeCore {
                 model: attempt_request.model.clone(),
                 thinking_level: attempt_request.thinking_level.clone(),
             };
-            let final_target = crate::volatile::ResolvedTarget::physical(
+            let mut final_target = crate::volatile::ResolvedTarget::physical(
                 final_spec,
                 capability.as_ref(),
             );
@@ -4710,6 +5212,10 @@ impl RuntimeCore {
             if !prompt_baseline.tools_edited {
                 attempt_request.tools = prompt_binding.epoch.definitions().to_vec();
             }
+            // Spec: PROTO-API-05: restore trusted retained ledger before context replay and
+            // native envelope hash verification; hook-supplied ledgers were already cleared.
+            attempt_request.native_tool_appends =
+                prompt_state.prior_native_ledger(&final_target).0;
             let reused_bound_epoch =
                 !cold_boundary && prompt_state.is_reused_bound_epoch(&prompt_binding);
             let pre_manager_tools = attempt_request.tools.clone();
@@ -4723,15 +5229,7 @@ impl RuntimeCore {
                 attempt_request.tools = iteration_prompt.effective_tools.clone();
             }
             let mut overflow_request = attempt_request.clone();
-            let invocation_scope = dispatch_scope.fork();
-            let feedback = Arc::new(InvocationFailureFeedback::default());
-            invocation_scope.register_service(Arc::clone(&feedback)).map_err(LlmFailure::PreDispatch)?;
-            if let Some((_, selection)) = routed.as_ref() {
-                invocation_scope.register_service(Arc::new(selection.retry_policy.clone())).map_err(LlmFailure::PreDispatch)?;
-            } else {
-                invocation_scope.register_service(Arc::new(InvocationRetryPolicy::default())).map_err(LlmFailure::PreDispatch)?;
-            }
-            let target = ModelSpec {
+            let mut target = ModelSpec {
                 provider: attempt_request.provider.clone(),
                 model: attempt_request.model.clone(),
                 thinking_level: attempt_request.thinking_level.clone(),
@@ -4786,6 +5284,8 @@ impl RuntimeCore {
                 }),
             );
             let recovering = recovered_projection.is_some();
+            let recovered_now = recovering;
+            let mut non_native_rebuild = false;
             let mut native_binding = None;
             if let Some(manager) = manager.as_ref() {
                 let projection = if let Some(projection) = recovered_projection.take() {
@@ -4814,70 +5314,215 @@ impl RuntimeCore {
                     }
                 };
                 let transition = prompt_state
-                    .observe_projection(&projection)
+                    .projection_transition(&projection)
                     .map_err(LlmFailure::Terminal)?;
+                let mut declined_projection = false;
                 if transition && reused_bound_epoch && !cold_boundary {
-                    cold_boundary = true;
-                    prompt_epoch_cache.clear();
-                    let epoch_tools = if projection.native.is_some()
-                        && !prompt_baseline.tools_edited
-                    {
-                        attempt_request.tools.clone()
+                    let prior_ledger_before_transition =
+                        prompt_state.prior_native_ledger(&final_target);
+                    let reset_safe = projection_ledger_reset_safe(
+                        &projection,
+                        &attempt_request,
+                        authoritative_messages,
+                        native_history,
+                        &prior_ledger_before_transition.0,
+                        provider.as_ref(),
+                        capability.as_ref(),
+                    );
+                    if reset_safe {
+                        cold_boundary = true;
+                        cold_ledger_reset = true;
+                        prompt_epoch_cache.clear();
+                        let epoch_tools = if projection.native.is_some()
+                            && !prompt_baseline.tools_edited
+                        {
+                            attempt_request.tools.clone()
+                        } else {
+                            iteration_prompt.effective_tools.clone()
+                        };
+                        pending_epoch_tools = if projection.native.is_some() {
+                            Some(epoch_tools.clone())
+                        } else {
+                            None
+                        };
+                        prompt_binding = match crate::volatile::resolve_final_prompt_binding(
+                            iteration_prompt,
+                            config,
+                            turn_scope,
+                            agent,
+                            &prompt_turn_state,
+                            prompt_baseline,
+                            prompt_state,
+                            &final_target,
+                            cold_boundary,
+                            &epoch_tools,
+                            &mut prompt_static_cache,
+                            &mut prompt_epoch_cache,
+                        ) {
+                            Ok(binding) => binding,
+                            Err(error) => return Err(LlmFailure::PreDispatch(error)),
+                        };
+                        if !prompt_baseline.system_prompt_edited {
+                            attempt_request.system_prompt = prompt_binding.static_prefix.clone();
+                            overflow_request.system_prompt = attempt_request.system_prompt.clone();
+                        }
+                        if !prompt_baseline.tools_edited {
+                            attempt_request.tools = prompt_binding.epoch.definitions().to_vec();
+                            overflow_request.tools = attempt_request.tools.clone();
+                        }
+                        attempt_request.native_tool_appends.clear();
+                        overflow_request.native_tool_appends.clear();
                     } else {
-                        iteration_prompt.effective_tools.clone()
+                        // Decline the incompatible projection without advancing its witness:
+                        // retain the previous valid request/ledger and keep the ordinary candidate.
+                        declined_projection = true;
+                    }
+                }
+                if declined_projection {
+                    if probe_effective_tools && !cold_boundary {
+                        attempt_request.tools = pre_manager_tools.clone();
+                        overflow_request.tools = pre_manager_tools;
+                    }
+                } else {
+                    prompt_state
+                        .observe_projection(&projection)
+                        .map_err(LlmFailure::Terminal)?;
+                    if probe_effective_tools && !cold_boundary {
+                        attempt_request.tools = pre_manager_tools.clone();
+                        overflow_request.tools = pre_manager_tools;
+                    }
+                    if cold_ledger_reset {
+                        attempt_request.native_tool_appends.clear();
+                        overflow_request.native_tool_appends.clear();
+                    }
+                    if projection.native.is_none() {
+                        if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
+                            if matches!(error, CoreError::Cancelled) {
+                                if let Err(settle_error) = attempt_execution.settle_save().await {
+                                    return Err(LlmFailure::Terminal(settle_error));
+                                }
+                                return Err(LlmFailure::Cancelled);
+                            }
+                            return Err(LlmFailure::Terminal(error));
+                        }
+                    }
+                    if projection.native.is_none() && transition {
+                        non_native_rebuild = true;
+                    }
+                    let rcode_protocol::ContextProjection { messages, native } = projection;
+                    attempt_request.messages = messages;
+                    mask_request_message_keys(&mut attempt_request);
+                    native_binding = native;
+                }
+            }
+            macro_rules! apply_candidate {
+                ($candidate:expr) => {{
+                    let candidate: dispatch::ProvisionalRoute = $candidate;
+                    provider = registry.admit(&candidate.admission)
+                        .ok_or_else(|| LlmFailure::Unavailable(continuation_error("provider ownership changed after route cutover")))?;
+                    capability = provider.native_continuation();
+                    admission = Arc::clone(&candidate.admission);
+                    routed = candidate.routed.clone();
+                    attempt_request.provider = candidate.physical_provider.clone();
+                    attempt_request.model = candidate.physical_model.clone();
+                    attempt_request.thinking_level = candidate.thinking_level.clone();
+                    overflow_request.provider = candidate.physical_provider.clone();
+                    overflow_request.model = candidate.physical_model.clone();
+                    effective_window = routed.as_ref().map_or(direct_window, |(_, selection)| selection.effective_window);
+                    target = ModelSpec {
+                        provider: attempt_request.provider.clone(),
+                        model: attempt_request.model.clone(),
+                        thinking_level: attempt_request.thinking_level.clone(),
                     };
-                    pending_epoch_tools = if projection.native.is_some() {
-                        Some(epoch_tools.clone())
-                    } else {
-                        None
-                    };
-                    prompt_binding = match crate::volatile::resolve_final_prompt_binding(
-                        iteration_prompt,
-                        config,
-                        turn_scope,
-                        agent,
-                        &prompt_turn_state,
-                        prompt_baseline,
-                        prompt_state,
-                        &final_target,
-                        cold_boundary,
-                        &epoch_tools,
-                        &mut prompt_static_cache,
-                        &mut prompt_epoch_cache,
-                    ) {
-                        Ok(binding) => binding,
-                        Err(error) => return Err(LlmFailure::PreDispatch(error)),
-                    };
+                    final_target = crate::volatile::ResolvedTarget::physical(target.clone(), capability.as_ref());
+                    prompt_binding = crate::volatile::resolve_final_prompt_binding(
+                        iteration_prompt, config, turn_scope, agent, &prompt_turn_state, prompt_baseline,
+                        prompt_state, &final_target, true, iteration_prompt.effective_tools.as_slice(),
+                        &mut prompt_static_cache, &mut prompt_epoch_cache,
+                    ).map_err(LlmFailure::PreDispatch)?;
                     if !prompt_baseline.system_prompt_edited {
                         attempt_request.system_prompt = prompt_binding.static_prefix.clone();
-                        overflow_request.system_prompt = attempt_request.system_prompt.clone();
+                        overflow_request.system_prompt = prompt_binding.static_prefix.clone();
                     }
                     if !prompt_baseline.tools_edited {
                         attempt_request.tools = prompt_binding.epoch.definitions().to_vec();
                         overflow_request.tools = attempt_request.tools.clone();
                     }
-                } else if probe_effective_tools && !cold_boundary {
-                    attempt_request.tools = pre_manager_tools.clone();
-                    overflow_request.tools = pre_manager_tools;
+                    provisional = Some(candidate);
+                }};
+            }
+            let effective_native_pinned = pinned_provider.is_some() || resumed
+                || native_history.iter().any(|entry| entry.index >= active_history_start)
+                || native_replay_pin.is_some()
+                || native_binding.is_some();
+            // Native replay established: at most one pinned re-resolution, never an epoch advance.
+            // Spec: AGT-API-04, PROTO-API-05
+            if let Some(native) = native_binding.as_ref() {
+                let history_pin = native_history.iter().find(|entry| entry.index >= active_history_start)
+                    .map(|entry| (entry.continuation.provider.as_str(), entry.continuation.model.as_str()));
+                let existing_pin = pinned_provider.as_ref().map(|p| (p.provider_id.as_str(), p.model.as_str()))
+                    .or(history_pin)
+                    .or_else(|| resumed_provider.as_ref().map(|p| (p.physical_provider.as_str(), p.physical_model.as_str())))
+                    .or_else(|| native_replay_pin.as_ref().map(|(p, m)| (p.as_str(), m.as_str())));
+                if existing_pin.is_some_and(|(provider, model)| provider != native.provider || model != native.model) {
+                    let error = continuation_error("native compaction replay conflicts with the pinned physical route");
+                    return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) });
                 }
-                if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
-                    if matches!(error, CoreError::Cancelled) {
-                        if let Err(settle_error) = attempt_execution.settle_save().await {
-                            return Err(LlmFailure::Terminal(settle_error));
-                        }
-                        return Err(LlmFailure::Cancelled);
-                    }
-                    return Err(LlmFailure::Terminal(error));
+                if pinned_provider.is_none() && !resumed
+                    && (attempt_request.provider != native.provider || attempt_request.model != native.model)
+                {
+                    drop(provisional.take());
+                    segment_guard = None;
+                    let candidate = dispatch::resolve(
+                        dispatch_scope, &registry, session, lease, &logical, &excluded,
+                        Some((native.provider.as_str(), native.model.as_str())), true, agent, segment_epoch,
+                    ).await.map_err(|error| {
+                        if matches!(error, CoreError::Cancelled) { LlmFailure::Cancelled }
+                        else if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) }
+                    })?;
+                    apply_candidate!(candidate);
                 }
-                let rcode_protocol::ContextProjection { messages, native } = projection;
-                attempt_request.messages = messages;
-                mask_request_message_keys(&mut attempt_request);
-                if let Some(native) = native {
-                    let native_for_binding = native.clone();
-                    attach_compaction(&mut attempt_request, &native, provider.as_ref(), capability.as_ref())
-                        .map_err(LlmFailure::Terminal)?;
-                    native_binding = Some(native_for_binding);
-                }
+                native_replay_pin = Some((native.provider.clone(), native.model.clone()));
+                *projection_native_pin = native_replay_pin.clone();
+            }
+            // Committed non-native prefix rebuild: settle prior token None, advance once, re-resolve once.
+            // Spec: AGT-API-04, BAL-API-03
+            if non_native_rebuild && !recovered_now && !effective_native_pinned && provisional.is_some() {
+                drop(provisional.take());
+                segment_guard = None;
+                segment_epoch = session.advance_segment_epoch(&agent.agent_id).await.map_err(|error| {
+                    if matches!(error, CoreError::Cancelled) { LlmFailure::Cancelled } else { LlmFailure::PreDispatch(error) }
+                })?;
+                let candidate = dispatch::resolve(
+                    dispatch_scope, &registry, session, lease, &logical, &excluded,
+                    None, false, agent, segment_epoch,
+                ).await.map_err(|error| {
+                    if matches!(error, CoreError::Cancelled) { LlmFailure::Cancelled } else { LlmFailure::PreDispatch(error) }
+                })?;
+                cold_boundary = true;
+                apply_candidate!(candidate);
+            }
+            if let Some(native) = native_binding.as_ref() {
+                // Validate native envelope only after pinned re-resolution bound the final physical target.
+                // Spec: AGT-API-04, PROTO-API-05
+                let mut validated = attempt_request.clone();
+                validate_replay_request(
+                    &mut validated, &target, authoritative_messages, native_history,
+                    &provider, capability.as_ref(), active_history_start, Some(Some(native.clone())),
+                ).map_err(|error| {
+                    if matches!(error, CoreError::Cancelled) { LlmFailure::Cancelled }
+                    else if recovering { LlmFailure::Overflow(error) } else { LlmFailure::Terminal(error) }
+                })?;
+                attach_compaction(&mut attempt_request, native, provider.as_ref(), capability.as_ref())
+                    .map_err(LlmFailure::Terminal)?;
+            }
+            let invocation_scope = dispatch_scope.fork();
+            let feedback = Arc::new(InvocationFailureFeedback::default());
+            invocation_scope.register_service(Arc::clone(&feedback)).map_err(LlmFailure::PreDispatch)?;
+            if let Some((_, selection)) = routed.as_ref() {
+                invocation_scope.register_service(Arc::new(selection.retry_policy.clone())).map_err(LlmFailure::PreDispatch)?;
+            } else {
+                invocation_scope.register_service(Arc::new(InvocationRetryPolicy::default())).map_err(LlmFailure::PreDispatch)?;
             }
             let recovery_route = ResumedNativeDispatch {
                 provider: Arc::clone(&provider),
@@ -4887,6 +5532,14 @@ impl RuntimeCore {
                 physical_model: attempt_request.model.clone(),
                 routed: routed.clone(),
             };
+            let (planning_prior_ledger, planning_prior_provenance) = if cold_ledger_reset {
+                (Vec::new(), Vec::new())
+            } else {
+                prompt_state.prior_native_ledger(&final_target)
+            };
+            let prior_ledger = planning_prior_ledger;
+            let prior_ledger_provenance = planning_prior_provenance;
+            attempt_request.native_tool_appends = prior_ledger.clone();
             let continuation_validation = validate_tool_history(&attempt_request.messages)
                 .map_err(continuation_error)
                 .and_then(|()| {
@@ -4930,21 +5583,431 @@ impl RuntimeCore {
                     routed: routed.clone(),
                 });
             }
-            let tail_messages = match crate::volatile::build_tail_messages(
-                iteration_prompt,
+            // Spec: AGT-API-11, PROTO-API-04/05: per-candidate native placement and candidate-tail
+            // P/ledger plan after hooks, physical route resolution and history hash verification.
+            let policy = dispatch_scope
+                .service::<dyn rcode_protocol::DeferredToolPresentationPolicy>();
+            let mode_of = |name: &str| {
+                policy
+                    .as_deref()
+                    .map_or(rcode_protocol::DeferredToolMode::Auto, |policy| {
+                        policy.tool_mode(name)
+                    })
+            };
+            let overlay_now = ToolOverlay::merge_inherited(dispatch_scope)
+                .map_err(LlmFailure::PreDispatch)?;
+            let (eligible, _) = crate::volatile::live_eligible_selections(
                 dispatch_scope,
+                &session.session_id,
                 agent,
+                &overlay_now,
+            )
+            .map_err(LlmFailure::PreDispatch)?;
+
+            let append_cap = provider.native_tool_append_capability(&attempt_request.model);
+            let matching_cap = append_cap.as_ref().filter(|cap| {
+                Some(cap.dialect) == final_target.dialect
+                    && !attempt_request
+                        .extra
+                        .contains_key(rcode_protocol::NATIVE_COMPACTION_KEY)
+            });
+            let active_prior =
+                fold_ledger_active_provenance(&prior_ledger, &prior_ledger_provenance);
+            let mut prior_added_names = HashSet::new();
+            for item in &prior_ledger {
+                for definition in &item.add {
+                    prior_added_names.insert(definition.name.clone());
+                }
+            }
+            let prior_projected_native = prompt_state.prior_projected_native(&final_target);
+            let prior_epoch_provenance =
+                prompt_state.prior_epoch_placement_provenance(&final_target);
+            let canonical_count = canonical_message_count(&attempt_request.messages);
+            let last_boundary = prior_ledger
+                .last()
+                .map_or(0, |item| item.before_message);
+            let tail_closed = canonical_count > 0
+                && validate_tool_history(&attempt_request.messages[..canonical_count]).is_ok()
+                && attempt_request.messages[..canonical_count].last().map_or(false, |last| {
+                    !(last.role == Role::Assistant && !last.tool_calls.is_empty())
+                });
+            let boundary_fresh = canonical_count > last_boundary
+                && canonical_count >= 1
+                && !prior_ledger
+                    .iter()
+                    .any(|item| item.before_message == canonical_count);
+            let append_legal_now = matching_cap.is_some() && tail_closed && boundary_fresh;
+            let mut cold_placed: Vec<rcode_protocol::NativeToolSelection> = Vec::new();
+            if !prompt_baseline.tools_edited {
+                for selection in &eligible {
+                    if mode_of(selection.name()) == rcode_protocol::DeferredToolMode::Dynamic {
+                        continue;
+                    }
+                    let in_epoch = prompt_binding.epoch.definitions().iter().any(|definition| {
+                        definition.name == selection.name()
+                            && definition == selection.definition()
+                    });
+                    let accepted_provenance =
+                        prior_epoch_provenance
+                            .iter()
+                            .any(|(name, version, definition)| {
+                                name == selection.name()
+                                    && *version == selection.version()
+                                    && definition == selection.definition()
+                            });
+                    if in_epoch && accepted_provenance {
+                        cold_placed.push(selection.clone());
+                    }
+                }
+            }
+            let fresh_epoch = !prompt_state.is_reused_bound_epoch(&prompt_binding);
+            let mut placement_candidates: Vec<rcode_protocol::NativeToolSelection> = Vec::new();
+            if !prompt_baseline.tools_edited {
+                for selection in &eligible {
+                    if mode_of(selection.name()) == rcode_protocol::DeferredToolMode::Dynamic {
+                        continue;
+                    }
+                    if cold_placed.iter().any(|placed| {
+                        placed.name() == selection.name()
+                            && placed.version() == selection.version()
+                            && placed.definition() == selection.definition()
+                    }) {
+                        continue;
+                    }
+                    if ledger_admits_selection(selection, &prompt_binding.epoch, &active_prior) {
+                        continue;
+                    }
+                    let name = selection.name();
+                    if prior_added_names.contains(name) {
+                        continue;
+                    }
+                    if prompt_binding.epoch.contains_name(name) {
+                        // Only a known deferred placement may be replaced by a successor epoch;
+                        // never replace a base-registry tool pinned in the bound epoch.
+                        if !prior_epoch_provenance
+                            .iter()
+                            .any(|(projected_name, _, _)| projected_name == name)
+                        {
+                            continue;
+                        }
+                    } else if !fresh_epoch
+                        && append_legal_now
+                        && append_plan_places_selection(
+                            selection,
+                            &prompt_binding.epoch,
+                            &active_prior,
+                            &prior_added_names,
+                            &attempt_request.tools,
+                            matching_cap,
+                        )
+                    {
+                        // Prefer a supported same-lineage append when it can legally place this
+                        // selection on the current dispatch.
+                        continue;
+                    }
+                    placement_candidates.push(selection.clone());
+                }
+            }
+            // Native-safe boundary (4): a changed eligible native selection may advance to a
+            // provisional successor epoch even when the current epoch is already bound. Bind it
+            // only when every existing active continuation proof still validates on the exact
+            // candidate wire tools; acceptance remains the normal real candidate binding.
+            if !placement_candidates.is_empty() {
+                let mut final_defs = prompt_binding.epoch.definitions().to_vec();
+                let native_compaction_bound = attempt_request
+                    .extra
+                    .contains_key(rcode_protocol::NATIVE_COMPACTION_KEY);
+                let mut accepted_placements = Vec::new();
+                for selection in placement_candidates {
+                    let mut next_defs = final_defs.clone();
+                    match next_defs
+                        .iter()
+                        .position(|definition| definition.name == selection.name())
+                    {
+                        Some(index) => {
+                            if next_defs[index] != *selection.definition() {
+                                if native_compaction_bound {
+                                    continue;
+                                }
+                                next_defs[index] = selection.definition().clone();
+                            }
+                        }
+                        None => {
+                            if native_compaction_bound {
+                                continue;
+                            }
+                            next_defs.push(selection.definition().clone());
+                        }
+                    }
+                    let mut probe = attempt_request.clone();
+                    probe.tools = next_defs.clone();
+                    let probe_ok = attach_native_history(
+                        &mut probe,
+                        authoritative_messages,
+                        native_history,
+                        active_history_start,
+                        provider.as_ref(),
+                        capability.as_ref(),
+                    )
+                    .and_then(|()| {
+                        if capability.as_ref().map_or(false, |capability| {
+                            capability.dialect == NativeContinuationDialect::AnthropicMessages
+                        }) {
+                            validate_anthropic_tool_history(
+                                authoritative_messages,
+                                &probe,
+                                native_history,
+                                active_history_start,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_ok();
+                    if probe_ok {
+                        final_defs = next_defs;
+                        accepted_placements.push(selection);
+                    }
+                }
+                if !accepted_placements.is_empty() {
+                    if let Ok(candidate_epoch) = prompt_state.allocate_epoch(
+                        iteration_prompt.registry_generation,
+                        &final_defs,
+                    ) {
+                        prompt_binding.epoch = candidate_epoch;
+                        if !prompt_baseline.tools_edited {
+                            attempt_request.tools = prompt_binding.epoch.definitions().to_vec();
+                            overflow_request.tools = attempt_request.tools.clone();
+                        }
+                        cold_placed.extend(accepted_placements);
+                        for message in &mut attempt_request.messages {
+                            message.extra.remove(PROVIDER_CONTINUATION_KEY);
+                        }
+                        if let Err(error) = attach_native_history(
+                            &mut attempt_request,
+                            authoritative_messages,
+                            native_history,
+                            active_history_start,
+                            provider.as_ref(),
+                            capability.as_ref(),
+                        ) {
+                            return Err(LlmFailure::PreDispatch(error));
+                        }
+                    }
+                }
+            }
+
+            // Same-turn append ledger proposal: verbatim retained prior plus at most one fresh
+            // canonical tail entry, gated on adapter trait capability, dialect and wire rules.
+            let delta_plan = plan_native_append_delta(
+                &eligible,
+                &mode_of,
                 &prompt_binding.epoch,
-                prompt_turn_state.started_at_ms,
-            ) {
-                Ok(messages) => messages,
-                Err(error) => return Err(LlmFailure::PreDispatch(error)),
+                &cold_placed,
+                &attempt_request.tools,
+                &prior_ledger,
+                &prior_ledger_provenance,
+                &prior_projected_native,
+                matching_cap,
+            );
+            let proposed_add = delta_plan.add;
+            let proposed_provenance = delta_plan.provenance;
+            let proposed_remove = delta_plan.remove;
+            let mut previously_projected: Vec<String> = active_prior.keys().cloned().collect();
+            previously_projected.extend(
+                prior_projected_native
+                    .iter()
+                    .map(|(name, _, _)| name.clone()),
+            );
+            previously_projected.extend(
+                prior_epoch_provenance
+                    .iter()
+                    .map(|(name, _, _)| name.clone()),
+            );
+            previously_projected.sort();
+            previously_projected.dedup();
+
+            let mut candidate_ledger = prior_ledger.clone();
+            let mut candidate_provenance = prior_ledger_provenance.clone();
+            candidate_provenance.resize(candidate_ledger.len(), Vec::new());
+            let mut proposed_new = false;
+            if matching_cap.is_some()
+                && (!proposed_add.is_empty() || !proposed_remove.is_empty())
+                && tail_closed
+                && boundary_fresh
+            {
+                let mut candidate = prior_ledger.clone();
+                candidate.push(rcode_protocol::NativeToolAppend {
+                    before_message: canonical_count,
+                    add: proposed_add,
+                    remove: proposed_remove,
+                });
+                let mut after_request = attempt_request.clone();
+                after_request.native_tool_appends = candidate.clone();
+                if rcode_protocol::native_tool_appends_preserve_prefixes(
+                    &attempt_request,
+                    &after_request,
+                ) && original_boundary_preimages_preserved(
+                    &attempt_request,
+                    &after_request,
+                    authoritative_messages,
+                    native_history,
+                    provider.as_ref(),
+                    capability.as_ref(),
+                ) {
+                    candidate_ledger = candidate;
+                    candidate_provenance.push(proposed_provenance);
+                    proposed_new = true;
+                }
+            }
+
+            let target_dialect = final_target.dialect;
+            let preflight_passes = |request: &LlmRequest| -> bool {
+                native_append_preflight_passes(provider.as_ref(), request, target_dialect)
+            };
+            let build_outgoing = |ledger: &[rcode_protocol::NativeToolAppend],
+                                  projected: &rcode_protocol::ProjectedNativeToolSet,
+                                  attempt: &LlmRequest|
+             -> CoreResult<(LlmRequest, Vec<DialogMessage>)> {
+                let mut canonical = attempt.clone();
+                canonical.native_tool_appends = ledger.to_vec();
+                let tail = crate::volatile::build_tail_messages(
+                    iteration_prompt,
+                    dispatch_scope,
+                    agent,
+                    &prompt_binding.epoch,
+                    prompt_turn_state.started_at_ms,
+                    Some(&crate::volatile::DeferredTailInput {
+                        eligible: &eligible,
+                        projected_native: projected,
+                        previously_projected: &previously_projected,
+                        // Wire handoff: a NEW tail-boundary append block cannot sit before
+                        // trailing volatile notices; omit redundant direct-native-only hint
+                        // cards so a native-only tail can empty and preflight succeeds, while
+                        // bridge/pending/unrelated notices stay and force the existing replan.
+                        suppress_native_hints: ledger.len() > prior_ledger.len(),
+                    }),
+                )?;
+                let outgoing = projected_provider_request(provider.as_ref(), &canonical, &tail)
+                    .unwrap_or_else(|| canonical);
+                Ok((outgoing, tail))
             };
 
+            let mut projected_native = build_projected_native_set(
+                &eligible,
+                policy.as_deref(),
+                &prompt_binding.epoch,
+                &cold_placed,
+                &candidate_ledger,
+                &candidate_provenance,
+            )
+            .map_err(LlmFailure::PreDispatch)?;
+            let (mut provider_request, _tail) = build_outgoing(
+                &candidate_ledger,
+                &projected_native,
+                &attempt_request,
+            )
+            .map_err(LlmFailure::PreDispatch)?;
+            if !preflight_passes(&provider_request) {
+                if !proposed_new {
+                    // Never strip or rewrite a required retained cumulative ledger to pass.
+                    return Err(LlmFailure::PreDispatch(continuation_error(
+                        "native tool append preflight failed for the retained ledger plan",
+                    )));
+                }
+                // Replan by omitting ONLY the proposed new delta and replay retained verbatim.
+                candidate_ledger = prior_ledger.clone();
+                candidate_provenance = prior_ledger_provenance.clone();
+                candidate_provenance.resize(candidate_ledger.len(), Vec::new());
+                projected_native = build_projected_native_set(
+                    &eligible,
+                    policy.as_deref(),
+                    &prompt_binding.epoch,
+                    &cold_placed,
+                    &candidate_ledger,
+                    &candidate_provenance,
+                )
+                .map_err(LlmFailure::PreDispatch)?;
+                provider_request = build_outgoing(
+                    &candidate_ledger,
+                    &projected_native,
+                    &attempt_request,
+                )
+                .map_err(LlmFailure::PreDispatch)?
+                .0;
+                if !preflight_passes(&provider_request) {
+                    return Err(LlmFailure::PreDispatch(continuation_error(
+                        "native tool append preflight failed for retained-only bridge/pending plan",
+                    )));
+                }
+            }
+            prompt_binding.projected_native_provenance = eligible
+                .iter()
+                .filter_map(|selection| {
+                    let projected = projected_native.get(selection.name())?;
+                    Some((
+                        selection.name().to_string(),
+                        projected.version(),
+                        projected.definition().clone(),
+                    ))
+                })
+                .collect();
+            let epoch_changed = prompt_state.prior_bound_epoch_id(&final_target)
+                != Some(prompt_binding.epoch.epoch_id());
+            let mut epoch_placement_provenance = if epoch_changed {
+                Vec::new()
+            } else {
+                prompt_state.prior_epoch_placement_provenance(&final_target)
+            };
+            for selection in &cold_placed {
+                let triple = (
+                    selection.name().to_string(),
+                    selection.version(),
+                    selection.definition().clone(),
+                );
+                if !epoch_placement_provenance.iter().any(
+                    |(name, version, definition)| {
+                        name == &triple.0
+                            && *version == triple.1
+                            && definition == &triple.2
+                    },
+                ) {
+                    epoch_placement_provenance.push(triple);
+                }
+            }
+            epoch_placement_provenance.sort_by(|left, right| left.0.cmp(&right.0));
+            prompt_binding.epoch_placement_provenance = epoch_placement_provenance;
+            prompt_binding.projected_native = projected_native;
+            prompt_binding.native_tool_appends = candidate_ledger;
+            prompt_binding.native_ledger_provenance = candidate_provenance;
+            attempt_request.native_tool_appends = prompt_binding.native_tool_appends.clone();
+
+            let handoff = if let Some(candidate) = provisional.as_ref() {
+                let selection = candidate.selection().cloned();
+                if let Some(selection) = selection {
+                    let router = candidate.routed.as_ref().map(|(router, _)| Arc::clone(router));
+                    if let Some(router) = router {
+                        if effective_native_pinned {
+                            Some(dispatch::Handoff::Native { router, selection })
+                        } else if selection.segment_scoped {
+                            Some(dispatch::Handoff::Segment { router, selection, epoch: segment_epoch })
+                        } else {
+                            Some(dispatch::Handoff::Least { router, selection })
+                        }
+                    } else { None }
+                } else { None }
+            } else if pinned_provider.is_some() || resumed {
+                routed.as_ref().map(|(router, selection)| dispatch::Handoff::Native {
+                    router: Arc::clone(router), selection: selection.clone(),
+                })
+            } else { None };
             let trace_execution = manager
                 .as_ref()
                 .filter(|_| config.enable_context_trace)
                 .map(|_| execution);
+            let overflow_provider = Arc::clone(&provider);
+            let overflow_capability = capability.clone();
+            let mut retry_cas = false;
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,
@@ -4962,10 +6025,16 @@ impl RuntimeCore {
                     logical.clone(),
                     cache_context,
                     timeout_ms,
-                    tail_messages,
+                    provider_request.clone(),
                     prompt_binding,
                     effective_window,
                     trace_execution,
+                    handoff,
+                    &mut provisional,
+                    &mut segment_guard,
+                    routed.clone(),
+                    lease,
+                    &mut retry_cas,
                     next_llm_call_id,
                 )
                 .await
@@ -5005,10 +6074,27 @@ impl RuntimeCore {
                         });
                     }
                 };
-                let projected =
-                    projected_provider_request(provider.as_ref(), &attempt_request, &tail_messages);
-                let provider_request =
-                    projected.as_ref().unwrap_or(&attempt_request);
+                let attempt_guard = match &handoff {
+                    Some(plan) => match dispatch::execute_handoff(
+                        plan, session, lease, dispatch_scope, &mut provisional, &agent.agent_id, &mut segment_guard,
+                    ).await {
+                        dispatch::HandoffOutcome::Adopted(guard) => guard,
+                        dispatch::HandoffOutcome::RetryCas => {
+                            drop(provisional.take());
+                            if cas_retries >= 4 {
+                                return Err(LlmFailure::Terminal(continuation_error("session route preference CAS did not converge")));
+                            }
+                            cas_retries += 1;
+                            continue;
+                        }
+                        dispatch::HandoffOutcome::Cancelled => return Err(LlmFailure::Cancelled),
+                        dispatch::HandoffOutcome::Rejected => {
+                            return Err(LlmFailure::Unavailable(continuation_error("segment route safe-cutover permit rejected adoption")));
+                        }
+                    },
+                    None => None,
+                };
+                let _attempt_guard = attempt_guard;
                 let provider_call = async {
                     if let Some(execution) = trace_execution {
                         publish_provider_dispatch_trace(
@@ -5019,7 +6105,7 @@ impl RuntimeCore {
                             llm_call_id,
                             target.clone(),
                             effective_window,
-                            provider_request,
+                            &provider_request,
                         );
                     }
                     crate::injection_wake::acknowledge_request_reports(
@@ -5029,7 +6115,7 @@ impl RuntimeCore {
                         &attempt_request.messages,
                     );
                     provider
-                        .complete_with_cache(&invocation_scope, provider_request, cache_context)
+                        .complete_with_cache(&invocation_scope, &provider_request, cache_context)
                         .await
                 };
                 let result = tokio::select! {
@@ -5072,10 +6158,20 @@ impl RuntimeCore {
                             .map(ProviderCacheCandidate::Immediate),
                         effective_window,
                         prompt_binding: prompt_binding.clone(),
+                        routed: routed.clone(),
                     }),
                     Err(failure) => Err(failure),
                 }
             };
+
+            if retry_cas {
+                drop(provisional.take());
+                if cas_retries >= 4 {
+                    return Err(LlmFailure::Terminal(continuation_error("session route preference CAS did not converge")));
+                }
+                cas_retries += 1;
+                continue;
+            }
 
             match result {
                 Ok(mut success) => {
@@ -5127,9 +6223,34 @@ impl RuntimeCore {
                                 Some(Err(error)) => return Err(LlmFailure::Overflow(error)),
                             };
                             if let Some(projection) = projection {
+                                let prior_before_recovery = if cold_ledger_reset {
+                                    Vec::new()
+                                } else {
+                                    prompt_state.prior_native_ledger(&final_target).0
+                                };
+                                let reset_safe = projection_ledger_reset_safe(
+                                    &projection,
+                                    &overflow_request,
+                                    authoritative_messages,
+                                    native_history,
+                                    &prior_before_recovery,
+                                    overflow_provider.as_ref(),
+                                    overflow_capability.as_ref(),
+                                );
+                                if !reset_safe {
+                                    // Decline the incompatible overflow projection before
+                                    // advancing its witness and preserve the original overflow.
+                                    return Err(LlmFailure::Overflow(error));
+                                }
                                 prompt_state
                                     .observe_projection(&projection)
                                     .map_err(LlmFailure::Overflow)?;
+                                cold_ledger_reset = true;
+                                overflow_request.native_tool_appends.clear();
+                                if projection.native.is_none() && !prompt_baseline.tools_edited {
+                                    overflow_request.tools =
+                                        iteration_prompt.effective_tools.clone();
+                                }
                                 pending_epoch_tools = if projection.native.is_some() {
                                     Some(overflow_request.tools.clone())
                                 } else {
@@ -5149,7 +6270,18 @@ impl RuntimeCore {
                                     prompt_epoch_cache.clear();
                                 }
                                 *context_recovery_used = true;
-                                resumed_provider = Some(recovery_route);
+                                // Non-native overflow rebuild advances once and re-resolves once on the reused projection;
+                                // native replay stays pinned to its captured recovery route.
+                                // Spec: AGT-API-04, BAL-API-03
+                                if projection.native.is_none() && pinned_provider.is_none()
+                                    && !native_history.iter().any(|entry| entry.index >= active_history_start)
+                                {
+                                    session.advance_segment_epoch(&agent.agent_id).await.map_err(LlmFailure::Overflow)?;
+                                    segment_guard = None;
+                                    resumed_provider = None;
+                                } else {
+                                    resumed_provider = Some(recovery_route);
+                                }
                                 recovered_projection = Some(projection);
                                 continue;
                             }
@@ -5164,6 +6296,8 @@ impl RuntimeCore {
                         return Err(LlmFailure::Overflow(error));
                     }
                     let can_switch = pinned_provider.is_none()
+                        && native_replay_pin.is_none()
+                        && !effective_native_pinned
                         && !native_history.iter().any(|entry| entry.index >= active_history_start)
                         && !attempt_emitted_progress
                         && !matches!(failure.as_ref(), Some(ProviderFailure::Cancelled));
@@ -5207,10 +6341,16 @@ impl RuntimeCore {
         logical: ModelSpec,
         cache_context: &PromptCacheContext,
         timeout_ms: u64,
-        tail_messages: Vec<DialogMessage>,
+        provider_request: LlmRequest,
         prompt_binding: crate::volatile::AcceptedPromptBinding,
         effective_window: Option<u64>,
         trace_execution: Option<&crate::context::TurnContextExecution>,
+        handoff: Option<dispatch::Handoff>,
+        provisional: &mut Option<dispatch::ProvisionalRoute>,
+        segment_guard: &mut Option<Arc<dyn RouteLoadGuard>>,
+        routed: Option<(Arc<dyn rcode_protocol::ProviderRouter>, RouteSelection)>,
+        lease: &Arc<dyn SessionLease>,
+        retry_cas: &mut bool,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
         self.ensure_provider_available(turn_scope, &request.provider)
@@ -5236,8 +6376,23 @@ impl RuntimeCore {
                 });
             }
         };
-        let projected = projected_provider_request(provider.as_ref(), &request, &tail_messages);
-        let provider_request = projected.as_ref().unwrap_or(&request);
+        let attempt_guard = match &handoff {
+            Some(plan) => match dispatch::execute_handoff(
+                plan, session, lease, dispatch_scope, provisional, &agent.agent_id, segment_guard,
+            ).await {
+                dispatch::HandoffOutcome::Adopted(guard) => guard,
+                dispatch::HandoffOutcome::RetryCas => {
+                    *retry_cas = true;
+                    return Err(LlmFailure::Unavailable(continuation_error("session route preference CAS conflict")));
+                }
+                dispatch::HandoffOutcome::Cancelled => return Err(LlmFailure::Cancelled),
+                dispatch::HandoffOutcome::Rejected => {
+                    return Err(LlmFailure::Unavailable(continuation_error("segment route safe-cutover permit rejected adoption")));
+                }
+            },
+            None => None,
+        };
+        let _attempt_guard = attempt_guard;
         let trace_target = ModelSpec {
             provider: request.provider.clone(),
             model: request.model.clone(),
@@ -5253,7 +6408,7 @@ impl RuntimeCore {
                     llm_call_id,
                     trace_target,
                     effective_window,
-                    provider_request,
+                    &provider_request,
                 );
             }
             crate::injection_wake::acknowledge_request_reports(
@@ -5263,7 +6418,7 @@ impl RuntimeCore {
                 &request.messages,
             );
             provider
-                .stream_with_cache(dispatch_scope, provider_request, cache_context)
+                .stream_with_cache(dispatch_scope, &provider_request, cache_context)
                 .await
         };
         let stream = tokio::select! {
@@ -5389,6 +6544,7 @@ impl RuntimeCore {
                     cache_candidate: candidate,
                     effective_window: None,
                     prompt_binding,
+                    routed,
                 })
             }
             None => Err(LlmFailure::Error {
@@ -5468,10 +6624,7 @@ impl RuntimeCore {
                 execution,
             ) => match result {
                 Ok(results) => results.map_err(ToolFailure::Error),
-                Err(_) => Err(ToolFailure::Error(CoreError::Timeout {
-                    operation: "tool.batch".to_string(),
-                    timeout_ms,
-                })),
+                Err(_) => Err(ToolFailure::Timeout),
             },
         }
     }
@@ -5622,7 +6775,7 @@ mod tests {
         let authoritative = vec![user.clone(), assistant.clone(), user2.clone()];
         let mut request = LlmRequest {
             provider: "p".into(), model: "m".into(), system_prompt: None,
-            messages: authoritative.clone(), tools: Vec::new(), temperature: None,
+            messages: authoritative.clone(), tools: Vec::new(), native_tool_appends: Vec::new(), temperature: None,
             max_tokens: None, timeout_ms: None, streaming_timeout_ms: None,
             max_retries: None, thinking_level: None, extra: serde_json::Map::new(),
         };
@@ -5689,6 +6842,7 @@ mod tests {
                 },
             ],
             tools: Vec::new(),
+            native_tool_appends: Vec::new(),
             temperature: None,
             max_tokens: None,
             timeout_ms: None,
@@ -5719,6 +6873,740 @@ mod tests {
             continuation,
         }];
         (request, authoritative, native_history)
+    }
+
+    #[test]
+    fn agt_api_11_ledger_restore_proves_second_append_and_preserves_original_boundaries() {
+        let (base_request, _, first_history) = native_pin_fixture();
+        let (_, mut first_authoritative, _) = native_pin_fixture();
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "scope".into(),
+        };
+        let provider = PinTestProvider {
+            id: "p",
+            capability: Some(capability.clone()),
+        };
+        let tool_a = rcode_protocol::ToolDefinition {
+            name: "deferred_a".to_string(),
+            description: "Deferred A".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        };
+        let tool_b = rcode_protocol::ToolDefinition {
+            name: "deferred_b".to_string(),
+            description: "Deferred B".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        };
+        let entry_a = rcode_protocol::NativeToolAppend {
+            before_message: 3,
+            add: vec![tool_a],
+            remove: Vec::new(),
+        };
+
+        // Grow canonical history past the first ledger boundary to a later assistant reply.
+        let mut full = base_request.clone();
+        full.native_tool_appends = vec![entry_a.clone()];
+        full.messages.push(DialogMessage::user("follow up", 4));
+        // Active assistant tool-call so `active_tool_history_start` keeps the second envelope
+        // active instead of letting a final assistant reply settle it as inactive history.
+        let second_call = ToolCallRequest {
+            id: "call-2".to_string(),
+            name: "lookup".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let mut second_assistant =
+            DialogMessage::assistant("second reply", vec![second_call], 5);
+        second_assistant.id = Some(rcode_protocol::MessageId::new("msg-second-assistant"));
+        full.messages.push(second_assistant);
+        let second_index = 4usize;
+        let second_prefix = native_replay_prefix_digest(&full, second_index).unwrap();
+        let second_continuation = ProviderContinuation {
+            version: 1,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "scope".to_string(),
+            payload: serde_json::json!({ "second": true }),
+            prefix: second_prefix,
+        };
+        let second_value = serde_json::to_value(&second_continuation).unwrap();
+        first_authoritative.push(full.messages[3].clone());
+        let mut marked_assistant = full.messages[second_index].clone();
+        marked_assistant
+            .extra
+            .insert(PROVIDER_CONTINUATION_KEY.to_string(), second_value.clone());
+        first_authoritative.push(marked_assistant.clone());
+        let full_authoritative = first_authoritative;
+        let mut full_request = full;
+        full_request.messages[second_index] = marked_assistant;
+        let mut history = first_history;
+        history.push(NativeHistoryEntry {
+            index: second_index,
+            value: second_value,
+            continuation: second_continuation,
+        });
+        let active_start = active_tool_history_start(&full_request.messages);
+
+        // A hook-dropped ledger fails active envelope verification at the second assistant.
+        let mut dropped = full_request.clone();
+        dropped.native_tool_appends.clear();
+        assert!(attach_native_history(
+            &mut dropped,
+            &full_authoritative,
+            &history,
+            active_start,
+            &provider,
+            Some(&capability),
+        )
+        .is_err());
+
+        // Restoring the retained ledger verbatim before attach_native_history passes, and a
+        // new tail delta at fresh canonical boundary 5 preserves all original boundaries.
+        let mut restored = full_request.clone();
+        restored.native_tool_appends = vec![entry_a];
+        attach_native_history(
+            &mut restored,
+            &full_authoritative,
+            &history,
+            active_start,
+            &provider,
+            Some(&capability),
+        )
+        .expect("restored retained ledger validates active continuation");
+        let mut after = restored.clone();
+        after.native_tool_appends.push(rcode_protocol::NativeToolAppend {
+            before_message: 5,
+            add: vec![tool_b],
+            remove: Vec::new(),
+        });
+        assert!(rcode_protocol::native_tool_appends_preserve_prefixes(
+            &restored, &after
+        ));
+        // A dropped or rewritten retained ledger is never a pure tail append.
+        let mut dropped_candidate = restored.clone();
+        dropped_candidate.native_tool_appends.clear();
+        assert!(!rcode_protocol::native_tool_appends_preserve_prefixes(
+            &restored,
+            &dropped_candidate
+        ));
+        let mut replaced_ledger = after.clone();
+        replaced_ledger.native_tool_appends.remove(0);
+        assert!(!rcode_protocol::native_tool_appends_preserve_prefixes(
+            &restored,
+            &replaced_ledger
+        ));
+        assert!(original_boundary_preimages_preserved(
+            &restored,
+            &after,
+            &full_authoritative,
+            &history,
+            &provider,
+            Some(&capability),
+        ));
+        attach_native_history(
+            &mut after,
+            &full_authoritative,
+            &history,
+            active_start,
+            &provider,
+            Some(&capability),
+        )
+        .expect("prior envelope still matches at its original boundary after tail delta");
+        // New reply's own bound preimage at boundary 5 DOES include the new ledger entry.
+        assert_ne!(
+            rcode_protocol::native_continuation_prefix_bytes(&restored, 5).unwrap(),
+            rcode_protocol::native_continuation_prefix_bytes(&after, 5).unwrap(),
+        );
+        assert_eq!(canonical_message_count(&after.messages), 5);
+    }
+
+    struct PlannerStubTool {
+        definition: rcode_protocol::ToolDefinition,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::Tool for PlannerStubTool {
+        fn definition(&self) -> rcode_protocol::ToolDefinition {
+            self.definition.clone()
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &rcode_protocol::WorkspacePolicy,
+            _args: serde_json::Map<String, serde_json::Value>,
+        ) -> CoreResult<String> {
+            Ok("ok".to_string())
+        }
+    }
+
+    fn planner_selection(name: &str, description: &str) -> rcode_protocol::NativeToolSelection {
+        let definition = rcode_protocol::ToolDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        };
+        let tool: Arc<dyn rcode_protocol::Tool> = Arc::new(PlannerStubTool {
+            definition: definition.clone(),
+        });
+        let declaration =
+            rcode_protocol::DeferredToolDeclaration::new(tool, definition).unwrap();
+        let selections = rcode_protocol::NativeToolSelections::new(SessionId::new(
+            "planner-session",
+        ));
+        selections.select(&declaration, None).unwrap();
+        selections.snapshot().get(name).unwrap().clone()
+    }
+
+    fn planner_base() -> (
+        rcode_protocol::ToolCacheEpoch,
+        Vec<rcode_protocol::ToolDefinition>,
+    ) {
+        let definition = rcode_protocol::ToolDefinition {
+            name: "base".to_string(),
+            description: "base tool".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        };
+        let epoch = rcode_protocol::ToolCacheEpoch::new(1, 0, vec![definition.clone()])
+            .expect("base epoch");
+        (epoch, vec![definition])
+    }
+
+    #[test]
+    fn agt_api_11_delta_emits_supported_remove_and_replace_and_defers_unsupported() {
+        let (epoch, base_tools) = planner_base();
+        let auto = |_: &str| rcode_protocol::DeferredToolMode::Auto;
+        let x_v1 = planner_selection("x", "x v1");
+        let y_v1 = planner_selection("y", "y v1");
+        let prior_ledger = vec![rcode_protocol::NativeToolAppend {
+            before_message: 2,
+            add: vec![x_v1.definition().clone(), y_v1.definition().clone()],
+            remove: Vec::new(),
+        }];
+        let prior_provenance = vec![vec![
+            ("x".to_string(), x_v1.version()),
+            ("y".to_string(), y_v1.version()),
+        ]];
+        let x_v2 = planner_selection("x", "x v2");
+        let z = planner_selection("z", "z v1");
+        let eligible = vec![x_v2.clone(), z.clone()];
+        let anthropic = rcode_protocol::NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            endpoint: "https://example.test/v1/messages".to_string(),
+            supports_replace: true,
+            supports_remove: true,
+        };
+        let supported = plan_native_append_delta(
+            &eligible,
+            &auto,
+            &epoch,
+            &[],
+            &base_tools,
+            &prior_ledger,
+            &prior_provenance,
+            &[],
+            Some(&anthropic),
+        );
+        assert_eq!(
+            supported
+                .add
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["x", "z"]
+        );
+        assert_eq!(supported.add[0], x_v2.definition().clone());
+        assert_eq!(
+            supported
+                .provenance
+                .iter()
+                .map(|(name, version)| (name.as_str(), *version))
+                .collect::<Vec<_>>(),
+            vec![("x", x_v2.version()), ("z", z.version())]
+        );
+        assert_eq!(supported.remove, vec!["y".to_string()]);
+        let mut with_supported = prior_ledger.clone();
+        with_supported.push(rcode_protocol::NativeToolAppend {
+            before_message: 4,
+            add: supported.add.clone(),
+            remove: supported.remove.clone(),
+        });
+        let mut with_supported_provenance = prior_provenance.clone();
+        with_supported_provenance.push(supported.provenance.clone());
+        let active = fold_ledger_active_provenance(&with_supported, &with_supported_provenance);
+        assert!(!active.contains_key("y"));
+        assert!(active.get("x").is_some_and(|(version, definition)| {
+            *version == x_v2.version() && definition == x_v2.definition()
+        }));
+        assert!(active.get("z").is_some_and(|(version, definition)| {
+            *version == z.version() && definition == z.definition()
+        }));
+
+        let responses = rcode_protocol::NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            endpoint: "https://example.test/v1/responses".to_string(),
+            supports_replace: false,
+            supports_remove: false,
+        };
+        let unsupported = plan_native_append_delta(
+            &eligible,
+            &auto,
+            &epoch,
+            &[],
+            &base_tools,
+            &prior_ledger,
+            &prior_provenance,
+            &[],
+            Some(&responses),
+        );
+        assert_eq!(
+            unsupported
+                .add
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z"],
+            "changed definition replacement must be deferred without supports_replace"
+        );
+        assert!(unsupported.remove.is_empty());
+        // Stale wire entries stay excluded from the exact projected set `P`.
+        let projected = build_projected_native_set(
+            &eligible,
+            None,
+            &epoch,
+            &[],
+            &prior_ledger,
+            &prior_provenance,
+        )
+        .expect("projected set");
+        assert!(projected.get("x").is_none());
+        assert!(projected.get("y").is_none());
+        assert!(projected.get("z").is_none());
+        let projected_supported = build_projected_native_set(
+            &eligible,
+            None,
+            &epoch,
+            &[],
+            &with_supported,
+            &with_supported_provenance,
+        )
+        .expect("projected set");
+        assert!(projected_supported.get("x").is_some());
+        assert!(projected_supported.get("z").is_some());
+        assert!(projected_supported.get("y").is_none());
+    }
+
+    #[test]
+    fn agt_api_11_delta_remove_only_revocation_and_remove_without_replace() {
+        let (epoch, base_tools) = planner_base();
+        let auto = |_: &str| rcode_protocol::DeferredToolMode::Auto;
+        let y = planner_selection("y", "y v1");
+        let prior_ledger = vec![rcode_protocol::NativeToolAppend {
+            before_message: 1,
+            add: vec![y.definition().clone()],
+            remove: Vec::new(),
+        }];
+        let prior_provenance = vec![vec![("y".to_string(), y.version())]];
+        let remover = rcode_protocol::NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            endpoint: "https://example.test/v1/messages".to_string(),
+            supports_replace: false,
+            supports_remove: true,
+        };
+        let revoked = plan_native_append_delta(
+            &[],
+            &auto,
+            &epoch,
+            &[],
+            &base_tools,
+            &prior_ledger,
+            &prior_provenance,
+            &[],
+            Some(&remover),
+        );
+        assert!(revoked.add.is_empty());
+        assert!(revoked.provenance.is_empty());
+        assert_eq!(revoked.remove, vec!["y".to_string()]);
+
+        let no_remove = plan_native_append_delta(
+            &[],
+            &auto,
+            &epoch,
+            &[],
+            &base_tools,
+            &prior_ledger,
+            &prior_provenance,
+            &[],
+            None,
+        );
+        assert!(no_remove.add.is_empty());
+        assert!(no_remove.remove.is_empty());
+
+        let y_v2 = planner_selection("y", "y v2");
+        let eligible = vec![y_v2.clone()];
+        let changed = plan_native_append_delta(
+            &eligible,
+            &auto,
+            &epoch,
+            &[],
+            &base_tools,
+            &prior_ledger,
+            &prior_provenance,
+            &[],
+            Some(&remover),
+        );
+        assert!(changed.add.is_empty(), "replace deferred without supports_replace");
+        assert_eq!(changed.remove, vec!["y".to_string()]);
+        // Base-epoch collisions never enter the ledger delta.
+        let base_selection = planner_selection("base", "base tool");
+        let blocked = plan_native_append_delta(
+            &[base_selection],
+            &auto,
+            &epoch,
+            &[],
+            &base_tools,
+            &[],
+            &[],
+            &[],
+            Some(&remover),
+        );
+        assert!(blocked.add.is_empty());
+        assert!(blocked.remove.is_empty());
+
+        // Previously projected cold-epoch selection: an ineligible one gets a supported
+        // remove while a retained cold placement emits nothing.
+        let cold = planner_selection("cold", "cold v1");
+        let base_tools_with_cold = vec![base_tools[0].clone(), cold.definition().clone()];
+        let prior_cold = vec![(
+            "cold".to_string(),
+            cold.version(),
+            cold.definition().clone(),
+        )];
+        let cold_revoked = plan_native_append_delta(
+            &[],
+            &auto,
+            &epoch,
+            &[],
+            &base_tools_with_cold,
+            &[],
+            &[],
+            &prior_cold,
+            Some(&remover),
+        );
+        assert!(cold_revoked.add.is_empty());
+        assert_eq!(cold_revoked.remove, vec!["cold".to_string()]);
+        let cold_retained = plan_native_append_delta(
+            &[cold.clone()],
+            &auto,
+            &epoch,
+            &[cold],
+            &base_tools_with_cold,
+            &[],
+            &[],
+            &prior_cold,
+            Some(&remover),
+        );
+        assert!(cold_retained.add.is_empty());
+        assert!(cold_retained.remove.is_empty());
+    }
+
+    struct AppendWireProvider {
+        id: &'static str,
+        capability: Option<rcode_protocol::NativeToolAppendCapability>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for AppendWireProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn native_tool_append_capability(
+            &self,
+            _model: &str,
+        ) -> Option<rcode_protocol::NativeToolAppendCapability> {
+            self.capability.clone()
+        }
+
+        fn preflight_native_tool_appends(&self, request: &LlmRequest) -> bool {
+            if request.native_tool_appends.is_empty() {
+                return true;
+            }
+            let Some(capability) = self.native_tool_append_capability(&request.model) else {
+                return false;
+            };
+            if capability.dialect != rcode_protocol::NativeContinuationDialect::AnthropicMessages
+                || request
+                    .extra
+                    .contains_key(rcode_protocol::NATIVE_COMPACTION_KEY)
+            {
+                return false;
+            }
+            // Adapter placement rule under test: a tail-boundary append block cannot coexist
+            // with trailing volatile notices; earlier/retained boundaries and empty tails pass.
+            let canonical = canonical_message_count(&request.messages);
+            let trailing_volatile = request.messages.len() > canonical;
+            let tail_boundary = request
+                .native_tool_appends
+                .last()
+                .is_some_and(|entry| entry.before_message == canonical);
+            !(trailing_volatile && tail_boundary)
+        }
+
+        async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
+            Err(CoreError::Config(
+                "test provider must not be called".to_string(),
+            ))
+        }
+
+        async fn stream(
+            &self,
+            _scope: &Scope,
+            _req: &LlmRequest,
+        ) -> CoreResult<rcode_protocol::LlmEventStream> {
+            Err(CoreError::Config(
+                "test provider must not be called".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn agt_api_11_new_tail_append_reachable_with_suppressed_native_hint_and_bridge_replan_keeps_cards() {
+        use crate::volatile::{
+            build_tail_messages, projected_provider_request, DeferredTailInput,
+            IterationPromptState, PromptTurnData,
+        };
+        let root = Scope::new_root(Default::default());
+        let registry = Arc::new(rcode_protocol::ToolRegistry::new());
+        root.register_service::<rcode_protocol::ToolRegistry>(registry.clone())
+            .unwrap();
+        let bridge_definition = rcode_protocol::ToolDefinition {
+            name: rcode_protocol::DYNAMIC_TOOL_BRIDGE_NAME.to_string(),
+            description: "bridge".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        };
+        let bridge_tool: Arc<dyn rcode_protocol::Tool> = Arc::new(PlannerStubTool {
+            definition: bridge_definition.clone(),
+        });
+        let bridge_reservation = registry
+            .reserve(rcode_protocol::DYNAMIC_TOOL_BRIDGE_NAME)
+            .unwrap();
+        registry
+            .register_reserved(
+                &bridge_reservation,
+                bridge_tool,
+                rcode_protocol::ToolVisibility::Visible,
+            )
+            .unwrap();
+        let epoch = rcode_protocol::ToolCacheEpoch::new(
+            1,
+            registry.generation(),
+            vec![bridge_definition],
+        )
+        .unwrap();
+        let alpha = planner_selection("alpha", "alpha tool");
+        let beta = planner_selection("beta", "beta tool");
+        let gamma = planner_selection("gamma", "gamma tool");
+        let prior_entry = rcode_protocol::NativeToolAppend {
+            before_message: 2,
+            add: vec![gamma.definition().clone()],
+            remove: Vec::new(),
+        };
+        let new_entry = rcode_protocol::NativeToolAppend {
+            before_message: 3,
+            add: vec![alpha.definition().clone()],
+            remove: Vec::new(),
+        };
+        let candidate_ledger = vec![prior_entry.clone(), new_entry];
+        let candidate_provenance = vec![
+            vec![("gamma".to_string(), gamma.version())],
+            vec![("alpha".to_string(), alpha.version())],
+        ];
+        let retained_provenance = vec![vec![("gamma".to_string(), gamma.version())]];
+        let provider = AppendWireProvider {
+            id: "p",
+            capability: Some(rcode_protocol::NativeToolAppendCapability {
+                dialect: rcode_protocol::NativeContinuationDialect::AnthropicMessages,
+                endpoint: "messages".to_string(),
+                supports_replace: true,
+                supports_remove: true,
+            }),
+        };
+        let session_id = SessionId::new("reach");
+        let agent = rcode_protocol::AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: rcode_protocol::AgentId("reach.agent-0".to_string()),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: rcode_protocol::ContextMode::Isolated,
+            role: None,
+            allowed_tools: None,
+        };
+        let iteration = IterationPromptState {
+            turn: PromptTurnData {
+                session_id: session_id.clone(),
+                turn_id: TurnId("reach".to_string()),
+                session_meta: None,
+                primary_model: ModelSpec::parse("p/m:default").unwrap(),
+                workspace_policy: None,
+                pinned_config: root.config(),
+                iteration: 1,
+            },
+            volatile_sections: Vec::new(),
+            effective_tools: Vec::new(),
+            registry_generation: registry.generation(),
+            legacy_prompt: None,
+        };
+        let mut canonical = native_pin_fixture().0;
+        canonical.native_tool_appends = candidate_ledger.clone();
+        let dialect = Some(rcode_protocol::NativeContinuationDialect::AnthropicMessages);
+
+        // Native-only candidate: suppressing the redundant native usage hint empties the tail,
+        // so the adapter preflight accepts the NEW tail-boundary ledger entry (reachable).
+        let projected_native = build_projected_native_set(
+            std::slice::from_ref(&alpha),
+            None,
+            &epoch,
+            &[],
+            &candidate_ledger,
+            &candidate_provenance,
+        )
+        .unwrap();
+        let native_tail = build_tail_messages(
+            &iteration,
+            &root,
+            &agent,
+            &epoch,
+            1,
+            Some(&DeferredTailInput {
+                eligible: std::slice::from_ref(&alpha),
+                projected_native: &projected_native,
+                previously_projected: &[],
+                suppress_native_hints: true,
+            }),
+        )
+        .unwrap();
+        assert!(native_tail.is_empty());
+        let native_request =
+            projected_provider_request(&provider, &canonical, &native_tail)
+                .unwrap_or_else(|| canonical.clone());
+        assert!(native_append_preflight_passes(
+            &provider,
+            &native_request,
+            dialect
+        ));
+
+        // Without suppression, the native hint card itself conflicts with the new tail block.
+        let hint_tail = build_tail_messages(
+            &iteration,
+            &root,
+            &agent,
+            &epoch,
+            1,
+            Some(&DeferredTailInput {
+                eligible: std::slice::from_ref(&alpha),
+                projected_native: &projected_native,
+                previously_projected: &[],
+                suppress_native_hints: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hint_tail.len(), 1);
+        assert!(hint_tail[0].content.contains("available natively"));
+        let hint_request = projected_provider_request(&provider, &canonical, &hint_tail).unwrap();
+        assert!(!native_append_preflight_passes(
+            &provider,
+            &hint_request,
+            dialect
+        ));
+
+        // Mixed native + bridge + unrelated notice: only the native hint is omitted; real cards
+        // remain and force the existing replan to defer the new delta.
+        let eligible = vec![alpha.clone(), beta];
+        let mixed_projected = build_projected_native_set(
+            &eligible,
+            None,
+            &epoch,
+            &[],
+            &candidate_ledger,
+            &candidate_provenance,
+        )
+        .unwrap();
+        let ghost = vec!["ghost".to_string()];
+        let mixed_tail = build_tail_messages(
+            &iteration,
+            &root,
+            &agent,
+            &epoch,
+            1,
+            Some(&DeferredTailInput {
+                eligible: &eligible,
+                projected_native: &mixed_projected,
+                previously_projected: &ghost,
+                suppress_native_hints: true,
+            }),
+        )
+        .unwrap();
+        assert!(mixed_tail
+            .iter()
+            .all(|message| !message.content.contains("available natively")));
+        assert!(mixed_tail
+            .iter()
+            .any(|message| message.content.contains("through dynamic_tool")));
+        assert!(mixed_tail
+            .iter()
+            .any(|message| message.content.contains("Tool 'ghost' is no longer available")));
+        let mixed_request = projected_provider_request(&provider, &canonical, &mixed_tail).unwrap();
+        assert!(!native_append_preflight_passes(
+            &provider,
+            &mixed_request,
+            dialect
+        ));
+
+        // Retained-only replan (earlier-boundary ledger) keeps rebuilt bridge cards and passes
+        // adapter preflight; no real volatile instruction is dropped.
+        let retained_ledger = vec![prior_entry];
+        let retained_projected = build_projected_native_set(
+            &eligible,
+            None,
+            &epoch,
+            &[],
+            &retained_ledger,
+            &retained_provenance,
+        )
+        .unwrap();
+        let replan_tail = build_tail_messages(
+            &iteration,
+            &root,
+            &agent,
+            &epoch,
+            1,
+            Some(&DeferredTailInput {
+                eligible: &eligible,
+                projected_native: &retained_projected,
+                previously_projected: &ghost,
+                suppress_native_hints: false,
+            }),
+        )
+        .unwrap();
+        assert!(!replan_tail.is_empty());
+        assert!(replan_tail
+            .iter()
+            .all(|message| !message.content.contains("available natively")));
+        let mut retained_canonical = canonical.clone();
+        retained_canonical.native_tool_appends = retained_ledger;
+        let replan_request =
+            projected_provider_request(&provider, &retained_canonical, &replan_tail).unwrap();
+        assert!(native_append_preflight_passes(
+            &provider,
+            &replan_request,
+            dialect
+        ));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! CTR-DEC-07
 
 use crate::config::{self, EditMode as ConfigEditMode};
+use crate::deferred;
 use crate::events::{self, Identity};
 use crate::executor_bgtask;
 use crate::output;
@@ -29,7 +30,10 @@ use rcode_protocol::{
     ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
     ToolPresentationHints, ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus,
     ToolPreview, ToolResultDisplay, ToolOverlay, ToolRegistry, ToolResultHookPayload, TurnId,
-    WorkspacePolicy,
+    WorkspacePolicy, DeferredToolSet,
+    DeferredToolSelectionAuthority, FileOperation, McpInvocationBinding, McpInvocationRoute,
+    NativeToolSelections, ProjectedNativeToolSet,
+    ToolHandoffReceipt,
     DYNAMIC_TOOL_BRIDGE_NAME, RESERVED_TOOL_ARGUMENTS, TOOL_DESCRIPTION_ARGUMENT,
     validate_tool_description,
 };
@@ -701,6 +705,13 @@ impl ToolRuntimeExecutor {
             .is_some_and(|bound| Arc::ptr_eq(tool, bound))
     }
 
+    fn bound_dynamic_tool_handle(&self) -> Option<Arc<dyn Tool>> {
+        self.bound_dynamic_tool
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Canonical registry visibility is authoritative even when a child scope overrides the
     /// registry service with a retained handle to the bound bridge.
     fn canonical_dynamic_bridge_visible(&self) -> bool {
@@ -860,6 +871,19 @@ impl Tool for TargetIdentityTool {
             .await
     }
 
+    async fn execute_with_route(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        args: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+        route_binding: Option<McpInvocationBinding>,
+    ) -> CoreResult<String> {
+        self.target
+            .execute_with_route(scope, workspace_policy, args, presentation, route_binding)
+            .await
+    }
+
     fn render_result(
         &self,
         call: &ToolCallRequest,
@@ -884,6 +908,7 @@ impl Tool for TargetIdentityTool {
 struct ManagedMeta {
     status: ToolPresentationStatus,
     feedback: ToolFeedback,
+    after_rewritten: bool,
 }
 
 #[async_trait::async_trait]
@@ -1098,6 +1123,12 @@ impl ToolRuntimeExecutor {
         let (result, status) = self
             .execute_call(scope, caller, call, presentation)
             .await;
+        if let Ok(Some(receipt)) =
+            scope.get_inherited::<ToolHandoffReceipt>(&keys::TOOL_HANDOFF_RECEIPT)
+        {
+            // TOOL-API-03: first settled outcome per call_id wins; never overwrites.
+            receipt.try_settle(result.clone());
+        }
         if let Some(owner) = owner {
             if let Some(snapshot) = owner.finish(status, Some(&result)) {
                 events::publish_presentation(
@@ -1120,6 +1151,7 @@ impl ToolRuntimeExecutor {
     ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
         let flags = self.tool_flags.sample();
+        let default_read_chars = flags.default_read_chars;
         let timing = self.bgtask_timing.sample();
         let bgtask_delays = BgTaskDelays {
             auto_after_ms: timing.auto_after_ms,
@@ -1201,8 +1233,115 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         };
-        if let Some(epoch) = epoch.as_ref() {
-            if !epoch.contains_name(&call.name) {
+        // TOOL-API-03: read-only inherited deferred handles; never written by tool_runtime.
+        let deferred_set = match scope.get_inherited::<DeferredToolSet>(&keys::TOOL_DEFERRED) {
+            Ok(value) => value,
+            Err(error) => {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope, caller, &presentation, &call.id, &call.name,
+                        format!("failed to read deferred tool set: {error}"), started,
+                    )
+                    .await;
+            }
+        };
+        let selections = match scope
+            .get_inherited::<NativeToolSelections>(&keys::NATIVE_TOOL_SELECTIONS)
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope, caller, &presentation, &call.id, &call.name,
+                        format!("failed to read native tool selections: {error}"), started,
+                    )
+                    .await;
+            }
+        };
+        let deferred_snapshot = deferred_set.as_ref().map(DeferredToolSet::snapshot);
+        let selection_snapshot = selections.as_ref().map(NativeToolSelections::snapshot);
+        let projected_native = scope
+            .get_inherited::<ProjectedNativeToolSet>(&keys::TOOL_PROJECTED_NATIVE)
+            .ok()
+            .flatten();
+        let handoff_receipt = scope
+            .get_inherited::<ToolHandoffReceipt>(&keys::TOOL_HANDOFF_RECEIPT)
+            .ok()
+            .flatten();
+        let invocation_lineage = scope.lineage();
+        let is_deferred_name = deferred_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get(&call.name))
+            .is_some()
+            || selection_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.get(&call.name))
+                .is_some();
+        let mut direct_native_deferred: Option<(String, u64, ToolDefinition)> = None;
+        let (mut tool, mut definition) = if is_deferred_name {
+            let resolved = match (
+                projected_native.as_ref(),
+                deferred_snapshot.as_ref(),
+                selection_snapshot.as_ref(),
+            ) {
+                (Some(projected), Some(deferred), Some(selections)) => {
+                    deferred::resolve_direct_native(
+                        scope,
+                        &registry,
+                        deferred,
+                        selections,
+                        projected,
+                        epoch.as_ref(),
+                        &overlay,
+                        allowed_tools.as_deref(),
+                        &call.name,
+                    )
+                }
+                _ => None,
+            };
+            match resolved {
+                Some((tool, definition, version)) => {
+                    direct_native_deferred =
+                        Some((call.name.clone(), version, definition.clone()));
+                    (tool, definition)
+                }
+                None => {
+                    return self
+                        .reject_pre_capture(
+                            scope,
+                            caller,
+                            &presentation,
+                            &call.id,
+                            &call.name,
+                            format!("deferred tool '{}' is not projected for direct native dispatch", call.name),
+                            started,
+                            ToolPresentationStatus::Failed,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            if let Some(epoch) = epoch.as_ref() {
+                if !epoch.contains_name(&call.name) {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &call.id,
+                            &call.name,
+                            format!("unknown tool '{}'", call.name),
+                            started,
+                        )
+                        .await;
+                }
+            }
+            let Some((tool, definition)) = registry.resolve_effective_tool(
+                scope,
+                allowed_tools.as_deref(),
+                &overlay,
+                &call.name,
+            ) else {
                 return self
                     .reject_pre_capture_with_start(
                         scope,
@@ -1214,25 +1353,8 @@ impl ToolRuntimeExecutor {
                         started,
                     )
                     .await;
-            }
-        }
-        let Some((mut tool, mut definition)) = registry.resolve_effective_tool(
-            scope,
-            allowed_tools.as_deref(),
-            &overlay,
-            &call.name,
-        ) else {
-            return self
-                .reject_pre_capture_with_start(
-                    scope,
-                    caller,
-                    &presentation,
-                    &call.id,
-                    &call.name,
-                    format!("unknown tool '{}'", call.name),
-                    started,
-                )
-                .await;
+            };
+            (tool, definition)
         };
         let mut resolved_from_overlay = !registry.is_reserved(&call.name)
             && overlay
@@ -1242,6 +1364,7 @@ impl ToolRuntimeExecutor {
         let outer_call_id = id.clone();
         let outer_call_name = name.clone();
         let mut bridge_target_name: Option<String> = None;
+        let mut bridge_deferred: Option<(String, u64, ToolDefinition)> = None;
         let mut outer_background: Option<rcode_protocol::BgTaskOptions> = None;
         let bound_dynamic_bridge = !resolved_from_overlay
             && name == DYNAMIC_TOOL_BRIDGE_NAME
@@ -1448,7 +1571,64 @@ impl ToolRuntimeExecutor {
                         .await;
                 }
             }
-            if !overlay.added().any(|(added, _)| added == target_name.as_str()) {
+            let target_is_deferred = deferred_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.get(&target_name))
+                .is_some()
+                || selection_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.get(&target_name))
+                    .is_some();
+            let resolved_bridge_target: Option<(Arc<dyn Tool>, ToolDefinition, Option<u64>)> =
+                if target_is_deferred {
+                    match (
+                        self.bound_dynamic_tool_handle(),
+                        deferred_snapshot.as_ref(),
+                        selection_snapshot.as_ref(),
+                    ) {
+                        (Some(bound_bridge), Some(deferred), Some(selections)) => {
+                            deferred::resolve_bridge_target(
+                                scope,
+                                &registry,
+                                &bound_bridge,
+                                flags.enable_dynamic_tool,
+                                deferred,
+                                selections,
+                                projected_native.as_ref(),
+                                epoch.as_ref(),
+                                &overlay,
+                                target_allowed_tools.as_deref(),
+                                &target_name,
+                            )
+                            .map(|(tool, definition, version)| (tool, definition, Some(version)))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    if !overlay.added().any(|(added, _)| added == target_name.as_str()) {
+                        return self
+                            .reject_pre_capture_with_start(
+                                scope,
+                                caller,
+                                &presentation,
+                                &id,
+                                &name,
+                                "dynamic_tool target is not a dispatchable explicit overlay addition"
+                                    .to_string(),
+                                started,
+                            )
+                            .await;
+                    }
+                    registry
+                        .resolve_effective_tool(
+                            scope,
+                            target_allowed_tools.as_deref(),
+                            &overlay,
+                            &target_name,
+                        )
+                        .map(|(tool, definition)| (tool, definition, None))
+                };
+            let Some((target_tool, target_definition, deferred_version)) = resolved_bridge_target else {
                 return self
                     .reject_pre_capture_with_start(
                         scope,
@@ -1456,31 +1636,15 @@ impl ToolRuntimeExecutor {
                         &presentation,
                         &id,
                         &name,
-                        "dynamic_tool target is not a dispatchable explicit overlay addition"
-                            .to_string(),
-                        started,
-                    )
-                    .await;
-            }
-            let Some((target_tool, target_definition)) = registry.resolve_effective_tool(
-                scope,
-                target_allowed_tools.as_deref(),
-                &overlay,
-                &target_name,
-            ) else {
-                return self
-                    .reject_pre_capture_with_start(
-                        scope,
-                        caller,
-                        &presentation,
-                        &id,
-                        &name,
-                        "dynamic_tool target is unavailable or has an invalid definition"
+                        "dynamic_tool target is unavailable or not admitted on this route"
                             .to_string(),
                         started,
                     )
                     .await;
             };
+            if let Some(version) = deferred_version {
+                bridge_deferred = Some((target_name.clone(), version, target_definition.clone()));
+            }
             if let Some(description) = outer_description.as_deref() {
                 if !target_arguments.contains_key(TOOL_DESCRIPTION_ARGUMENT) {
                     insert_description(&mut target_arguments, description);
@@ -1949,6 +2113,128 @@ impl ToolRuntimeExecutor {
             }
         }
 
+        // TOOL-API-03: post-TOOL_BEFORE_EXECUTE admission recheck on fresh snapshots and final
+        // target arguments before emitting tool.call.started; routes never switch or fall back.
+        let deferred_recheck_target = if let Some((target_name, version, pinned)) =
+            bridge_deferred.as_ref()
+        {
+            Some((McpInvocationRoute::Bridge, target_name.clone(), *version, pinned.clone()))
+        } else if let Some((target_name, version, pinned)) = direct_native_deferred.as_ref() {
+            Some((McpInvocationRoute::Native, target_name.clone(), *version, pinned.clone()))
+        } else {
+            None
+        };
+        let route_binding: Option<McpInvocationBinding> = if let Some((
+            route,
+            target_name,
+            pinned_version,
+            pinned_definition,
+        )) = deferred_recheck_target
+        {
+            let name_matches = call.name == target_name
+                && bridge_target_name.as_deref() != Some(DYNAMIC_TOOL_BRIDGE_NAME)
+                && match route {
+                    McpInvocationRoute::Bridge => {
+                        bridge_target_name.as_deref() == Some(target_name.as_str())
+                    }
+                    McpInvocationRoute::Native => bridge_target_name.is_none(),
+                };
+            let live_allowed_tools = match sample_allowed_tools(scope) {
+                Ok(allowed) => allowed,
+                Err(_) => return self.reject_pre_capture(
+                    scope, caller, &presentation, &call.id, &call.name,
+                    "failed to re-read agent allowlist".to_string(), started,
+                    ToolPresentationStatus::Failed,
+                ).await,
+            };
+            let live_overlay = match ToolOverlay::merge_inherited(scope) {
+                Ok(overlay) => overlay,
+                Err(_) => return self.reject_pre_capture(
+                    scope, caller, &presentation, &call.id, &call.name,
+                    "failed to re-read tool overlay".to_string(), started,
+                    ToolPresentationStatus::Failed,
+                ).await,
+            };
+            let live_deferred = scope
+                .get_inherited::<DeferredToolSet>(&keys::TOOL_DEFERRED)
+                .ok()
+                .flatten()
+                .map(|set| set.snapshot());
+            let live_selections = scope
+                .get_inherited::<NativeToolSelections>(&keys::NATIVE_TOOL_SELECTIONS)
+                .ok()
+                .flatten()
+                .map(|set| set.snapshot());
+            let live_epoch = scope
+                .get_inherited(&keys::TOOL_CACHE_EPOCH)
+                .ok()
+                .flatten();
+            let live_epoch = live_epoch.as_ref().or(epoch.as_ref());
+            let rechecked = match (route, &live_deferred, &live_selections) {
+                (McpInvocationRoute::Native, Some(deferred), Some(selections)) => projected_native
+                    .as_ref()
+                    .and_then(|projected| {
+                        deferred::resolve_direct_native(
+                            scope,
+                            &registry,
+                            deferred,
+                            selections,
+                            projected,
+                            live_epoch,
+                            &live_overlay,
+                            live_allowed_tools.as_deref(),
+                            &target_name,
+                        )
+                    })
+                    .is_some_and(|(_, definition, version)| {
+                        version == pinned_version && definition == pinned_definition
+                    }),
+                (McpInvocationRoute::Bridge, Some(deferred), Some(selections)) => self
+                    .bound_dynamic_tool_handle()
+                    .and_then(|bound_bridge| {
+                        deferred::resolve_bridge_target(
+                            scope,
+                            &registry,
+                            &bound_bridge,
+                            self.tool_flags.sample().enable_dynamic_tool,
+                            deferred,
+                            selections,
+                            projected_native.as_ref(),
+                            live_epoch,
+                            &live_overlay,
+                            live_allowed_tools.as_deref(),
+                            &target_name,
+                        )
+                    })
+                    .is_some_and(|(_, definition, version)| {
+                        version == pinned_version && definition == pinned_definition
+                    }),
+                _ => false,
+            };
+            if !name_matches || !rechecked {
+                return self
+                    .reject_pre_capture(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("deferred tool '{}' admission was revoked or changed before execution", target_name),
+                        started,
+                        ToolPresentationStatus::Failed,
+                    )
+                    .await;
+            }
+            // Mint ONLY after final normalize_arguments and all post-hook rechecks complete.
+            Some(deferred::mint_route_binding(
+                route,
+                &settlement_call_id,
+                &call.arguments,
+            ))
+        } else {
+            None
+        };
+
         let started_call = if bridge_target_name.is_some() {
             ToolCallRequest {
                 id: settlement_call_id.clone(),
@@ -2154,6 +2440,12 @@ impl ToolRuntimeExecutor {
                 flags.enable_result_capture,
             );
             let work_capture = capture.clone();
+            let work_route_binding = route_binding.clone();
+            let work_handoff_receipt = handoff_receipt.clone();
+            let detail_tracking = Arc::new(Mutex::new(
+                virtual_output::DetailReadTracking::default(),
+            ));
+            let work_detail_tracking = Arc::clone(&detail_tracking);
             let delivery_capture = capture.clone();
             let delivery_inline_scope = inline_scope.clone();
             let factory = move |work_scope: Scope| async move {
@@ -2176,8 +2468,13 @@ impl ToolRuntimeExecutor {
                     work_read_credit_state,
                     work_read_credit_mode,
                     is_bound_read_file,
+                    default_read_chars,
                     is_bound_edit,
                     work_capture,
+                    is_bound_fs,
+                    work_route_binding,
+                    work_handoff_receipt,
+                    work_detail_tracking,
                 )
                 .await
             };
@@ -2259,7 +2556,22 @@ impl ToolRuntimeExecutor {
                                     ToolPresentationStatus::Succeeded
                                 },
                                 feedback: ToolFeedback::Standard,
+                                // Never select detail reads when post-hook provenance is unknown.
+                                after_rewritten: true,
                             });
+                        let detail_receipt = detail_tracking
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .completed
+                            .take();
+                        self.confirm_detail_read_if_eligible(
+                            scope,
+                            caller,
+                            &result,
+                            before_hook_rewrote || meta.after_rewritten,
+                            detail_receipt,
+                            &invocation_lineage,
+                        );
                         self.publish_completed(
                             scope,
                             caller,
@@ -2274,6 +2586,32 @@ impl ToolRuntimeExecutor {
                     }
                 }
                 Err(error) => {
+                    // Post-handoff timeout/cancel: prefer the tool's own settled outcome in the
+                    // lease-owned receipt over a generic timeout/cancel error (TOOL-API-03).
+                    if let Some(outcome) = handoff_receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.outcome(&settlement_call_id))
+                    {
+                        let mut outcome = outcome.clone();
+                        outcome.call_id = settlement_call_id.clone();
+                        outcome.name = settlement_call_name.clone();
+                        let status = if outcome.is_error {
+                            ToolPresentationStatus::Failed
+                        } else {
+                            ToolPresentationStatus::Succeeded
+                        };
+                        self.publish_completed(
+                            scope,
+                            caller,
+                            &presentation,
+                            outcome.clone(),
+                            status,
+                            started,
+                            ToolFeedback::Standard,
+                        )
+                        .await;
+                        return (outcome, status);
+                    }
                     let status = match &error {
                         CoreError::Cancelled => ToolPresentationStatus::Cancelled,
                         _ => ToolPresentationStatus::Failed,
@@ -2349,6 +2687,11 @@ impl ToolRuntimeExecutor {
         let virtual_dispatch = Arc::new(AtomicBool::new(false));
         let image_output = Arc::new(Mutex::new(Vec::new()));
         let execution_tool = Arc::clone(&tool);
+        let detail_tracking = Arc::new(Mutex::new(
+            virtual_output::DetailReadTracking::default(),
+        ));
+        let future_detail_tracking = Arc::clone(&detail_tracking);
+        let future_route_binding = route_binding.clone();
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
@@ -2380,10 +2723,23 @@ impl ToolRuntimeExecutor {
                         )
                         .await
                         .map(ExecutionOutcome::Subagent),
-                    None => execution_tool
-                        .execute_presented(scope, policy, arguments, execution_presentation)
-                        .await
-                        .map(ExecutionOutcome::Output),
+                    None => {
+                        let executed = execution_tool.execute_with_route(
+                            scope,
+                            policy,
+                            arguments,
+                            execution_presentation,
+                            future_route_binding,
+                        );
+                        let output = if is_bound_read_file {
+                            crate::DEFAULT_READ_CHARS
+                                .scope(default_read_chars, executed)
+                                .await
+                        } else {
+                            executed.await
+                        };
+                        output.map(ExecutionOutcome::Output)
+                    }
                 }
             };
             let timed = tokio::time::timeout(
@@ -2391,7 +2747,10 @@ impl ToolRuntimeExecutor {
                 virtual_output::track(
                     Arc::clone(&virtual_dispatch),
                     Arc::clone(&image_output),
-                    capture.track(invocation),
+                    virtual_output::track_detail_read(
+                        future_detail_tracking,
+                        capture.track(invocation),
+                    ),
                 ),
             );
             pin_mut!(timed);
@@ -2484,6 +2843,34 @@ impl ToolRuntimeExecutor {
                 capture.discard();
                 if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
                     extra.discard();
+                    tokio::task::yield_now().await;
+                    // Inner future was dropped above; a post-handoff tool may have recorded its
+                    // terminal outcome-unknown settlement in the shared receipt (TOOL-API-03).
+                    if let Some(outcome) = handoff_receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.outcome(&settlement_call_id))
+                    {
+                        let mut outcome = outcome.clone();
+                        outcome.call_id = settlement_call_id.clone();
+                        outcome.name = settlement_call_name.clone();
+                        let status = if outcome.is_error {
+                            ToolPresentationStatus::Failed
+                        } else {
+                            ToolPresentationStatus::Succeeded
+                        };
+                        self.publish_completed(
+                            scope,
+                            caller,
+                            &presentation,
+                            outcome.clone(),
+                            status,
+                            started,
+                            ToolFeedback::Standard,
+                        )
+                        .await;
+                        extra.finalize();
+                        return (outcome, status);
+                    }
                 }
                 let status = match &error {
                     CoreError::Cancelled => ToolPresentationStatus::Cancelled,
@@ -2511,6 +2898,11 @@ impl ToolRuntimeExecutor {
         let read_clipped = is_bound_read_file
             && !virtual_result
             && read_extra_clipped(presentation.accepted_extra().as_ref());
+        // TOOL-API-03 / MCP-ERR-01: classify raw untruncated target output BEFORE staging or
+        // capping; envelope built-ins classify only on trusted virtual dispatch provenance.
+        let classify_raw = !(is_bound_fs || is_bound_edit) || virtual_result;
+        let raw_is_error = classify_raw && tool.output_is_error(&output);
+        let raw_truncated = classify_raw && tool.output_truncated(&output);
         let mut staged_truncated = false;
         if capture.enabled()
             && !virtual_result
@@ -2526,13 +2918,12 @@ impl ToolRuntimeExecutor {
             call_id: call.id,
             name: call.name,
             output,
-            is_error: false,
-            truncated: false,
+            is_error: raw_is_error,
+            truncated: raw_truncated,
             images: std::mem::take(&mut *image_output.lock().unwrap()),
         };
         if virtual_result && tool.preserve_output(&result.output) {
-            result.is_error = tool.output_is_error(&result.output);
-            result.truncated = tool.output_truncated(&result.output);
+            // Preserve the valid outer envelope for envelope-aware settlement below.
         } else {
             result = output::cap_result(result, workspace_policy.max_output_chars);
             result.truncated |= read_clipped | staged_truncated;
@@ -2595,7 +2986,11 @@ impl ToolRuntimeExecutor {
         } else {
             (output::cap_result(after.result, workspace_policy.max_output_chars), false)
         };
-        result.truncated |= read_clipped;
+        if !after_rewritten {
+            result.is_error |= raw_is_error;
+            result.truncated |= raw_truncated;
+        }
+        result.truncated |= read_clipped | staged_truncated;
         if bridge_target_name.is_some() {
             result.call_id = settlement_call_id.clone();
             result.name = settlement_call_name.clone();
@@ -2630,6 +3025,19 @@ impl ToolRuntimeExecutor {
                 .finalize_result(scope, &mut result, workspace_policy.max_output_chars)
                 .await;
         }
+        let detail_receipt = detail_tracking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .completed
+            .take();
+        self.confirm_detail_read_if_eligible(
+            scope,
+            caller,
+            &result,
+            before_hook_rewrote || after_rewritten,
+            detail_receipt,
+            &invocation_lineage,
+        );
         self.publish_completed(
             scope,
             caller,
@@ -2670,8 +3078,13 @@ impl ToolRuntimeExecutor {
         read_credit_state: Option<Arc<EditState>>,
         read_credit_mode: Option<ConfigEditMode>,
         is_bound_read_file: bool,
+        default_read_chars: usize,
         is_bound_edit: bool,
         capture: CaptureGuard,
+        is_bound_fs: bool,
+        route_binding: Option<McpInvocationBinding>,
+        handoff_receipt: Option<ToolHandoffReceipt>,
+        detail_tracking: Arc<Mutex<virtual_output::DetailReadTracking>>,
     ) -> ToolCallResult {
         capture.observe_scope(&scope);
         let max_output_chars = policy.max_output_chars;
@@ -2724,15 +3137,23 @@ impl ToolRuntimeExecutor {
                         )
                         .await
                         .map(ExecutionOutcome::Subagent),
-                    None => execution_tool
-                        .execute_presented(
+                    None => {
+                        let executed = execution_tool.execute_with_route(
                             &invocation_scope,
                             &policy,
                             arguments,
                             execution_presentation,
-                        )
-                        .await
-                        .map(ExecutionOutcome::Output),
+                            route_binding,
+                        );
+                        let output = if is_bound_read_file {
+                            crate::DEFAULT_READ_CHARS
+                                .scope(default_read_chars, executed)
+                                .await
+                        } else {
+                            executed.await
+                        };
+                        output.map(ExecutionOutcome::Output)
+                    }
                 }
             };
             let timed = tokio::time::timeout(
@@ -2740,7 +3161,10 @@ impl ToolRuntimeExecutor {
                 virtual_output::track(
                     Arc::clone(&virtual_dispatch),
                     Arc::clone(&image_output),
-                    capture.track(invocation),
+                    virtual_output::track_detail_read(
+                        detail_tracking,
+                        capture.track(invocation),
+                    ),
                 ),
             );
             pin_mut!(timed);
@@ -2803,6 +3227,7 @@ impl ToolRuntimeExecutor {
         }
         preview.finish();
 
+        let mut hook_rewrote_after = before_hook_rewrote;
         let (result, status, feedback) = match executed {
             Ok(ExecutionOutcome::Output(output))
             | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => {
@@ -2812,6 +3237,11 @@ impl ToolRuntimeExecutor {
                     && read_extra_clipped(presentation.accepted_extra().as_ref());
                 let mut output = output;
                 let mut staged_truncated = false;
+                // TOOL-API-03: raw pre-budget classification on non-envelope tools (and trusted
+                // virtual dispatch for envelope built-ins), never on disk-only lookalike JSON.
+                let classify_raw = !(is_bound_fs || is_bound_edit) || virtual_result;
+                let raw_is_error = classify_raw && tool.output_is_error(&output);
+                let raw_truncated = classify_raw && tool.output_truncated(&output);
                 if capture.enabled()
                     && !virtual_result
                     && !output.is_empty()
@@ -2825,13 +3255,12 @@ impl ToolRuntimeExecutor {
                     call_id: call_id.clone(),
                     name: tool_name.clone(),
                     output,
-                    is_error: false,
-                    truncated: false,
+                    is_error: raw_is_error,
+                    truncated: raw_truncated,
                     images: std::mem::take(&mut *image_output.lock().unwrap()),
                 };
                 if virtual_result && tool.preserve_output(&result.output) {
-                    result.is_error = tool.output_is_error(&result.output);
-                    result.truncated = tool.output_truncated(&result.output);
+                    // Preserve valid outer envelope for envelope-aware settlement below.
                 } else {
                     result = output::cap_result(result, max_output_chars);
                     result.truncated |= read_clipped | staged_truncated;
@@ -2850,6 +3279,7 @@ impl ToolRuntimeExecutor {
                 // Compare before the post-hook cap so an expanded rewrite that is bounded back to
                 // the original bytes still counts as an actual hook change.
                 let after_rewritten = after.result != authoritative_result;
+                hook_rewrote_after = after_rewritten;
                 if after.result.output == authoritative_result.output {
                     after.result.truncated |= authoritative_result.truncated;
                 }
@@ -2862,6 +3292,7 @@ impl ToolRuntimeExecutor {
                     presentation.mark_hook_rewritten();
                 }
                 if let Err(error) = after_outcome {
+                    hook_rewrote_after = true;
                     release_bgtask_wait_receipt(&scope, &wait_execution_id);
                     read_credit.discard();
                     capture.discard();
@@ -2896,7 +3327,11 @@ impl ToolRuntimeExecutor {
                     } else {
                         (output::cap_result(after.result, max_output_chars), false)
                     };
-                    result.truncated |= read_clipped;
+                    if !after_rewritten {
+                        result.is_error |= raw_is_error;
+                        result.truncated |= raw_truncated;
+                    }
+                    result.truncated |= read_clipped | staged_truncated;
                     result.call_id = call_id.clone();
                     result.name = settlement_name.clone();
                     let status = if result.is_error {
@@ -2949,6 +3384,29 @@ impl ToolRuntimeExecutor {
                 capture.discard();
                 if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
                     extra.discard();
+                    tokio::task::yield_now().await;
+                    if let Some(outcome) = handoff_receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.outcome(&call_id))
+                    {
+                        let mut outcome = outcome.clone();
+                        outcome.call_id = call_id.clone();
+                        outcome.name = settlement_name.clone();
+                        if let Some(receipt) = handoff_receipt.as_ref() {
+                            receipt.try_settle(outcome.clone());
+                        }
+                        let status = if outcome.is_error {
+                            ToolPresentationStatus::Failed
+                        } else {
+                            ToolPresentationStatus::Succeeded
+                        };
+                        *meta.lock().unwrap_or_else(PoisonError::into_inner) = Some(ManagedMeta {
+                            status,
+                            feedback: ToolFeedback::Standard,
+                            after_rewritten: true,
+                        });
+                        return outcome;
+                    }
                 }
                 let status = match &error {
                     CoreError::Cancelled => ToolPresentationStatus::Cancelled,
@@ -2969,8 +3427,74 @@ impl ToolRuntimeExecutor {
                 (result, status, ToolFeedback::Standard)
             }
         };
-        *meta.lock().unwrap_or_else(PoisonError::into_inner) = Some(ManagedMeta { status, feedback });
+        *meta.lock().unwrap_or_else(PoisonError::into_inner) = Some(ManagedMeta {
+            status,
+            feedback,
+            after_rewritten: hook_rewrote_after,
+        });
+        if let Some(receipt) = handoff_receipt.as_ref() {
+            receipt.try_settle(result.clone());
+        }
         result
+    }
+
+    /// Post-final-output provider-confirmed detail selection (`TOOL-API-03`, `MCP-API-04`).
+    ///
+    /// Never rewrites `result`, never calls `NativeToolSelections::select`, and ignores
+    /// `Ok(false)`/`Err`/absent authority without side effects on the settled read result.
+    fn confirm_detail_read_if_eligible(
+        &self,
+        scope: &Scope,
+        caller: &CallerContext,
+        result: &ToolCallResult,
+        hook_rewritten: bool,
+        receipt: Option<virtual_output::DetailReadReceipt>,
+        expected_lineage: &[rcode_core::ScopeId],
+    ) {
+        let Some(receipt) = receipt else { return; };
+        if hook_rewritten
+            || result.is_error
+            || !receipt.outer_success
+            || !receipt.delivered_provider_excerpt_nonempty
+            || scope.cancellation().is_cancelled()
+            || scope.lineage().as_ref() != expected_lineage
+        {
+            return;
+        }
+        let request = &receipt.request;
+        if request.intent != FileOperation::Read
+            || !request.path.strip_prefix("tools/").is_some_and(|r| !r.is_empty())
+        {
+            return;
+        }
+        let (Ok(agent), Ok(turn)) = (
+            events::require_agent_context(scope),
+            events::require_turn_state(scope),
+        ) else {
+            return;
+        };
+        if agent.session_id != caller.session_id
+            || turn.session_id != caller.session_id
+            || request.agent.session_id != caller.session_id
+            || request.turn.session_id != caller.session_id
+            || request.agent.agent_id != agent.agent_id
+            || request.turn.agent_id != turn.agent_id
+        {
+            return;
+        }
+        let Ok(Some(selections)) =
+            scope.get_inherited::<NativeToolSelections>(&keys::NATIVE_TOOL_SELECTIONS)
+        else {
+            return;
+        };
+        if selections.session_id() != &caller.session_id {
+            return;
+        }
+        let Some(authority) = scope.service::<dyn DeferredToolSelectionAuthority>() else {
+            return;
+        };
+        // `request` was pinned with the exact `detail_max_chars` budget passed to provider read.
+        let _ = authority.confirm_detail_read(scope, request, &receipt.version);
     }
 
     /// Rejects an explicit background request when the background facility is disabled.

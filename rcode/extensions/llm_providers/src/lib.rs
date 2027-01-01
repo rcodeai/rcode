@@ -12,6 +12,7 @@
 #[cfg(feature = "anthropic")]
 mod anthropic;
 mod config;
+mod native_append;
 mod catalog;
 mod commands;
 mod usage;
@@ -875,6 +876,7 @@ fn provider_settings(
         base_url,
         chat_protocol: entry.chat_protocol.clone(),
         thinking_source: entry.thinking_source.unwrap_or_default(),
+        native_tool_append: entry.native_tool_append,
         native_context_scope: entry.native_context_scope.clone(),
         api_key,
         default_timeout_ms: entry.default_timeout_ms,
@@ -1280,6 +1282,7 @@ mod tests {
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: Default::default(),
+            native_tool_append: false,
         }
     }
 

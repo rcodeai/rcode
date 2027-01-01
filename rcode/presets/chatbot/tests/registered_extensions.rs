@@ -40,6 +40,11 @@ async fn generated_registry_discovers_config_data_store_and_skills_with_generic_
         generated.iter().filter(|extension| extension.name() == "skills").count(),
         1
     );
+    // MCP-ACC-01 / PBOT-API-01: rcode-mcp is a direct dependency and is auto-discovered once.
+    assert_eq!(
+        generated.iter().filter(|extension| extension.name() == "mcp").count(),
+        1
+    );
 
     let mut isolated = ExtensionRegistry::new();
     isolated

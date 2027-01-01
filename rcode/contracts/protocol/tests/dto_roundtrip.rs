@@ -1532,6 +1532,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         max_retries: Some(3),
         thinking_level: None,
         extra: args(&[("reasoning_effort", json!("medium"))]),
+        native_tool_appends: Vec::new(),
     };
     let encoded = serde_json::to_string(&request).expect("serialize");
     let decoded: LlmRequest = serde_json::from_str(&encoded).expect("deserialize");
@@ -1556,6 +1557,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
 
     let with_thinking_level = LlmRequest {
         thinking_level: Some(ThinkingLevel::High),
+        native_tool_appends: Vec::new(),
         ..request.clone()
     };
     let encoded = serde_json::to_value(&with_thinking_level).expect("serialize");
@@ -1564,6 +1566,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     assert_eq!(decoded.thinking_level, Some(ThinkingLevel::High));
     let with_explicit_none = LlmRequest {
         thinking_level: Some(ThinkingLevel::None),
+        native_tool_appends: Vec::new(),
         ..request.clone()
     };
     let encoded = serde_json::to_value(&with_explicit_none).expect("serialize explicit none");
@@ -1879,6 +1882,7 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
         max_retries: None,
         thinking_level: None,
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     };
 
     let encoded = serde_json::to_value(&base).expect("LlmRequest must serialize");
@@ -1915,6 +1919,7 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
         timeout_ms: Some(0),
         streaming_timeout_ms: Some(0),
         max_retries: Some(0),
+        native_tool_appends: Vec::new(),
         ..base.clone()
     };
     let encoded = serde_json::to_value(&disabled).expect("LlmRequest must serialize");
@@ -1942,6 +1947,7 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
         timeout_ms: Some(30_000),
         streaming_timeout_ms: Some(12_000),
         max_retries: Some(5),
+        native_tool_appends: Vec::new(),
         ..base
     };
     let encoded = serde_json::to_value(&explicit).expect("LlmRequest must serialize");

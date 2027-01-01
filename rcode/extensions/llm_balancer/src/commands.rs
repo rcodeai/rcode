@@ -31,7 +31,7 @@ impl SharedCommand for BalanceCommand {
             Err(error) => Err(error),
         };
         let (status, content) = match &result {
-            Ok(outcome) => (if outcome.pending > 0 { ActivityStatus::Partial } else if outcome.moved == 0 { ActivityStatus::NoOp } else { ActivityStatus::Succeeded }, format!("Balance rebalance: {} moved, {} pending, {} unchanged.", outcome.moved, outcome.pending, outcome.unchanged)),
+            Ok(outcome) => rebalance_feedback(outcome),
             Err(CoreError::Cancelled) => (ActivityStatus::Cancelled, "Balance rebalance cancelled.".to_string()),
             Err(_) => (ActivityStatus::Failed, "Balance rebalance failed.".to_string()),
         };
@@ -43,6 +43,12 @@ impl SharedCommand for BalanceCommand {
         result.map(|_| CommandOutput::presented(Presentation::message(content), false))
     }
 }
+// Spec: BAL-API-05 — exact summary wording is owned once by RebalanceOutcome::message.
+fn rebalance_feedback(outcome: &rcode_protocol::RebalanceOutcome) -> (ActivityStatus, String) {
+    let status = if outcome.pending > 0 { ActivityStatus::Partial } else if outcome.moved == 0 { ActivityStatus::NoOp } else { ActivityStatus::Succeeded };
+    (status, outcome.message())
+}
+
 fn balance_output(groups: &[BalanceGroup]) -> CommandOutput {
     let mut p = Presentation::popup("Provider balance\n");
     if groups.is_empty() { p.template.push_str("No balanced providers are enabled."); }
@@ -69,6 +75,22 @@ fn balance_output(groups: &[BalanceGroup]) -> CommandOutput {
 mod tests {
     use super::*;
     use rcode_protocol::{BalanceHealth, BalanceMember};
+
+    // Spec: BAL-API-05, BAL-ACC-04
+    #[test]
+    fn rebalance_feedback_uses_shared_message_and_status_mapping() {
+        use rcode_protocol::RebalanceOutcome;
+        let noop = rebalance_feedback(&RebalanceOutcome { moved: 0, pending: 0, unchanged: 3 });
+        assert_eq!(noop.0, ActivityStatus::NoOp);
+        assert_eq!(noop.1, "Balance rebalance: 0 moved, 0 pending, 3 unchanged.");
+        let moved = rebalance_feedback(&RebalanceOutcome { moved: 2, pending: 0, unchanged: 1 });
+        assert_eq!(moved.0, ActivityStatus::Succeeded);
+        assert_eq!(moved.1, "Balance rebalance: 2 moved, 0 pending, 1 unchanged.");
+        let queued = rebalance_feedback(&RebalanceOutcome { moved: 0, pending: 2, unchanged: 1 });
+        assert_eq!(queued.0, ActivityStatus::Partial);
+        assert_eq!(queued.1, "Balance rebalance: 0 applied, 2 queued, 1 unchanged. Queued moves take effect on the next safe request for each agent. Active requests and native continuations stay on their current provider. No restart required.");
+        assert_eq!(queued.1, RebalanceOutcome { moved: 0, pending: 2, unchanged: 1 }.message());
+    }
 
     #[test]
     fn balance_output_contains_health_load_and_safe_names() {

@@ -402,6 +402,7 @@ fn llm_request() -> LlmRequest {
         max_retries: Some(0),
         thinking_level: None,
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     }
 }
 

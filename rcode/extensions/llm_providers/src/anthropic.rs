@@ -61,6 +61,7 @@ fn supports_anthropic_prompt_cache(model: &str) -> bool {
 pub struct AnthropicProvider {
     wire: WireClient,
     native_binding: NativeBinding,
+    native_tool_append: bool,
 }
 
 impl AnthropicProvider {
@@ -93,6 +94,7 @@ impl AnthropicProvider {
             settings.native_context_scope.clone(),
             native_key,
         )?;
+        let native_tool_append = settings.native_tool_append;
         let wire = WireClient::new(
             client,
             provider_id.into(),
@@ -106,15 +108,36 @@ impl AnthropicProvider {
         Ok(Self {
             wire,
             native_binding,
+            native_tool_append,
         })
     }
+
+    /// Derives the lineage capability from the canonical pinned header snapshot shared by
+    /// advertisement, preflight, complete and stream (`LLM-API-03`).
+    fn lineage_capability(
+        &self,
+        credential: &DispatchCredential,
+    ) -> NativeContinuationCapability {
+        let mut scope_credential = credential.clone();
+        crate::native_append::canonicalize_anthropic_scope_headers(
+            scope_credential.headers_mut(),
+            self.native_tool_append,
+        );
+        self.native_binding.capability(&self.wire, &scope_credential)
+    }
+
+    fn advertised_capability(&self) -> Option<NativeContinuationCapability> {
+        let credential = self.wire.resolve_dispatch().ok()?;
+        Some(self.lineage_capability(&credential))
+    }
+
     #[cfg(test)]
     fn prepare_request(
         &self,
         req: &LlmRequest,
         stream: bool,
     ) -> CoreResult<PreparedAnthropicRequest> {
-        let capability = self.native_binding.current(&self.wire);
+        let capability = self.advertised_capability();
         self.prepare_request_with_capability(req, stream, capability.as_ref())
     }
 
@@ -130,17 +153,20 @@ impl AnthropicProvider {
                 .prompt_cache_settings()
                 .is_some_and(|policy| policy.explicit_writes)
             && supports_anthropic_prompt_cache(&req.model);
+        let append_capability = self.native_tool_append_capability(&req.model);
         let (body, native_continuation) = request_body(
             req,
             stream,
             self.wire.provider_id(),
             capability,
             cache_control,
+            append_capability.as_ref(),
+            self.wire.endpoint_str(),
         )?;
         Ok(PreparedAnthropicRequest {
             body,
             native_continuation,
-            redirect_mode: if cache_control {
+            redirect_mode: if cache_control || !req.native_tool_appends.is_empty() {
                 RedirectMode::Disabled
             } else {
                 RedirectMode::Normal
@@ -169,8 +195,13 @@ impl AnthropicProvider {
         req: &LlmRequest,
     ) -> CoreResult<(LlmResponse, bool)> {
         crate::images::validate_vision(scope, req, self.wire.provider_id())?;
-        let credential = self.wire.resolve_dispatch()?;
-        let capability = self.native_binding.capability(&self.wire, &credential);
+        let mut credential = self.wire.resolve_dispatch()?;
+        crate::native_append::apply_anthropic_headers(
+            credential.headers_mut(),
+            self.native_tool_append,
+            !req.native_tool_appends.is_empty(),
+        )?;
+        let capability = self.lineage_capability(&credential);
         let prepared =
             self.prepare_request_with_capability(req, false, Some(&capability))?;
         let PreparedAnthropicRequest {
@@ -203,8 +234,13 @@ impl AnthropicProvider {
         req: &LlmRequest,
     ) -> CoreResult<(LlmEventStream, bool)> {
         crate::images::validate_vision(scope, req, self.wire.provider_id())?;
-        let credential = self.wire.resolve_dispatch()?;
-        let capability = self.native_binding.capability(&self.wire, &credential);
+        let mut credential = self.wire.resolve_dispatch()?;
+        crate::native_append::apply_anthropic_headers(
+            credential.headers_mut(),
+            self.native_tool_append,
+            !req.native_tool_appends.is_empty(),
+        )?;
+        let capability = self.lineage_capability(&credential);
         let prepared =
             self.prepare_request_with_capability(req, true, Some(&capability))?;
         let PreparedAnthropicRequest {
@@ -276,7 +312,38 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn native_continuation(&self) -> Option<NativeContinuationCapability> {
-        self.native_binding.current(&self.wire)
+        self.advertised_capability()
+    }
+
+    // Spec: PROTO-API-05, LLM-API-03: opt-in mechanism only; no model or URL allowlist.
+    fn native_tool_append_capability(
+        &self,
+        _model: &str,
+    ) -> Option<rcode_protocol::NativeToolAppendCapability> {
+        if !self.native_tool_append {
+            return None;
+        }
+        Some(rcode_protocol::NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            endpoint: self.wire.endpoint_str().to_string(),
+            supports_replace: true,
+            supports_remove: true,
+        })
+    }
+
+    fn preflight_native_tool_appends(&self, request: &LlmRequest) -> bool {
+        let built = (|| -> CoreResult<()> {
+            let mut credential = self.wire.resolve_dispatch()?;
+            crate::native_append::apply_anthropic_headers(
+                credential.headers_mut(),
+                self.native_tool_append,
+                !request.native_tool_appends.is_empty(),
+            )?;
+            let capability = self.lineage_capability(&credential);
+            self.prepare_request_with_capability(request, false, Some(&capability))?;
+            Ok(())
+        })();
+        built.is_ok()
     }
 
     // Spec: PROTO-API-05, LLM-API-03: Anthropic Messages receives labelled user notices for
@@ -364,12 +431,21 @@ fn request_body(
     provider_id: &str,
     capability: Option<&NativeContinuationCapability>,
     cache_control: bool,
+    append_capability: Option<&rcode_protocol::NativeToolAppendCapability>,
+    resolved_endpoint: &str,
 ) -> CoreResult<(Value, Option<NativeContinuationContext>)> {
     if req.extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY) {
         return Err(external("Anthropic Messages cannot replay native compaction"));
     }
+    let canonical_prefix_len = crate::native_append::validate_ledger(
+        provider_id,
+        req,
+        append_capability,
+        NativeContinuationDialect::AnthropicMessages,
+        resolved_endpoint,
+    )?;
     let native_continuation = continuation_context(req, provider_id, capability)?;
-    let (system, messages) = build_messages(req, provider_id, capability)?;
+    let (system, messages) = build_messages(req, provider_id, capability, canonical_prefix_len)?;
     let mut body = Map::new();
     body.insert("model".to_string(), Value::String(req.model.clone()));
     body.insert(
@@ -430,22 +506,54 @@ fn mailbox_source(message: &DialogMessage) -> Option<&str> {
         .filter(|source| !source.is_empty())
 }
 
+struct AnthropicTurn {
+    start: usize,
+    end: usize,
+    assistant: bool,
+    blocks: Vec<Value>,
+}
+
+fn anthropic_turn_value(turn: &AnthropicTurn) -> Value {
+    json!({
+        "role": if turn.assistant { "assistant" } else { "user" },
+        "content": &turn.blocks,
+    })
+}
+
+/// Standalone `role: "system"` append blocks must follow a `user` turn and precede an
+/// `assistant` turn or end `messages` (`LLM-API-03`).
+fn valid_anthropic_append_placement(messages: &[Value]) -> bool {
+    for (index, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(Value::as_str) != Some("system") {
+            continue;
+        }
+        let prev_user = index > 0
+            && messages[index - 1].get("role").and_then(Value::as_str) == Some("user");
+        let next_assistant_or_end = index + 1 == messages.len()
+            || messages[index + 1].get("role").and_then(Value::as_str) == Some("assistant");
+        if !prev_user || !next_assistant_or_end {
+            return false;
+        }
+    }
+    true
+}
+
 fn build_messages(
     req: &LlmRequest,
     provider_id: &str,
     capability: Option<&NativeContinuationCapability>,
+    canonical_prefix_len: usize,
 ) -> CoreResult<(Option<String>, Vec<Value>)> {
     validate_tool_pairs(req, provider_id)?;
     let first_active = active_tool_history_start(&req.messages);
-    let canonical_prefix_len =
-        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     let mut system_parts: Vec<&str> = Vec::new();
     if let Some(system) = &req.system_prompt {
         if !system.is_empty() {
             system_parts.push(system.as_str());
         }
     }
-    let mut messages: Vec<(bool, Vec<Value>)> = Vec::new();
+    let has_ledger = !req.native_tool_appends.is_empty();
+    let mut turns: Vec<AnthropicTurn> = Vec::new();
     let mut replayed_native_assistant = false;
     for (index, message) in req.messages.iter().enumerate() {
         let images = crate::images::attachments(message)?;
@@ -545,13 +653,77 @@ fn build_messages(
         if blocks.is_empty() && native_content.is_none() {
             continue;
         }
-        match messages.last_mut() {
-            Some((last_assistant, last_blocks)) if *last_assistant == assistant => {
-                last_blocks.extend(blocks);
+        let can_merge = turns.last().is_some_and(|last| {
+            last.assistant == assistant
+                && if has_ledger {
+                    last.end == index && (last.start < canonical_prefix_len) == !volatile
+                } else {
+                    true
+                }
+        });
+        if can_merge {
+            if let Some(last) = turns.last_mut() {
+                last.blocks.extend(blocks);
+                last.end = index + 1;
             }
-            _ => messages.push((assistant, blocks)),
+        } else {
+            turns.push(AnthropicTurn {
+                start: index,
+                end: index + 1,
+                assistant,
+                blocks,
+            });
         }
     }
+
+    let canonical_turns: Vec<&AnthropicTurn> = turns
+        .iter()
+        .filter(|turn| turn.start < canonical_prefix_len)
+        .collect();
+    let volatile_values: Vec<Value> = turns
+        .iter()
+        .filter(|turn| turn.start >= canonical_prefix_len)
+        .map(anthropic_turn_value)
+        .collect();
+
+    let messages = if !has_ledger {
+        turns.iter().map(anthropic_turn_value).collect::<Vec<Value>>()
+    } else {
+        let mut canonical_values = Vec::new();
+        let mut cursor = 0usize;
+        for entry in &req.native_tool_appends {
+            let boundary = entry.before_message;
+            if boundary > canonical_prefix_len
+                || canonical_turns[cursor.min(canonical_turns.len())..]
+                    .iter()
+                    .any(|turn| turn.start < boundary && boundary < turn.end)
+            {
+                return Err(external(format!(
+                    "{provider_id} native tool append boundary splits a canonical wire turn"
+                )));
+            }
+            while cursor < canonical_turns.len() && canonical_turns[cursor].end <= boundary {
+                canonical_values.push(anthropic_turn_value(canonical_turns[cursor]));
+                cursor += 1;
+            }
+            canonical_values.push(crate::native_append::anthropic_ledger_message(entry));
+        }
+        while cursor < canonical_turns.len() {
+            canonical_values.push(anthropic_turn_value(canonical_turns[cursor]));
+            cursor += 1;
+        }
+        let mut with_volatile = canonical_values;
+        with_volatile.extend(volatile_values.iter().cloned());
+        if !valid_anthropic_append_placement(&with_volatile) {
+            // Never silently discard volatile tail notices: real dynamic instructions or
+            // notices must survive, and a conflicting new tail append delta must fail
+            // preflight so Runtime replans by deferring only that new delta (`AGT-API-11`).
+            return Err(external(format!(
+                "{provider_id} native tool append placement conflicts with volatile tail notices"
+            )));
+        }
+        with_volatile
+    };
 
     if messages.is_empty() {
         return Err(external(
@@ -563,16 +735,6 @@ fn build_messages(
     } else {
         Some(system_parts.join("\n\n"))
     };
-    let messages = messages
-        .into_iter()
-        .map(|(assistant, blocks)| {
-            let role = if assistant { "assistant" } else { "user" };
-            json!({
-                "role": role,
-                "content": blocks,
-            })
-        })
-        .collect();
     Ok((system, messages))
 }
 
@@ -1764,6 +1926,7 @@ mod prompt_cache_tests {
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         };
         let policy = scope.map(|scope| PromptCacheConfig {
             scope: scope.to_string(),
@@ -1803,6 +1966,7 @@ mod prompt_cache_tests {
             streaming_timeout_ms: None,
             max_retries: Some(0),
             extra: Map::new(),
+            native_tool_appends: Vec::new(),
         }
     }
     #[test]
@@ -1822,7 +1986,8 @@ mod prompt_cache_tests {
         }));
         req.messages.push(tool);
         req.messages.push(DialogMessage::user("continue", 4));
-        let (_, messages) = super::build_messages(&req, "anthropic", None).unwrap();
+        let canonical_len = req.messages.len();
+        let (_, messages) = super::build_messages(&req, "anthropic", None, canonical_len).unwrap();
         assert_eq!(messages[0]["content"][0]["text"], "question");
         assert_eq!(messages[0]["content"][1]["source"]["media_type"], "image/png");
         assert_eq!(messages[0]["content"][1]["source"]["data"], "YWJj");
@@ -2039,6 +2204,7 @@ mod model_listing_tests {
                 api_key: Some(ApiKeySource::Env("MODEL_LISTING_KEY".to_string())),
                 default_timeout_ms: Some(1_000),
                 default_max_retries: Some(1),
+                native_tool_append: false,
                 ..ProviderSettings::default()
             },
             env.clone(),
@@ -2091,3 +2257,442 @@ mod model_listing_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod native_tool_append_tests {
+    use super::*;
+    use crate::config::ThinkingSource;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{NativeToolAppend, ToolDefinition, NATIVE_COMPACTION_KEY, VOLATILE_TAIL_KEY};
+
+    fn tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: format!("{name} description"),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn append(before_message: usize, add: &[&str], remove: &[&str]) -> NativeToolAppend {
+        NativeToolAppend {
+            before_message,
+            add: add.iter().map(|name| tool(name)).collect(),
+            remove: remove.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    fn provider(base_url: &str, opted_in: bool) -> AnthropicProvider {
+        let settings = ProviderSettings {
+            base_url: base_url.to_string(),
+            thinking_source: ThinkingSource::LiveFirst,
+            native_tool_append: opted_in,
+            native_context_scope: Some("append-test-scope".to_string()),
+            extra_headers: [("anthropic-beta".to_string(), "existing-beta".to_string())]
+                .into_iter()
+                .collect(),
+            ..ProviderSettings::default()
+        };
+        AnthropicProvider::new(
+            "anthropic",
+            settings,
+            Arc::new(crate::config::SystemEnv),
+        )
+        .expect("build Anthropic provider")
+    }
+
+    fn shared_key_provider(
+        key: &Arc<NativeKey>,
+        base_url: &str,
+        headers: &[(&str, &str)],
+        api_key: Option<&str>,
+        opted_in: bool,
+    ) -> AnthropicProvider {
+        let settings = ProviderSettings {
+            base_url: base_url.to_string(),
+            thinking_source: ThinkingSource::LiveFirst,
+            native_tool_append: opted_in,
+            api_key: api_key.map(|key| {
+                crate::config::ApiKeySource::Secret(secrecy::SecretString::from(key.to_string()))
+            }),
+            extra_headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            ..ProviderSettings::default()
+        };
+        AnthropicProvider::with_client(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "anthropic",
+            settings,
+            Arc::new(crate::config::SystemEnv),
+            None,
+            Some(Arc::clone(key)),
+        )
+        .expect("build shared-key Anthropic provider")
+    }
+
+    // Spec: LLM-API-02, LLM-API-03, LLM-ACC-19(c): the canonical lineage scope pins the opted-in
+    // wire version and excludes only the volatile append beta token, while every other header
+    // and credential stays bound.
+    #[test]
+    fn automatic_scope_binds_pinned_version_and_headers_but_excludes_append_beta() {
+        let key = NativeKey::ephemeral().expect("random key");
+        let endpoint = "http://127.0.0.1:18093/v1";
+        let base = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "configured"),
+                ("anthropic-beta", "existing-beta"),
+            ],
+            Some("sk-test"),
+            true,
+        );
+        let advertised = base.native_continuation().expect("automatic capability").scope;
+
+        let with_append_beta = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "configured"),
+                (
+                    "anthropic-beta",
+                    "existing-beta,inline-tools-2026-09-15",
+                ),
+            ],
+            Some("sk-test"),
+            true,
+        );
+        assert_eq!(
+            with_append_beta.native_continuation().unwrap().scope,
+            advertised
+        );
+
+        let only_append_beta = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "configured"),
+                ("anthropic-beta", "inline-tools-2026-09-15"),
+            ],
+            Some("sk-test"),
+            true,
+        );
+        let without_beta = shared_key_provider(
+            &key,
+            endpoint,
+            &[("x-test-header", "configured")],
+            Some("sk-test"),
+            true,
+        );
+        assert_eq!(
+            only_append_beta.native_continuation().unwrap().scope,
+            without_beta.native_continuation().unwrap().scope
+        );
+
+        let other_beta = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "configured"),
+                ("anthropic-beta", "other-beta"),
+            ],
+            Some("sk-test"),
+            true,
+        );
+        let other_header = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "changed"),
+                ("anthropic-beta", "existing-beta"),
+            ],
+            Some("sk-test"),
+            true,
+        );
+        let other_credential = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "configured"),
+                ("anthropic-beta", "existing-beta"),
+            ],
+            Some("sk-other"),
+            true,
+        );
+        let non_opted = shared_key_provider(
+            &key,
+            endpoint,
+            &[
+                ("x-test-header", "configured"),
+                ("anthropic-beta", "existing-beta"),
+            ],
+            Some("sk-test"),
+            false,
+        );
+        for changed in [other_beta, other_header, other_credential, non_opted] {
+            assert_ne!(
+                changed.native_continuation().unwrap().scope,
+                advertised
+            );
+        }
+    }
+
+    // Spec: LLM-ACC-19(b), LLM-ACC-19(c)
+    #[test]
+    fn anthropic_append_capability_and_wire_blocks() {
+        let opted = provider("http://127.0.0.1:18089/proxy/v1", true);
+        for model in ["", "future-model-2099", "totally-custom:variant"] {
+            let cap = opted.native_tool_append_capability(model).expect("opted-in capability");
+            assert_eq!(cap.dialect, NativeContinuationDialect::AnthropicMessages);
+            assert_eq!(cap.endpoint, opted.wire.endpoint_str());
+            assert!(cap.endpoint.starts_with("http://127.0.0.1:18089/proxy/v1/messages"));
+            assert!(cap.supports_replace && cap.supports_remove);
+        }
+        assert!(provider("https://api.anthropic.com/v1", false)
+            .native_tool_append_capability("any")
+            .is_none());
+
+        // Settled tool batch followed by assistant text; boundary 2 sits after the complete
+        // tool-result user turn and directly before the next assistant turn.
+        let call = rcode_protocol::ToolCallRequest {
+            id: "call_1".to_string(),
+            name: "base_tool".to_string(),
+            arguments: Map::new(),
+        };
+        let assistant_call = DialogMessage::assistant("", vec![call.clone()], 1);
+        let tool_result = DialogMessage::tool_result(
+            &rcode_protocol::ToolCallResult {
+                call_id: "call_1".to_string(),
+                name: "base_tool".to_string(),
+                output: "done".to_string(),
+                is_error: false,
+                truncated: false,
+                images: Vec::new(),
+            },
+            2,
+        );
+        let mut req = LlmRequest {
+            provider: "anthropic".to_string(),
+            model: "any-model".to_string(),
+            system_prompt: None,
+            messages: vec![
+                assistant_call,
+                tool_result,
+                DialogMessage::assistant("next", Vec::new(), 3),
+            ],
+            tools: vec![tool("base_tool")],
+            native_tool_appends: vec![append(2, &["mcp_read"], &["stale_tool"])],
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: Map::new(),
+        };
+        let cap = opted.native_tool_append_capability(&req.model);
+        let (body, _) = request_body(
+            &req,
+            false,
+            "anthropic",
+            None,
+            false,
+            cap.as_ref(),
+            opted.wire.endpoint_str(),
+        )
+        .expect("valid Anthropic append body");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["name"], json!("base_tool"));
+        let messages = body["messages"].as_array().unwrap();
+        let system_pos = messages
+            .iter()
+            .position(|m| m["role"] == json!("system"))
+            .expect("standalone system append message");
+        assert_eq!(messages[system_pos - 1]["role"], json!("user"));
+        assert_eq!(messages[system_pos + 1]["role"], json!("assistant"));
+        assert_eq!(messages[system_pos - 1]["content"][0]["type"], json!("tool_result"));
+        let blocks = messages[system_pos]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], json!("tool_addition"));
+        let definition = &blocks[0]["tool"]["definition"];
+        assert_eq!(definition["name"], json!("mcp_read"));
+        assert!(definition.get("input_schema").is_some());
+        assert!(definition.get("strict").is_none());
+        assert!(definition.get("defer_loading").is_none());
+        assert!(definition.get("cache_control").is_none());
+        assert_eq!(blocks[1]["type"], json!("tool_removal"));
+        assert_eq!(blocks[1]["tool"]["type"], json!("tool_reference"));
+        assert_eq!(blocks[1]["tool"]["name"], json!("stale_tool"));
+        req.native_tool_appends.clear();
+        assert!(opted.preflight_native_tool_appends(&req));
+    }
+
+    // Spec: AGT-API-11, LLM-API-03: real volatile cards never silently disappear; a
+    // tail-boundary append block conflicting with volatile notices fails preflight/builder
+    // so Runtime can defer only the new delta and keep required cards.
+    #[test]
+    fn anthropic_volatile_tail_conflict_rejects_instead_of_dropping() {
+        let opted = provider("http://127.0.0.1:18090/v1", true);
+        let mut volatile = DialogMessage::system("volatile runtime card", 9);
+        volatile.extra.insert(VOLATILE_TAIL_KEY.to_string(), json!(true));
+        let mut req = LlmRequest {
+            provider: "anthropic".to_string(),
+            model: "model-x".to_string(),
+            system_prompt: None,
+            messages: vec![
+                DialogMessage::assistant("tool turn placeholder", Vec::new(), 1),
+                DialogMessage::user("completed turn", 2),
+            ],
+            tools: Vec::new(),
+            native_tool_appends: vec![append(2, &["new_tool"], &[])],
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: Map::new(),
+        };
+        req.messages.insert(2, volatile);
+        let cap = opted.native_tool_append_capability(&req.model);
+        assert!(request_body(
+            &req,
+            false,
+            "anthropic",
+            None,
+            false,
+            cap.as_ref(),
+            opted.wire.endpoint_str(),
+        )
+        .is_err());
+        assert!(!opted.preflight_native_tool_appends(&req));
+    }
+
+    // Volatile notices stay after every protected append block when placement permits and are
+    // emitted verbatim, never before or inside an append block's protected canonical prefix.
+    #[test]
+    fn anthropic_volatile_tail_emitted_after_non_conflicting_append_blocks() {
+        let opted = provider("http://127.0.0.1:18092/v1", true);
+        let mut volatile = DialogMessage::system("volatile runtime card", 9);
+        volatile.extra.insert(VOLATILE_TAIL_KEY.to_string(), json!(true));
+        let req = LlmRequest {
+            provider: "anthropic".to_string(),
+            model: "model-x".to_string(),
+            system_prompt: None,
+            messages: vec![
+                DialogMessage::user("start", 1),
+                DialogMessage::assistant("answer", Vec::new(), 2),
+                DialogMessage::user("continue", 3),
+                volatile,
+            ],
+            tools: Vec::new(),
+            // Boundary 1 sits after the initial user turn and directly before an assistant turn.
+            native_tool_appends: vec![append(1, &["new_tool"], &[])],
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: Map::new(),
+        };
+        let cap = opted.native_tool_append_capability(&req.model);
+        let (body, _) = request_body(
+            &req,
+            false,
+            "anthropic",
+            None,
+            false,
+            cap.as_ref(),
+            opted.wire.endpoint_str(),
+        )
+        .expect("non-conflicting append body with volatile tail");
+        let messages = body["messages"].as_array().unwrap();
+        let append_pos = messages
+            .iter()
+            .position(|m| m["role"] == json!("system"))
+            .expect("append block");
+        assert_eq!(messages[append_pos + 1]["role"], json!("assistant"));
+        let volatile_json = messages.last().unwrap().to_string();
+        assert!(volatile_json.contains("volatile runtime card"));
+        assert!(messages.len() - 1 > append_pos);
+        assert!(opted.preflight_native_tool_appends(&req));
+    }
+
+    // Spec: LLM-ACC-19(e), LLM-ACC-19(f): preflight runs the real builder and all complete/stream
+    // surfaces fail locally with zero HTTP connections on invalid ledgers.
+    #[tokio::test]
+    async fn anthropic_fail_closed_preflight_and_zero_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let opted = provider(&base_url, true);
+        let non_opted = provider(&base_url, false);
+
+        let bad_placement = LlmRequest {
+            provider: "anthropic".to_string(),
+            model: "m".to_string(),
+            system_prompt: None,
+            messages: vec![
+                DialogMessage::assistant("a0", Vec::new(), 1),
+                DialogMessage::user("u1", 2),
+            ],
+            tools: Vec::new(),
+            // Boundary 1 directly follows an assistant turn: illegal adjacency.
+            native_tool_appends: vec![append(1, &["t"], &[])],
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: Some(2),
+            thinking_level: None,
+            extra: Map::new(),
+        };
+        assert!(!opted.preflight_native_tool_appends(&bad_placement));
+        let scope = Scope::new_root(ConfigDocument::new());
+        let err = opted.complete(&scope, &bad_placement).await.unwrap_err();
+        assert!(matches!(err, rcode_core::CoreError::External { .. }));
+        assert!(opted.stream(&scope, &bad_placement).await.is_err());
+        let cache = rcode_protocol::PromptCacheContext::new(Vec::new(), [7; 32]);
+        assert!(opted.complete_with_cache(&scope, &bad_placement, &cache).await.is_err());
+        assert!(opted.stream_with_cache(&scope, &bad_placement, &cache).await.is_err());
+
+        // Compaction combination fails pre-network on both preflight and dispatch.
+        let mut compacted = bad_placement.clone();
+        compacted.extra.insert(NATIVE_COMPACTION_KEY.to_string(), json!({}));
+        assert!(!opted.preflight_native_tool_appends(&compacted));
+        assert!(opted.complete(&scope, &compacted).await.is_err());
+
+        // Non-opted-in adapter rejects nonempty ledger on complete and stream locally.
+        let mut non_opted_req = bad_placement.clone();
+        non_opted_req.native_tool_appends = vec![append(2, &["t2"], &[])];
+        assert!(non_opted.native_tool_append_capability("m").is_none());
+        assert!(!non_opted.preflight_native_tool_appends(&non_opted_req));
+        assert!(non_opted.complete(&scope, &non_opted_req).await.is_err());
+        assert!(non_opted.stream(&scope, &non_opted_req).await.is_err());
+
+        // Valid preflight on the actual builder succeeds without sending any HTTP: append
+        // after the trailing user turn of a user-ended canonical conversation.
+        let mut valid_base = bad_placement.clone();
+        valid_base.messages = vec![
+            DialogMessage::assistant("a0", Vec::new(), 1),
+            DialogMessage::user("u1", 2),
+        ];
+        // Boundary 2 follows the trailing user turn and ends messages.
+        let valid = LlmRequest {
+            native_tool_appends: vec![append(2, &["tail_tool"], &[])],
+            ..valid_base
+        };
+        assert!(opted.preflight_native_tool_appends(&valid));
+        let mut messages_only = valid.clone();
+        messages_only.native_tool_appends.clear();
+        assert!(opted.preflight_native_tool_appends(&messages_only));
+
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero HTTP connections, got {other:?}"),
+        }
+    }
+}
+

@@ -3,7 +3,8 @@
 //! Selection is one-based and inclusive: source lines are selected first (LF breaks lines,
 //! CRLF counts as one break, and a trailing LF creates no phantom final line), then Unicode
 //! scalar positions are applied relative to the selected line text including its original line
-//! endings. Without any explicit bound the first 8,000 source characters are returned.
+//! endings. Without any explicit bound the first `default_read_chars` source characters are returned
+//! (`0` disables only this default cap).
 //!
 //! Spec: TOOL-API-04
 
@@ -88,16 +89,17 @@ impl ReadSelection {
     /// Builds the display-only approval preview for this parsed selection.
     ///
     /// Spec: PROTO-API-04, TOOL-API-04
-    pub(crate) fn approval_preview(&self) -> FileApprovalPreview {
+    pub(crate) fn approval_preview(&self, default_read_chars: usize) -> FileApprovalPreview {
         FileApprovalPreview::Read {
             start_line: self.start_line,
             end_line: self.end_line,
             start_char: self.start_char,
             end_char: self.end_char,
+            default_read_chars,
         }
     }
 
-    /// Whether any explicit bound was supplied (bypassing only the 8,000-scalar default).
+    /// Whether any explicit bound was supplied (bypassing only the default character cap).
     ///
     /// Spec: TOOL-API-04
     pub(crate) fn is_explicit(&self) -> bool {
@@ -117,8 +119,8 @@ impl ReadSelection {
     /// Applies this selection to in-memory source text.
     ///
     /// Spec: TOOL-API-04
-    pub(crate) fn select(&self, text: &str) -> SelectedText {
-        let mut scanner = SelectionScanner::new(*self, None);
+    pub(crate) fn select(&self, text: &str, default_read_chars: usize) -> SelectedText {
+        let mut scanner = SelectionScanner::new(*self, None, default_read_chars);
         scanner.push_str(text);
         scanner.finish_text()
     }
@@ -127,9 +129,9 @@ impl ReadSelection {
     /// available line or character range instead of clamping or returning an empty slice.
     ///
     /// Spec: TOOL-API-04, PROTO-API-16
-    pub(crate) fn select_exact(&self, text: &str) -> CoreResult<SelectedText> {
+    pub(crate) fn select_exact(&self, text: &str, default_read_chars: usize) -> CoreResult<SelectedText> {
         if !self.is_explicit() {
-            return Ok(self.select(text));
+            return Ok(self.select(text, default_read_chars));
         }
         let line_selection = Self {
             start_line: self.start_line,
@@ -137,7 +139,7 @@ impl ReadSelection {
             start_char: None,
             end_char: None,
         };
-        let mut scanner = SelectionScanner::new(line_selection, Some(0));
+        let mut scanner = SelectionScanner::new(line_selection, Some(0), default_read_chars);
         scanner.push_str(text);
         let _ = scanner.finish_inner()?;
         let total_lines = scanner.total_lines;
@@ -172,14 +174,14 @@ impl ReadSelection {
                 ));
             }
         }
-        Ok(self.select(text))
+        Ok(self.select(text, default_read_chars))
     }
 
     /// Creates a streaming scanner that retains at most `capture_chars` selected scalars.
     ///
     /// Spec: TOOL-API-04
-    pub(crate) fn scanner(&self, capture_chars: Option<usize>) -> SelectionScanner {
-        SelectionScanner::new(*self, capture_chars)
+    pub(crate) fn scanner(&self, capture_chars: Option<usize>, default_read_chars: usize) -> SelectionScanner {
+        SelectionScanner::new(*self, capture_chars, default_read_chars)
     }
 }
 
@@ -232,7 +234,7 @@ pub(crate) struct SelectedText {
     pub(crate) total_chars: u64,
     /// Number of clamped source lines in the effective line selection range.
     pub(crate) line_range_count: u64,
-    /// True when the default 8,000-scalar limit omitted content with no explicit bound.
+    /// True when the captured default character limit omitted content with no explicit bound.
     pub(crate) default_clipped: bool,
     /// True when the streaming capture scalar budget omitted selected characters.
     pub(crate) capture_clipped: bool,
@@ -258,6 +260,7 @@ pub(crate) struct SelectionScanner {
     start_char: u64,
     end_char: u64,
     explicit: bool,
+    default_limit: Option<u64>,
     capture_limit: Option<usize>,
     captured_chars: usize,
     capturing: bool,
@@ -284,13 +287,14 @@ impl SelectionScanner {
     /// Creates a scanner for one parsed selection and optional retained-text scalar budget.
     ///
     /// Spec: TOOL-API-04
-    pub(crate) fn new(selection: ReadSelection, capture_chars: Option<usize>) -> Self {
+    pub(crate) fn new(selection: ReadSelection, capture_chars: Option<usize>, default_read_chars: usize) -> Self {
         Self {
             start_line: selection.start_line.unwrap_or(1),
             end_line: selection.end_line.unwrap_or(u64::MAX),
             start_char: selection.start_char.unwrap_or(1),
             end_char: selection.end_char.unwrap_or(u64::MAX),
             explicit: selection.is_explicit(),
+            default_limit: (default_read_chars > 0).then(|| default_read_chars as u64),
             capture_limit: capture_chars,
             captured_chars: 0,
             capturing: true,
@@ -402,7 +406,8 @@ impl SelectionScanner {
         if self.line_started {
             self.finalize_line();
         }
-        let default_clipped = !self.explicit && self.total_chars > DEFAULT_READ_CHARS as u64;
+        let default_clipped = !self.explicit
+            && self.default_limit.is_some_and(|limit| self.total_chars > limit);
         let hint = default_clipped.then(|| omission_hint(self.total_lines, self.total_chars));
         let line_range_count = if self.total_lines == 0 || self.start_line > self.total_lines {
             0
@@ -442,7 +447,7 @@ impl SelectionScanner {
             self.active_chars_seen = position;
             let within_bounds = position >= self.start_char
                 && position <= self.end_char
-                && (self.explicit || position <= DEFAULT_READ_CHARS as u64);
+                && (self.explicit || self.default_limit.is_none_or(|limit| position <= limit));
             if kind == CharKind::Content {
                 self.line_content_chars = self.line_content_chars.saturating_add(1);
             }
@@ -556,7 +561,7 @@ mod tests {
     fn lines_then_scalars_preserve_crlf_and_relative_positions() {
         let text = "αβγ\r\nδεζ\r\nηθι";
         let line_two = selection(json!({ "start_line": 2, "end_line": 2 }));
-        let selected = line_two.select(text);
+        let selected = line_two.select(text, DEFAULT_READ_CHARS);
         assert_eq!(selected.text, "δεζ\r\n");
         assert_eq!(selected.total_lines, 3);
         assert_eq!(selected.total_chars, 13);
@@ -569,12 +574,12 @@ mod tests {
         let relative = selection(json!({
             "start_line": 2, "end_line": 2, "start_char": 2, "end_char": 2
         }));
-        assert_eq!(relative.select(text).text, "ε");
+        assert_eq!(relative.select(text, DEFAULT_READ_CHARS).text, "ε");
 
         let crlf = selection(json!({
             "start_line": 1, "end_line": 2, "start_char": 4, "end_char": 5
         }));
-        let selected = crlf.select(text);
+        let selected = crlf.select(text, DEFAULT_READ_CHARS);
         assert_eq!(selected.text, "\r\n");
         assert_eq!(selected.lines.len(), 1);
         assert_eq!(selected.lines[0].number, 1);
@@ -584,29 +589,29 @@ mod tests {
         let partial = selection(json!({
             "start_line": 1, "end_line": 1, "end_char": 4
         }));
-        assert_eq!(partial.select(text).text, "αβγ\r");
+        assert_eq!(partial.select(text, DEFAULT_READ_CHARS).text, "αβγ\r");
 
         let across = selection(json!({
             "start_line": 1, "end_line": 2, "start_char": 6, "end_char": 7
         }));
-        assert_eq!(across.select(text).text, "δε");
+        assert_eq!(across.select(text, DEFAULT_READ_CHARS).text, "δε");
 
         let past_eof = selection(json!({ "start_line": 4 }));
-        let selected = past_eof.select(text);
+        let selected = past_eof.select(text, DEFAULT_READ_CHARS);
         assert_eq!(selected.text, "");
         assert!(selected.lines.is_empty());
         assert_eq!(selected.line_range_count, 0);
 
         let past_char = selection(json!({ "start_char": 14 }));
-        assert_eq!(past_char.select(text).text, "");
+        assert_eq!(past_char.select(text, DEFAULT_READ_CHARS).text, "");
 
         let last_line = selection(json!({ "start_line": 3 }));
-        assert_eq!(last_line.select(text).text, "ηθι");
+        assert_eq!(last_line.select(text, DEFAULT_READ_CHARS).text, "ηθι");
     }
 
     #[test]
     fn empty_source_and_clamping_follow_no_phantom_line_rules() {
-        let empty = selection(json!({})).select("");
+        let empty = selection(json!({})).select("", DEFAULT_READ_CHARS);
         assert_eq!(empty.text, "");
         assert_eq!(empty.total_lines, 0);
         assert_eq!(empty.total_chars, 0);
@@ -615,19 +620,19 @@ mod tests {
         let text = "one\ntwo\nthree\n";
         assert_eq!(
             selection(json!({ "start_line": 2, "end_line": 99 }))
-                .select(text)
+                .select(text, DEFAULT_READ_CHARS)
                 .text,
             "two\nthree\n"
         );
         assert_eq!(
-            selection(json!({ "start_line": 3 })).select(text).text,
+            selection(json!({ "start_line": 3 })).select(text, DEFAULT_READ_CHARS).text,
             "three\n"
         );
         assert_eq!(
-            selection(json!({ "start_line": 99 })).select(text).text,
+            selection(json!({ "start_line": 99 })).select(text, DEFAULT_READ_CHARS).text,
             ""
         );
-        let all = selection(json!({ "start_line": 1 })).select(text);
+        let all = selection(json!({ "start_line": 1 })).select(text, DEFAULT_READ_CHARS);
         assert_eq!(all.total_lines, 3);
         assert_eq!(all.lines.len(), 3);
         assert!(all.lines.iter().all(|line| line.complete));
@@ -639,7 +644,7 @@ mod tests {
         text.push_str("tail");
         text.push('\n');
         text.push_str("second\n");
-        let selected = selection(json!({})).select(&text);
+        let selected = selection(json!({})).select(&text, DEFAULT_READ_CHARS);
         assert!(selected.default_clipped);
         assert_eq!(selected.text, "a".repeat(DEFAULT_READ_CHARS));
         assert_eq!(selected.text.chars().count(), DEFAULT_READ_CHARS);
@@ -650,7 +655,7 @@ mod tests {
         assert_eq!(selected.lines[0].number, 1);
         assert!(!selected.lines[0].complete);
 
-        let explicit = selection(json!({ "start_char": 1 })).select(&text);
+        let explicit = selection(json!({ "start_char": 1 })).select(&text, DEFAULT_READ_CHARS);
         assert!(!explicit.default_clipped);
         assert_eq!(explicit.text, text);
         assert!(explicit.hint.is_none());
@@ -659,9 +664,9 @@ mod tests {
     #[test]
     fn streaming_bytes_retain_totals_bounded_text_and_validate_utf8() {
         let text = "αβγ\r\nδεζ\r\nηθι";
-        let expected = selection(json!({ "start_line": 2, "end_line": 2 })).select(text);
+        let expected = selection(json!({ "start_line": 2, "end_line": 2 })).select(text, DEFAULT_READ_CHARS);
         let range = selection(json!({ "start_line": 2, "end_line": 2 }));
-        let mut scanner = range.scanner(Some(2));
+        let mut scanner = range.scanner(Some(2), DEFAULT_READ_CHARS);
         for chunk in text.as_bytes().chunks(1) {
             scanner.push_bytes(chunk).expect("valid UTF-8 chunk");
         }
@@ -674,14 +679,14 @@ mod tests {
         assert_eq!(streamed.lines.len(), 1);
         assert!(!streamed.lines[0].complete);
 
-        let mut exact = range.scanner(Some(5));
+        let mut exact = range.scanner(Some(5), DEFAULT_READ_CHARS);
         exact.push_str(text);
         let exact = exact.finish_text();
         assert_eq!(exact.text, "δεζ\r\n");
         assert!(!exact.capture_clipped);
         assert!(exact.lines[0].complete);
 
-        let mut unicode = selection(json!({ "start_char": 1 })).scanner(Some(3));
+        let mut unicode = selection(json!({ "start_char": 1 })).scanner(Some(3), DEFAULT_READ_CHARS);
         for chunk in "😀e\u{301}尾".as_bytes().chunks(1) {
             unicode.push_bytes(chunk).expect("valid UTF-8 chunk");
         }
@@ -690,10 +695,49 @@ mod tests {
         assert!(unicode.capture_clipped);
         assert!(!unicode.lines[0].complete);
 
-        let mut invalid = selection(json!({})).scanner(None);
+        let mut invalid = selection(json!({})).scanner(None, DEFAULT_READ_CHARS);
         invalid.push_bytes(b"ok\xff").expect_err("invalid byte");
-        let mut trailing = selection(json!({})).scanner(None);
+        let mut trailing = selection(json!({})).scanner(None, DEFAULT_READ_CHARS);
         trailing.push_bytes(&[0xce]).expect("incomplete code point waits");
         assert!(trailing.finish().is_err());
+    }
+
+    #[test]
+    fn custom_and_zero_default_caps_and_preview_use_captured_value() {
+        let text = "abcdefghij\n";
+        let custom = selection(json!({})).select(text, 4);
+        assert!(custom.default_clipped);
+        assert_eq!(custom.text, "abcd");
+        assert_eq!(custom.hint, Some(omission_hint(1, 11)));
+
+        let zero = selection(json!({})).select(text, 0);
+        assert!(!zero.default_clipped);
+        assert_eq!(zero.text, text);
+        assert!(zero.hint.is_none());
+
+        let zero_explicit = selection(json!({ "start_char": 2, "end_char": 5 })).select(text, 0);
+        assert_eq!(zero_explicit.text, "bcde");
+        assert!(!zero_explicit.default_clipped);
+
+        assert_eq!(
+            selection(json!({})).approval_preview(12_000),
+            rcode_protocol::FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: 12_000,
+            }
+        );
+        assert_eq!(
+            selection(json!({})).approval_preview(0),
+            rcode_protocol::FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+                default_read_chars: 0,
+            }
+        );
     }
 }

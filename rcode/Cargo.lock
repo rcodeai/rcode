@@ -3136,6 +3136,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcode-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rcode-config-contract",
+ "rcode-core",
+ "rcode-protocol",
+ "rcode-system-prompt-contract",
+ "rcode-vault-contract",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "rcode-observability"
 version = "0.1.0"
 dependencies = [
@@ -3245,6 +3267,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

@@ -289,7 +289,7 @@ fn preview_path(operation: &ApprovalOperation) -> Option<String> {
             }
         }
         ApprovalOperation::VirtualFile { path, .. } => Some(path.clone()),
-        ApprovalOperation::Shell { .. } => None,
+        ApprovalOperation::Shell { .. } | ApprovalOperation::McpTool { .. } => None,
     }
 }
 
@@ -402,6 +402,10 @@ impl TuiApproval {
                     .map(FilePanelInfo::primary_text)
                     .unwrap_or_default(),
             )],
+            ApprovalOperation::McpTool { tool_name, .. } => vec![Line::raw(format!(
+                "MCP tool call · {}",
+                display_text(tool_name)
+            ))],
         };
         let preview = PreviewPanel::from_request(&request, highlight);
         let source = ApprovalSource::default();
@@ -487,15 +491,20 @@ impl TuiApproval {
             ApprovalOperation::Shell {
                 cwd, shell_type, ..
             } => (display_text(shell_type), display_path(cwd)),
+            ApprovalOperation::McpTool { server_id, .. } => {
+                ("MCP tool".to_string(), display_text(server_id))
+            }
             ApprovalOperation::File { .. } | ApprovalOperation::VirtualFile { .. } => (String::new(), String::new()),
         }
     }
 
     fn expanded_title(&self) -> &'static str {
-        if self.file.is_some() {
-            "File approval · full details"
-        } else {
-            "Shell approval · full details"
+        match &self.request.operation {
+            ApprovalOperation::McpTool { .. } => "MCP tool approval · full details",
+            ApprovalOperation::File { .. } | ApprovalOperation::VirtualFile { .. } => {
+                "File approval · full details"
+            }
+            ApprovalOperation::Shell { .. } => "Shell approval · full details",
         }
     }
 
@@ -549,7 +558,17 @@ impl TuiApproval {
         }
         let operation_texts = match &self.file {
             Some(file) => file.compact_operation_texts(),
-            None => vec![blocked_operation_text(&self.request)],
+            None => match &self.request.operation {
+                ApprovalOperation::McpTool { server_id, tool_name, reference, binding_version } => {
+                    vec![
+                        format!("Server: {}", display_text(server_id)),
+                        format!("Tool: {}", display_text(tool_name)),
+                        format!("Reference: {}", display_text(reference)),
+                        format!("Binding version: {binding_version}"),
+                    ]
+                }
+                _ => vec![blocked_operation_text(&self.request)],
+            },
         };
         let mut operation = Vec::new();
         let mut preview_body_offset = None;
@@ -786,6 +805,27 @@ fn build_detail_source(
             Span::styled("Directory: ", label),
             Span::styled(display_path(cwd), value),
         ])));
+    } else if let ApprovalOperation::McpTool {
+        server_id,
+        tool_name,
+        reference,
+        binding_version,
+    } = &request.operation
+    {
+        let field = |name: &'static str, text: &str| {
+            words(Line::from(vec![
+                Span::styled(name, label),
+                Span::styled(text.to_string(), value),
+            ]))
+        };
+        lines.push(field("Server: ", &display_text(server_id)));
+        lines.push(field("Tool: ", &display_text(tool_name)));
+        lines.push(field("Reference: ", &display_text(reference)));
+        lines.push(field("Binding version: ", &binding_version.to_string()));
+        lines.push(words(Line::from(Span::styled(
+            "Grants only this single MCP tool call once (no filesystem, shell or server-enable authority).",
+            value,
+        ))));
     }
     lines.push(words(Line::from(vec![
         Span::styled("Source: ", label),
@@ -1697,6 +1737,47 @@ mod virtual_tests {
     }
 
     #[test]
+    fn mcp_tool_panel_is_inert_compact_and_has_no_disk_fields() {
+        let request = ApprovalRequest {
+            request_id: "request".into(),
+            session_id: SessionId::new("session"),
+            agent_id: AgentId::new("agent"),
+            turn_id: TurnId::new("turn"),
+            call_id: "call".into(),
+            description: "remote call".into(),
+            operation: ApprovalOperation::McpTool {
+                server_id: "srv\u{1b}[2J".into(),
+                tool_name: "search".into(),
+                reference: "mcp://tools/0123456789abcdef0123456789abcdef".into(),
+                binding_version: 7,
+            },
+            preview: None,
+        };
+        let mut approval = TuiApproval::new(request, true);
+        assert_eq!(approval.header_parts(), ("MCP tool".to_string(), "srv\\u{1b}[2J".to_string()));
+        assert_eq!(approval.expanded_title(), "MCP tool approval · full details");
+        assert!(approval.preview.is_none());
+        approval.ensure_compact(80, true);
+        let compact = approval
+            .compact_command
+            .iter()
+            .chain(approval.compact_operation.iter())
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = detail_texts(&approval).join("\n");
+        for text in [&compact, &detail] {
+            assert!(text.contains("MCP tool call · search") || text.contains("Tool: search"), "{text}");
+            assert!(text.contains("srv\\u{1b}[2J"), "{text}");
+            assert!(text.contains("mcp://tools/0123456789abcdef0123456789abcdef"), "{text}");
+            assert!(text.contains("Binding version: 7"), "{text}");
+            assert!(!text.contains('\u{1b}'));
+            assert!(!text.contains("Workspace:"));
+            assert!(!text.contains("Resolved"));
+        }
+    }
+
+    #[test]
     fn write_preview_is_compact_complete_and_preserves_whitespace() {
         let long = "x".repeat(200);
         let content = format!(
@@ -1876,6 +1957,7 @@ mod virtual_tests {
                     end_line: None,
                     start_char: None,
                     end_char: None,
+                    default_read_chars: 8000,
                 }),
             ),
             true,
@@ -1884,6 +1966,35 @@ mod virtual_tests {
             preview_body_rows_after_label(&default_read, "Preview: Read (default selection)"),
             vec!["First 8,000 characters".to_string()]
         );
+
+        for count in [12500, 0] {
+            let custom = TuiApproval::new(
+                preview_request(
+                    FileOperation::Read,
+                    "src/data.rs",
+                    Some(FileApprovalPreview::Read {
+                        start_line: None,
+                        end_line: None,
+                        start_char: None,
+                        end_char: None,
+                        default_read_chars: count,
+                    }),
+                ),
+                true,
+            );
+            let body = preview_body_rows_after_label(
+                &custom,
+                "Preview: Read (default selection)",
+            )
+            .join(" ");
+            assert!(!body.contains("8,000"), "{body}");
+            assert!(!body.contains("First 0 characters"), "{body}");
+            if count == 12500 {
+                assert!(body.contains("12500"), "{body}");
+            } else {
+                assert!(body.contains("disabled"), "{body}");
+            }
+        }
 
         let explicit_read = TuiApproval::new(
             preview_request(
@@ -1894,6 +2005,7 @@ mod virtual_tests {
                     end_line: Some(5),
                     start_char: None,
                     end_char: None,
+                    default_read_chars: 12500,
                 }),
             ),
             true,

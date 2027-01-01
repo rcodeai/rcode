@@ -148,6 +148,7 @@ fn request(caller: &Caller, path: &str, intent: FileOperation) -> VirtualFileReq
         turn: caller.turn.clone(),
         intent,
         path: path.to_string(),
+        detail_max_chars: None,
     }
 }
 
@@ -175,6 +176,20 @@ fn skill_usage(scope: &Scope, caller: &Caller) -> Option<String> {
         .into_iter()
         .find(|section| section.id == "skills.usage")
         .map(|section| section.content)
+}
+
+const EXPECTED_USAGE_HINT: &str = "Read skill://index to find skills. Before use, read the entire skill://skills/<id>/SKILL.md, continuing if truncated. Resolve resources under skill://skills/<id>/files/<rel>. Reads do not activate skills or grant permissions.";
+
+fn assert_fixed_hint(usage: Option<String>) -> String {
+    let usage = usage.expect("SkillUsage hint when skills.enabled is true");
+    assert_eq!(usage, EXPECTED_USAGE_HINT);
+    assert!(usage.contains("skill://index"));
+    assert!(usage.contains("skill://skills/<id>/SKILL.md"));
+    assert!(usage.contains("skill://skills/<id>/files/<rel>"));
+    assert!(!usage.contains("Omitted"));
+    assert!(!usage.contains("omitted"));
+    assert!(!usage.contains("BudgetExceeded"));
+    usage
 }
 
 fn external_error(error: CoreError) -> String {
@@ -225,7 +240,7 @@ fn invalid_reason(error: CoreError) -> rcode_core::ConfigDiagnostic {
 }
 
 #[tokio::test]
-async fn startup_empty_catalog_factory_and_prompt_none() {
+async fn startup_empty_catalog_factory_and_fixed_prompt() {
     let factory = create_extension().expect("create_extension");
     assert_eq!(factory.name(), "skills");
 
@@ -243,7 +258,8 @@ async fn startup_empty_catalog_factory_and_prompt_none() {
     assert!(index.version.0.contains("-config-"));
     assert!(index.feedback.is_none());
 
-    assert!(skill_usage(&h.scope, &caller).is_none());
+    let usage = assert_fixed_hint(skill_usage(&h.scope, &caller));
+    assert!(!usage.contains("Available skills:"));
 
     let missing = provider
         .read(
@@ -259,6 +275,15 @@ async fn startup_empty_catalog_factory_and_prompt_none() {
         .require_service::<SystemPromptRegistry>()
         .expect("prompt registry");
     assert_eq!(prompt_registry.provider_ids(), vec!["skills.usage"]);
+}
+
+#[tokio::test]
+async fn skill_usage_hint_omitted_before_initial_admission() {
+    let (scope, _authority) = Scope::new_root_with_config_source(serde_json::Map::new());
+    let extension: Arc<dyn Extension> = Arc::new(SkillsExtension::with_home(None));
+    extension.init(&scope).await.expect("init skills");
+    let caller = install_caller(&scope);
+    assert!(skill_usage(&scope, &caller).is_none());
 }
 
 #[tokio::test]
@@ -387,11 +412,11 @@ async fn config_validation_accepts_inline_skill_and_resolves_paths() {
         FileAction::Deny
     );
 
-    let usage = skill_usage(&h.scope, &caller).expect("usage prompt");
-    assert!(usage.contains("alpha"));
-    assert!(usage.contains("beta"));
+    let usage = assert_fixed_hint(skill_usage(&h.scope, &caller));
+    assert!(!usage.contains("alpha"));
+    assert!(!usage.contains("beta"));
+    assert!(!usage.contains("First \"quoted\" skill"));
     assert!(!usage.contains("Read this body lazily."));
-    assert!(usage.chars().count() <= 4096);
 }
 
 struct ExtensionProvider;
@@ -1111,6 +1136,7 @@ async fn vfs_containment_and_read_only_diagnostics() {
         turn: caller.turn.clone(),
         intent: FileOperation::Read,
         path: "index".to_string(),
+        detail_max_chars: None,
     };
     let mismatch = provider
         .read(&h.scope, &wrong_caller)
@@ -1191,9 +1217,7 @@ async fn budgets_escape_and_prompt_bounds() {
         assert!(item["description"].as_str().is_some());
     }
 
-    let usage = skill_usage(&h.scope, &caller).expect("bounded usage prompt");
-    assert!(usage.chars().count() <= 512);
-    assert!(usage.contains("skill://"));
+    let usage = assert_fixed_hint(skill_usage(&h.scope, &caller));
 
     let mut many_items = serde_json::Map::new();
     for index in 0..20 {
@@ -1226,6 +1250,10 @@ async fn budgets_escape_and_prompt_bounds() {
     .await
     .expect_err("impossible index budget must fail");
     assert_limit(error);
+    assert_eq!(
+        assert_fixed_hint(skill_usage(&limited.scope, &caller)),
+        usage
+    );
 
     let meta = vfs(&limited.scope)
         .read(
@@ -1281,11 +1309,104 @@ async fn budgets_escape_and_prompt_bounds() {
     )
     .await;
     let caller = install_caller(&h.scope);
-    let usage = skill_usage(&h.scope, &caller).expect("usage prompt");
-    assert!(usage.chars().count() <= 4096);
-    assert!(usage.contains("alpha"));
-    assert!(usage.contains("skill://skills/alpha/files/<rel>"));
+    let usage = assert_fixed_hint(skill_usage(&h.scope, &caller));
+    assert_eq!(usage, EXPECTED_USAGE_HINT);
+    assert!(!usage.contains("alpha"));
+    assert!(usage.contains("skill://skills/<id>/files/<rel>"));
     assert!(!usage.contains("Secret Alpha body"));
+}
+
+struct CountingTrustGate(Arc<std::sync::atomic::AtomicUsize>);
+
+impl SkillTrustGate for CountingTrustGate {
+    fn check(&self, _scope: &Scope, _source: &SkillSourceRef) -> rcode_core::CoreResult<SkillTrustState> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(SkillTrustState::Trusted)
+    }
+}
+
+#[tokio::test]
+async fn skill_usage_hint_skips_trust_gate_scan_and_catalog_budget() {
+    let h = harness(
+        json!({
+            "skills": {
+                "max_description_chars": 512,
+                "items": {
+                    "alpha": {
+                        "name": "AlphaUniqueName",
+                        "description": "Alpha unique description consuming rendered catalog budget with extra detail",
+                        "body": "Alpha secret body"
+                    },
+                    "beta": {
+                        "name": "BetaUniqueName",
+                        "description": "Beta unique description consuming rendered catalog budget with extra detail",
+                        "body": "Beta secret body"
+                    },
+                    "gamma": {
+                        "name": "GammaUniqueName",
+                        "description": "Gamma unique description consuming rendered catalog budget with extra detail",
+                        "body": "Gamma secret body"
+                    }
+                }
+            }
+        }),
+        true,
+        false,
+    )
+    .await;
+    let caller = install_caller(&h.scope);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    h.scope
+        .register_service::<dyn SkillTrustGate>(Arc::new(CountingTrustGate(Arc::clone(&checks))))
+        .expect("register counting trust gate");
+
+    let index = vfs(&h.scope)
+        .read(&h.scope, &request(&caller, "index", FileOperation::Read))
+        .await
+        .expect("index")
+        .expect("index");
+    assert!(index.text.chars().count() <= 512);
+    let parsed: Value = serde_json::from_str(&index.text).expect("index json");
+    assert!(!parsed["omitted"].as_array().expect("omitted").is_empty());
+
+    let before_render = checks.load(Ordering::SeqCst);
+    let usage = assert_fixed_hint(skill_usage(&h.scope, &caller));
+    assert!(!usage.contains("AlphaUniqueName"));
+    assert!(!usage.contains("Alpha secret body"));
+    assert_eq!(checks.load(Ordering::SeqCst), before_render);
+
+    let service = h
+        .scope
+        .require_service::<dyn SkillActivationService>()
+        .expect("activation service");
+    service
+        .activate(
+            &h.scope,
+            &SkillId::new("alpha").expect("id"),
+            SkillActivationOrigin::ExplicitUser,
+        )
+        .await
+        .expect("activate alpha");
+
+    h.reload_skills(json!({
+        "max_description_chars": 256,
+        "items": {
+            "delta": {
+                "name": "DeltaUniqueName",
+                "description": "Replaced catalog entry",
+                "body": "Delta body"
+            }
+        }
+    }))
+    .await
+    .expect("reload catalog");
+
+    let before_render = checks.load(Ordering::SeqCst);
+    assert_eq!(
+        assert_fixed_hint(skill_usage(&h.scope, &caller)),
+        usage
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), before_render);
 }
 
 struct MutableTrustGate(Arc<AtomicBool>);
@@ -1600,7 +1721,7 @@ async fn scope_policy_trust_gate_activation_and_revocation() {
         .expect("index")
         .expect("index");
     assert_eq!(index.text, "{\"items\":[],\"omitted\":[]}");
-    assert!(skill_usage(&h.scope, &caller).is_none());
+    assert_fixed_hint(skill_usage(&h.scope, &caller));
     let meta = provider
         .read(
             &h.scope,
@@ -1900,9 +2021,7 @@ async fn master_enabled_switch_disables_and_restores_without_restart() {
         .await
         .expect("body")
         .expect("body exists");
-    assert!(skill_usage(&h.scope, &caller)
-        .expect("usage prompt")
-        .contains("alpha"));
+    assert!(!assert_fixed_hint(skill_usage(&h.scope, &caller)).contains("alpha"));
     provider
         .route(
             &h.scope,
@@ -2035,9 +2154,7 @@ async fn master_enabled_switch_disables_and_restores_without_restart() {
         .expect("body")
         .expect("body exists");
     assert_eq!(after_body.text, before_body.text);
-    assert!(skill_usage(&h.scope, &caller)
-        .expect("re-enabled usage prompt")
-        .contains("alpha"));
+    assert!(!assert_fixed_hint(skill_usage(&h.scope, &caller)).contains("alpha"));
     provider
         .route(
             &h.scope,

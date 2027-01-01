@@ -11,11 +11,11 @@ use common::{
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::{
-    hooks, keys, topics, AgentMailboxMessage, ContextMode, LlmRequest, LlmResponse, Role,
+    hooks, keys, topics, AgentId, AgentMailboxMessage, ContextMode, LlmRequest, LlmResponse, Role,
     SessionStore, SubagentSpawner, ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId,
     TurnInputHookPayload,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn last_user_content(request: &LlmRequest) -> String {
     request
@@ -501,6 +501,162 @@ async fn controller_loads_root_agent_messages_through_store_lease() {
         assert_eq!(history[0].content, "hi there");
         assert_eq!(history[1].role, Role::Assistant);
         assert_eq!(history[1].content, "hello back");
+        harness.stop().await;
+    })
+    .await;
+}
+
+struct LeaseToolDropSignal(Gate);
+
+impl Drop for LeaseToolDropSignal {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+#[tokio::test]
+async fn dropped_child_waiter_keeps_turn_lease_until_child_cleanup_settles() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            max_tool_iterations: 4,
+            ..AgentRuntimeConfig::default()
+        };
+        let child_started = Gate::new();
+        let child_dropped = Gate::new();
+        let hold_child = Gate::new();
+        let cleanup_store_entered = Gate::new();
+        let cleanup_store_release = Gate::new();
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let store = MemoryStore::new();
+
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new({
+                let child_started = child_started.clone();
+                let child_dropped = child_dropped.clone();
+                let hold_child = hold_child.clone();
+                let cleanup_store_entered = cleanup_store_entered.clone();
+                let cleanup_store_release = cleanup_store_release.clone();
+                let child_id = Arc::clone(&child_id);
+                let store = Arc::clone(&store);
+                move |scope: Scope,
+                      request: LlmRequest,
+                      _index: usize|
+                      -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    let context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)
+                        .ok()
+                        .flatten()
+                        .expect("agent context");
+                    if context.depth > 0 {
+                        let agent_id = context.agent_id;
+                        store.gate_recovery_store(
+                            &agent_id,
+                            cleanup_store_entered.clone(),
+                            cleanup_store_release.clone(),
+                        );
+                        *child_id.lock().unwrap() = Some(agent_id);
+                        let child_started = child_started.clone();
+                        let child_dropped = child_dropped.clone();
+                        let hold_child = hold_child.clone();
+                        return Box::pin(async move {
+                            child_started.open();
+                            let _drop_signal = LeaseToolDropSignal(child_dropped);
+                            hold_child.wait().await;
+                            Ok(common::text_response("late child answer"))
+                        });
+                    }
+                    Box::pin(async move {
+                        if has_tool_after_last_user(&request) {
+                            Ok(common::text_response("main done"))
+                        } else {
+                            Ok(common::tool_response(
+                                "delegate",
+                                vec![common::tool_call("lease-drop-parent-call", "delegate", &[])],
+                            ))
+                        }
+                    })
+                }
+            }),
+        );
+        let executor = FakeExecutor::new(Arc::new({
+            let child_started = child_started.clone();
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let child_started = child_started.clone();
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let mut child_run = Box::pin(spawner.run_subagent(
+                        &scope,
+                        None,
+                        subagent_spec("Lease Held Child", "child task", ContextMode::Isolated),
+                    ));
+                    tokio::select! {
+                        biased;
+                        _ = child_started.wait() => {}
+                        result = child_run.as_mut() => {
+                            let result = result?;
+                            panic!(
+                                "child completed before root dropped waiter: {:?}",
+                                result.status
+                            );
+                        }
+                    }
+                    drop(child_run);
+                    // The root turn returns immediately without waiting for child cleanup.
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(Arc::clone(
+                &executor,
+            )))
+            .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let calls_before = store.lease_session_calls();
+        let releases_before = store.lease_releases();
+
+        harness
+            .submit(&meta.session_id, "lease-drop-main", "delegate and drop")
+            .await;
+
+        // Child cleanup reaches its gated recovery write; never wait on root completion before
+        // opening it in case the ancestor turn drains abandoned children before completing.
+        cleanup_store_entered.wait().await;
+        child_dropped.wait().await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            store.lease_session_calls(),
+            calls_before + 1,
+            "child must join the root turn's single backend lease"
+        );
+        assert_eq!(
+            store.lease_releases(),
+            releases_before,
+            "backend lease must not be released while the child cleanup participant is active"
+        );
+        assert_eq!(store.active_lease_count(), 1);
+
+        cleanup_store_release.open();
+        let done = Harness::next_completion(&mut completed, &TurnId::new("lease-drop-main")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("main done"));
+        wait_until(|| store.active_lease_count() == 0).await;
+        assert_eq!(store.lease_releases(), releases_before + 1);
+        assert_eq!(store.lease_session_calls(), calls_before + 1);
         harness.stop().await;
     })
     .await;

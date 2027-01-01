@@ -31,6 +31,9 @@ type DiscoveryCredential = crate::transport::DiscoveryCredential;
 #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
 type DiscoveryCredential = ();
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+// Spec: LLM-API-05 — fixed coalescing intervals, never configurable.
+const AUTOMATIC_QUIET: Duration = Duration::from_millis(500);
+const AUTOMATIC_MAX_INTAKE: Duration = Duration::from_secs(5);
 
 thread_local! {
     static NOTIFYING_CATALOG: Cell<usize> = const { Cell::new(0) };
@@ -96,6 +99,8 @@ impl CatalogProviderBinding {
 struct CatalogInner {
     state: Mutex<CatalogState>,
     tracker: Mutex<WorkTracker>,
+    current_window: Mutex<Option<Arc<AutomaticBatch>>>,
+    windows: Mutex<Vec<std::sync::Weak<AutomaticBatch>>>,
     idle: Notify,
     schedule_changed: Notify,
 }
@@ -142,9 +147,13 @@ struct Flight {
 
 struct AutomaticBatch {
     progress: Mutex<AutomaticBatchProgress>,
+    wake: Notify,
 }
 
 struct AutomaticBatchProgress {
+    intake_open: bool,
+    deadline: Instant,
+    quiet_since: Option<Instant>,
     pending: usize,
     succeeded: u64,
     failed: u64,
@@ -160,33 +169,59 @@ struct AutomaticBatchSummary {
 }
 
 impl AutomaticBatch {
-    fn new() -> Self {
+    fn new(now: Instant) -> Self {
         Self {
             progress: Mutex::new(AutomaticBatchProgress {
+                intake_open: true,
+                deadline: now + AUTOMATIC_MAX_INTAKE,
+                quiet_since: None,
                 pending: 0,
                 succeeded: 0,
                 failed: 0,
                 unsupported: 0,
                 models: 0,
             }),
+            wake: Notify::new(),
         }
     }
 
-    fn add_member(&self) {
-        let mut progress = match self.progress.lock() {
-            Ok(progress) => progress,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn add_member(&self) -> bool {
+        let mut progress = CatalogProducer::lock(&self.progress);
+        if !progress.intake_open {
+            return false;
+        }
+        let now = Instant::now();
+        let quiet_expired = progress
+            .quiet_since
+            .is_some_and(|since| now >= since + AUTOMATIC_QUIET);
+        if quiet_expired || now >= progress.deadline {
+            progress.intake_open = false;
+            drop(progress);
+            self.wake.notify_one();
+            return false;
+        }
         progress.pending = progress.pending.saturating_add(1);
+        progress.quiet_since = None;
+        drop(progress);
+        self.wake.notify_one();
+        true
     }
 
-    fn record(&self, outcome: RefreshOutcome) -> Option<AutomaticBatchSummary> {
-        let mut progress = match self.progress.lock() {
-            Ok(progress) => progress,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn is_intake_open(&self) -> bool {
+        CatalogProducer::lock(&self.progress).intake_open
+    }
+
+    fn seal_intake(&self) {
+        let mut progress = CatalogProducer::lock(&self.progress);
+        progress.intake_open = false;
+        drop(progress);
+        self.wake.notify_one();
+    }
+
+    fn record(&self, outcome: RefreshOutcome) {
+        let mut progress = CatalogProducer::lock(&self.progress);
         if progress.pending == 0 {
-            return None;
+            return;
         }
         progress.pending -= 1;
         match outcome {
@@ -202,16 +237,23 @@ impl AutomaticBatch {
             }
             RefreshOutcome::Cancelled | RefreshOutcome::Superseded | RefreshOutcome::Skipped => {}
         }
-        if progress.pending > 0
-            || (progress.succeeded == 0 && progress.failed == 0 && progress.unsupported == 0)
-        {
-            return None;
+        if progress.pending == 0 && progress.intake_open && progress.quiet_since.is_none() {
+            progress.quiet_since = Some(Instant::now());
         }
-        Some(AutomaticBatchSummary {
-            succeeded: progress.succeeded,
-            failed: progress.failed,
-            models: progress.models,
-        })
+        drop(progress);
+        self.wake.notify_one();
+    }
+
+    fn summary_of(progress: &AutomaticBatchProgress) -> Option<AutomaticBatchSummary> {
+        if progress.succeeded == 0 && progress.failed == 0 && progress.unsupported == 0 {
+            None
+        } else {
+            Some(AutomaticBatchSummary {
+                succeeded: progress.succeeded,
+                failed: progress.failed,
+                models: progress.models,
+            })
+        }
     }
 }
 
@@ -272,7 +314,6 @@ struct WorkPermit {
 }
 
 struct FlightGuard {
-    root: Scope,
     inner: Arc<CatalogInner>,
     registry: Arc<ProviderRegistry>,
     provider: Arc<dyn LlmProvider>,
@@ -299,6 +340,8 @@ impl CatalogProducer {
                     explicit_open: true,
                     active: 0,
                 }),
+                current_window: Mutex::new(None),
+                windows: Mutex::new(Vec::new()),
                 idle: Notify::new(),
                 schedule_changed: Notify::new(),
             }),
@@ -476,7 +519,6 @@ impl CatalogProducer {
                 .collect::<Vec<_>>()
         };
 
-        let batch = Arc::new(AutomaticBatch::new());
         for (provider_id, provider) in candidates {
             let Some(permit) = self.admit_work(true) else {
                 break;
@@ -486,7 +528,6 @@ impl CatalogProducer {
                 Arc::clone(&provider),
                 true,
                 None,
-                Some(&batch),
             );
             let StartFlight::Current(prepared) = started else {
                 drop(permit);
@@ -502,7 +543,10 @@ impl CatalogProducer {
     }
 
     pub(crate) fn stop_automatic(&self) {
-        Self::lock(&self.inner.tracker).auto_open = false;
+        {
+            Self::lock(&self.inner.tracker).auto_open = false;
+        }
+        self.seal_open_automatic_windows();
         self.inner.schedule_changed.notify_one();
     }
 
@@ -512,8 +556,137 @@ impl CatalogProducer {
             tracker.auto_open = false;
             tracker.explicit_open = false;
         }
+        self.seal_open_automatic_windows();
         self.inner.schedule_changed.notify_one();
         self.wait_until_idle().await;
+    }
+
+    fn open_automatic_window(&self) -> Option<Arc<AutomaticBatch>> {
+        if !Self::lock(&self.inner.tracker).auto_open {
+            return None;
+        }
+        let permit = Self::track_continuation_work(&self.inner)?;
+        let batch = Arc::new(AutomaticBatch::new(Instant::now()));
+        {
+            let mut windows = Self::lock(&self.inner.windows);
+            windows.retain(|weak| weak.strong_count() > 0);
+            windows.push(Arc::downgrade(&batch));
+        }
+        if !Self::lock(&self.inner.tracker).auto_open {
+            batch.seal_intake();
+        }
+        let task_batch = Arc::clone(&batch);
+        let root = self.root.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            Self::run_automatic_window(&root, task_batch).await;
+        });
+        Some(batch)
+    }
+
+    fn seal_open_automatic_windows(&self) {
+        Self::lock(&self.inner.current_window).take();
+        let live: Vec<Arc<AutomaticBatch>> = {
+            let mut windows = Self::lock(&self.inner.windows);
+            let live: Vec<Arc<AutomaticBatch>> =
+                windows.iter().filter_map(std::sync::Weak::upgrade).collect();
+            windows.retain(|weak| weak.strong_count() > 0);
+            live
+        };
+        for batch in live {
+            batch.seal_intake();
+        }
+    }
+
+    fn attach_automatic_flight(&self, flight: &Arc<Flight>) -> bool {
+        let mut attached = Self::lock(&flight.batch);
+        if attached.is_some() {
+            return false;
+        }
+        loop {
+            let batch = {
+                let mut current = Self::lock(&self.inner.current_window);
+                match current.as_ref().filter(|batch| batch.is_intake_open()) {
+                    Some(batch) => Arc::clone(batch),
+                    None => {
+                        if !Self::lock(&self.inner.tracker).auto_open {
+                            return false;
+                        }
+                        match self.open_automatic_window() {
+                            Some(batch) => {
+                                *current = Some(Arc::clone(&batch));
+                                batch
+                            }
+                            None => return false,
+                        }
+                    }
+                }
+            };
+            if batch.add_member() {
+                *attached = Some(batch);
+                return true;
+            }
+        }
+    }
+
+    async fn run_automatic_window(root: &Scope, batch: Arc<AutomaticBatch>) {
+        enum Step {
+            Wait(Instant),
+            WaitMembers,
+            Publish(Option<AutomaticBatchSummary>),
+        }
+        loop {
+            let step = {
+                let mut progress = Self::lock(&batch.progress);
+                if !progress.intake_open {
+                    if progress.pending == 0 {
+                        Step::Publish(AutomaticBatch::summary_of(&progress))
+                    } else {
+                        Step::WaitMembers
+                    }
+                } else {
+                    if progress.pending == 0 && progress.quiet_since.is_none() {
+                        progress.quiet_since = Some(Instant::now());
+                    }
+                    let timer = match progress.quiet_since {
+                        Some(since) => (since + AUTOMATIC_QUIET).min(progress.deadline),
+                        None => progress.deadline,
+                    };
+                    Step::Wait(timer)
+                }
+            };
+            match step {
+                Step::Publish(summary) => {
+                    if let Some(summary) = summary {
+                        publish_automatic_batch_notice(root, summary).await;
+                    }
+                    return;
+                }
+                Step::WaitMembers => {
+                    batch.wake.notified().await;
+                }
+                Step::Wait(timer) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(timer) => {
+                            let mut progress = Self::lock(&batch.progress);
+                            if progress.intake_open {
+                                let now = Instant::now();
+                                let quiet_due = progress.pending == 0
+                                    && progress.quiet_since
+                                        .is_some_and(|since| now >= since + AUTOMATIC_QUIET);
+                                if quiet_due || now >= progress.deadline {
+                                    progress.intake_open = false;
+                                }
+                            }
+                        }
+                        _ = batch.wake.notified() => {}
+                        _ = root.cancellation().cancelled() => {
+                            batch.seal_intake();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) async fn wait_until_idle(&self) {
@@ -594,7 +767,6 @@ impl CatalogProducer {
         provider: Arc<dyn LlmProvider>,
         automatic: bool,
         admission: Option<&ProviderAdmission>,
-        batch: Option<&Arc<AutomaticBatch>>,
     ) -> StartFlight {
         let mut visible_changed = false;
         let action = || {
@@ -692,12 +864,8 @@ impl CatalogProducer {
                 )
             };
             if let Some(flight) = state.flights.get(&key) {
-                if let Some(batch) = batch {
-                    let mut attached = Self::lock(&flight.batch);
-                    if attached.is_none() {
-                        *attached = Some(Arc::clone(batch));
-                        batch.add_member();
-                    }
+                if automatic {
+                    self.attach_automatic_flight(flight);
                 }
                 return StartFlight::Current(PreparedFlight {
                     key,
@@ -717,14 +885,13 @@ impl CatalogProducer {
                 visible_changed = true;
             }
             let (completed, _) = watch::channel(None);
-            let flight_batch = batch.map(|batch| {
-                batch.add_member();
-                Arc::clone(batch)
-            });
             let flight = Arc::new(Flight {
                 completed,
-                batch: Mutex::new(flight_batch),
+                batch: Mutex::new(None),
             });
+            if automatic {
+                self.attach_automatic_flight(&flight);
+            }
             current.status = ModelCatalogStatus::Loading;
             current.last_attempt_at = Some(Instant::now());
             state.flights.insert(key.clone(), Arc::clone(&flight));
@@ -760,7 +927,6 @@ impl CatalogProducer {
             return Self::wait_for_flight(scope, Arc::clone(&prepared.flight)).await;
         }
         let mut guard = FlightGuard {
-            root: self.root.clone(),
             inner: Arc::clone(&self.inner),
             registry: Arc::clone(&self.registry),
             provider: Arc::clone(&provider),
@@ -1173,7 +1339,7 @@ impl ModelCatalogProducer for CatalogProducer {
         }
 
         let completions = futures_util::future::join_all(selected.iter().map(|(id, provider)| async {
-            match self.start_flight(id, Arc::clone(provider), false, None, None) {
+            match self.start_flight(id, Arc::clone(provider), false, None) {
                 StartFlight::Current(prepared) => {
                     self.run_flight(scope, id, Arc::clone(provider), prepared).await
                 }
@@ -1233,7 +1399,7 @@ impl ModelCatalogProducer for CatalogProducer {
         let Some(provider) = self.registry.admit(admission) else {
             return Ok(ModelCatalogSnapshot::default());
         };
-        let completion = match self.start_flight(provider_id, Arc::clone(&provider), false, Some(admission), None) {
+        let completion = match self.start_flight(provider_id, Arc::clone(&provider), false, Some(admission)) {
             StartFlight::Current(prepared) => self.run_flight(scope, provider_id, Arc::clone(&provider), prepared).await,
             StartFlight::Superseded => FlightCompletion::new(RefreshOutcome::Superseded),
             StartFlight::Skipped => FlightCompletion::new(RefreshOutcome::Skipped),
@@ -1288,25 +1454,11 @@ impl FlightGuard {
             state.flights.remove(&self.key);
         }
         drop(state);
-        // Acquire the continuation permit before signaling completion so shutdown cannot
-        // observe an idle tracker between the last flight terminal and its batch notice.
-        let notice = batch
-            .and_then(|batch| batch.record(completion.outcome))
-            .and_then(|summary| {
-                CatalogProducer::track_continuation_work(&self.inner)
-                    .map(|permit| (summary, permit))
-            });
+        if let Some(batch) = batch {
+            batch.record(completion.outcome);
+        }
         self.flight.completed.send_replace(Some(completion));
         self.complete = true;
-        if let Some((summary, permit)) = notice {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let root = self.root.clone();
-                handle.spawn(async move {
-                    let _permit = permit;
-                    publish_automatic_batch_notice(&root, summary).await;
-                });
-            }
-        }
     }
 
     fn cancel(&mut self) {
@@ -1717,6 +1869,7 @@ mod tests {
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: Default::default(),
+            native_tool_append: false,
         }
     }
 
@@ -1818,6 +1971,22 @@ mod tests {
                 .is_err(),
             "unexpected automatic catalog notice"
         );
+    }
+
+    async fn wait_for_window_pending(catalog: &CatalogProducer, expected: usize) {
+        for _ in 0..200 {
+            let pending = {
+                let current = CatalogProducer::lock(&catalog.inner.current_window);
+                current
+                    .as_ref()
+                    .map(|batch| CatalogProducer::lock(&batch.progress).pending)
+            };
+            if pending == Some(expected) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("automatic window pending did not reach {expected}");
     }
 
     fn assert_catalog_refresh_notice(
@@ -2480,11 +2649,12 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn automatic_batches_are_isolated_across_overlapping_scheduling_passes() {
+    #[tokio::test(start_paused = true)]
+    async fn automatic_windows_coalesce_overlapping_passes_and_open_new_window_after_seal() {
         let (root, registry, external_owner, catalog, _guard) = external_fixture(vec![
             "ext-round-a".to_string(),
             "ext-round-b".to_string(),
+            "ext-round-c".to_string(),
         ]);
         let a_entered = Arc::new(Notify::new());
         let a_release = Arc::new(Notify::new());
@@ -2501,7 +2671,6 @@ mod tests {
         external_owner
             .replace_all(registry.generation(), vec![Arc::clone(&a_instance)])
             .expect("round a provider installed");
-        catalog.wait_schedule_changed().await;
 
         let mut updates = root
             .event_bus()
@@ -2528,44 +2697,609 @@ mod tests {
         external_owner
             .replace_all(
                 registry.generation(),
-                vec![a_instance, b_instance],
+                vec![Arc::clone(&a_instance), Arc::clone(&b_instance)],
             )
             .expect("round b provider installed");
-        catalog.wait_schedule_changed().await;
 
+        // Overlapping pass before seal joins the open window rather than opening its own batch.
         catalog.schedule_automatic(&root);
         let b_update = updates.recv().await.expect("round b update");
         assert_eq!(b_update.payload.provider_id, "ext-round-b");
-        let b_notice = notices.recv().await.expect("round b notice");
-        assert!(b_update.id < b_notice.id);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        expect_no_notice(&mut notices).await;
+
+        a_release.notify_one();
+        let a_update = updates.recv().await.expect("round a update");
+        assert_eq!(a_update.payload.provider_id, "ext-round-a");
+        wait_for_window_pending(&catalog, 0).await;
+        tokio::time::advance(Duration::from_millis(499)).await;
+        assert!(notices
+            .drain_observer_snapshot()
+            .expect("observer stream")
+            .is_empty());
+        catalog.wait_until_idle().await;
+
+        let coalesced = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(coalesced.len(), 1);
+        assert!(a_update.id < coalesced[0].id);
+        assert!(b_update.id < coalesced[0].id);
+        assert_catalog_refresh_notice(
+            &coalesced[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 2 succeeded, 0 failed, 5 models updated.",
+        );
+
+        // Once sealed, a later automatic admission belongs to a new window.
+        let c = FakeProvider::with_capability(
+            "ext-round-c",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![model("round-c-one", None, None)])],
+        );
+        let c_instance: Arc<dyn LlmProvider> = c.clone();
+        external_owner
+            .replace_all(
+                registry.generation(),
+                vec![a_instance, b_instance, c_instance],
+            )
+            .expect("round c provider installed");
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+
+        let second = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(second.len(), 1);
+        assert_catalog_refresh_notice(
+            &second[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 1 succeeded, 0 failed, 1 models updated.",
+        );
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_window_quiet_timer_resets_on_nearby_admission() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["qreset-a".to_string(), "qreset-b".to_string()]);
+        let a = FakeProvider::with_capability(
+            "qreset-a",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![model("ra", None, None)])],
+        );
+        let a_instance: Arc<dyn LlmProvider> = a.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![Arc::clone(&a_instance)])
+            .expect("qreset-a installed");
+        let mut notices = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        catalog.schedule_automatic(&root);
+        // A finishes and enters the 500 ms quiet period with pending == 0.
+        wait_for_window_pending(&catalog, 0).await;
+        assert!(CatalogProducer::lock(&catalog.inner.current_window)
+            .as_ref()
+            .is_some_and(|batch| batch.is_intake_open()));
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let b = FakeProvider::with_capability(
+            "qreset-b",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![model("rb", None, None)])],
+        );
+        let b_instance: Arc<dyn LlmProvider> = b.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![a_instance, b_instance])
+            .expect("qreset-b installed");
+        catalog.schedule_automatic(&root);
+        wait_for_window_pending(&catalog, 0).await;
+
+        // Past the original 500 ms quiet expiry, the reset quiet timer has not fired.
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(notices.drain_observer_snapshot().expect("observer stream").is_empty());
+        catalog.wait_until_idle().await;
+        let reset_notices = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(reset_notices.len(), 1);
+        assert_catalog_refresh_notice(
+            &reset_notices[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 2 succeeded, 0 failed, 2 models updated.",
+        );
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_window_five_second_cap_seals_intake_and_waits_without_extra_quiet() {
+        let (root, registry, external_owner, catalog, _guard) = external_fixture(vec![
+            "cap-a".to_string(),
+            "cap-b".to_string(),
+            "cap-c".to_string(),
+        ]);
+        let a_entered = Arc::new(Notify::new());
+        let a_release = Arc::new(Notify::new());
+        let a = FakeProvider::with_capability(
+            "cap-a",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Blocked {
+                entered: Arc::clone(&a_entered),
+                release: Arc::clone(&a_release),
+                models: vec![model("a-one", None, None)],
+            }],
+        );
+        let a_instance: Arc<dyn LlmProvider> = a.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![Arc::clone(&a_instance)])
+            .expect("cap-a installed");
+        let mut updates = root
+            .event_bus()
+            .subscribe(&topics::MODELS_UPDATED, ScopeFilter::All)
+            .expect("updates subscribed");
+        let mut notices = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        catalog.schedule_automatic(&root);
+        a_entered.notified().await;
+        let first_batch = {
+            let current = CatalogProducer::lock(&catalog.inner.current_window);
+            current.as_ref().expect("open window").clone()
+        };
+        let deadline = CatalogProducer::lock(&first_batch.progress).deadline;
+
+        // Near pass 4 s after first admission joins the open window and finishes.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let b = FakeProvider::with_capability(
+            "cap-b",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![
+                model("b-one", None, None),
+                model("b-two", None, None),
+            ])],
+        );
+        let b_instance: Arc<dyn LlmProvider> = b.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![a_instance.clone(), b_instance.clone()])
+            .expect("cap-b installed");
+        catalog.schedule_automatic(&root);
+        wait_for_window_pending(&catalog, 1).await;
+
+        tokio::time::sleep_until(deadline - Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
+        assert!(first_batch.is_intake_open());
+        assert!(notices.drain_observer_snapshot().expect("observer stream").is_empty());
+
+        // At the 5 s intake deadline intake seals, but the summary waits for A with no extra quiet.
+        tokio::time::sleep_until(deadline + Duration::from_millis(1)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!first_batch.is_intake_open());
+        assert!(notices.drain_observer_snapshot().expect("observer stream").is_empty());
+        let _ = updates.drain_observer_snapshot().expect("observer stream");
+
+        // A post-seal admission belongs to a new window and publishes independently of A.
+        let c = FakeProvider::with_capability(
+            "cap-c",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![
+                model("c-one", None, None),
+                model("c-two", None, None),
+                model("c-three", None, None),
+                model("c-four", None, None),
+            ])],
+        );
+        let c_instance: Arc<dyn LlmProvider> = c.clone();
+        external_owner
+            .replace_all(
+                registry.generation(),
+                vec![a_instance, b_instance, c_instance],
+            )
+            .expect("cap-c installed");
+        catalog.schedule_automatic(&root);
+        let c_notice = tokio::time::timeout(Duration::from_secs(1), notices.recv())
+            .await
+            .expect("new window summary before old members settle")
+            .expect("new window notice");
+        assert_catalog_refresh_notice(
+            &c_notice.payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 1 succeeded, 0 failed, 4 models updated.",
+        );
+
+        let _ = updates.drain_observer_snapshot().expect("observer stream");
+        a_release.notify_one();
+        let a_update = updates.recv().await.expect("late cap-a update");
+        let mut late = Vec::new();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            late.extend(notices.drain_observer_snapshot().expect("observer stream"));
+            if !late.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(late.len(), 1, "no extra 500 ms quiet after 5 s seal");
+        assert!(a_update.id < late[0].id);
+        assert_catalog_refresh_notice(
+            &late[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 2 succeeded, 0 failed, 3 models updated.",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_window_quiet_deadline_is_bounded_by_five_second_cap() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["qcap-only".to_string()]);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let provider = FakeProvider::with_capability(
+            "qcap-only",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Blocked {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                models: vec![model("qc-one", None, None)],
+            }],
+        );
+        let instance: Arc<dyn LlmProvider> = provider.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![instance])
+            .expect("qcap provider installed");
+        let mut notices = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        catalog.schedule_automatic(&root);
+        entered.notified().await;
+        let deadline = {
+            let current = CatalogProducer::lock(&catalog.inner.current_window);
+            let batch = current.as_ref().expect("open window").clone();
+            let deadline = CatalogProducer::lock(&batch.progress).deadline;
+            deadline
+        };
+
+        tokio::time::advance(Duration::from_millis(4750)).await;
+        release.notify_one();
+        wait_for_window_pending(&catalog, 0).await;
+        tokio::time::sleep_until(deadline - Duration::from_millis(1)).await;
+        assert!(notices.drain_observer_snapshot().expect("observer stream").is_empty());
+        catalog.wait_until_idle().await;
+        assert!(Instant::now() < deadline + Duration::from_millis(100));
+        let seen = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(seen.len(), 1);
+        assert_catalog_refresh_notice(
+            &seen[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 1 succeeded, 0 failed, 1 models updated.",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_seals_and_flushes_reportable_window_once_members_settle() {
+        let a = FakeProvider::new(
+            "drain-ok",
+            [FakeReply::Models(vec![
+                model("d-one", None, None),
+                model("d-two", None, None),
+            ])],
+        );
+        let b_entered = Arc::new(Notify::new());
+        let b_release = Arc::new(Notify::new());
+        let b = FakeProvider::new(
+            "drain-blocked",
+            [FakeReply::Blocked {
+                entered: Arc::clone(&b_entered),
+                release: Arc::clone(&b_release),
+                models: vec![model("d-three", None, None)],
+            }],
+        );
+        let fixture = multi_fixture(vec![
+            (Arc::clone(&a), entry(Some(true))),
+            (Arc::clone(&b), entry(Some(true))),
+        ]);
+        let mut updates = fixture
+            .root
+            .event_bus()
+            .subscribe(&topics::MODELS_UPDATED, ScopeFilter::All)
+            .expect("updates subscribed");
+        let mut notices = fixture
+            .root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        fixture.catalog.schedule_automatic(&fixture.root);
+        b_entered.notified().await;
+        wait_for_window_pending(&fixture.catalog, 1).await;
+
+        let producer = Arc::clone(&fixture.catalog);
+        let drain = tokio::spawn(async move { producer.seal_and_drain().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!drain.is_finished());
+        // Drain seals timers immediately but still waits for accepted members to settle.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(!drain.is_finished());
+        assert!(notices.drain_observer_snapshot().expect("observer stream").is_empty());
+
+        b_release.notify_one();
+        tokio::time::timeout(Duration::from_millis(100), drain)
+            .await
+            .expect("drain flushes without waiting quiet or intake timers")
+            .expect("drain join");
+
+        let update_rows = updates.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(update_rows.len(), 2);
+        let seen = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(seen.len(), 1);
+        assert!(update_rows[0].id < seen[0].id && update_rows[1].id < seen[0].id);
+        assert_catalog_refresh_notice(
+            &seen[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 2 succeeded, 0 failed, 3 models updated.",
+        );
+
+        // Nothing is published after producer drain joins.
+        fixture.catalog.schedule_automatic(&fixture.root);
+        fixture.catalog.seal_and_drain().await;
+        assert!(notices.drain_observer_snapshot().expect("observer stream").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn producer_cancellation_seals_and_flushes_reportable_window_without_quiet_wait() {
+        let ok = FakeProvider::new(
+            "cancel-ok",
+            [FakeReply::Models(vec![model("c-ok", None, None)])],
+        );
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let blocked = FakeProvider::new(
+            "cancel-blocked",
+            [FakeReply::Blocked {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                models: vec![model("c-blocked", None, None)],
+            }],
+        );
+        let fixture = multi_fixture(vec![
+            (Arc::clone(&ok), entry(Some(true))),
+            (Arc::clone(&blocked), entry(Some(true))),
+        ]);
+        let mut notices = fixture
+            .root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        fixture.catalog.schedule_automatic(&fixture.root);
+        entered.notified().await;
+        wait_for_window_pending(&fixture.catalog, 1).await;
+        let before = Instant::now();
+        fixture.root.cancel();
+        fixture.catalog.wait_until_idle().await;
+        assert!(Instant::now().duration_since(before) < AUTOMATIC_QUIET);
+
+        let seen = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(seen.len(), 1);
+        assert_catalog_refresh_notice(
+            &seen[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 1 succeeded, 0 failed, 1 models updated.",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_after_elapsed_quiet_seals_under_lock_before_timer_and_flushes_once() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["lq-a".to_string(), "lq-b".to_string()]);
+        let a = FakeProvider::with_capability(
+            "lq-a",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![model("lqa", None, None)])],
+        );
+        let a_instance: Arc<dyn LlmProvider> = a.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![Arc::clone(&a_instance)])
+            .expect("lq-a installed");
+        let mut notices = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        catalog.schedule_automatic(&root);
+        wait_for_window_pending(&catalog, 0).await;
+
+        // Quiet deadline has already elapsed by clock, without advancing tokio time so the
+        // window timer callback has not run and sealed intake yet.
+        let window = {
+            let current = CatalogProducer::lock(&catalog.inner.current_window);
+            current.as_ref().expect("open window").clone()
+        };
+        {
+            let mut progress = CatalogProducer::lock(&window.progress);
+            progress.quiet_since = Some(Instant::now() - AUTOMATIC_QUIET);
+        }
+        assert!(window.is_intake_open());
+
+        let b = FakeProvider::with_capability(
+            "lq-b",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![
+                model("lqb-one", None, None),
+                model("lqb-two", None, None),
+            ])],
+        );
+        let b_instance: Arc<dyn LlmProvider> = b.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![a_instance, b_instance])
+            .expect("lq-b installed");
+        catalog.schedule_automatic(&root);
+        assert!(!window.is_intake_open());
+        catalog.wait_until_idle().await;
+
+        let seen = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(seen.len(), 2, "old window flushed once and new window flushed once");
+        assert!(seen.iter().any(|notice| {
+            notice.payload.content == "Model catalog refresh: 1 succeeded, 0 failed, 1 models updated."
+        }));
+        assert!(seen.iter().any(|notice| {
+            notice.payload.content == "Model catalog refresh: 1 succeeded, 0 failed, 2 models updated."
+        }));
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_at_elapsed_five_second_cap_seals_under_lock_before_timer_without_lost_flush() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["cap2-a".to_string(), "cap2-b".to_string()]);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let a = FakeProvider::with_capability(
+            "cap2-a",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Blocked {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                models: vec![model("ca-one", None, None), model("ca-two", None, None)],
+            }],
+        );
+        let a_instance: Arc<dyn LlmProvider> = a.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![Arc::clone(&a_instance)])
+            .expect("cap2-a installed");
+        let mut notices = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+
+        catalog.schedule_automatic(&root);
+        entered.notified().await;
+        let window = {
+            let current = CatalogProducer::lock(&catalog.inner.current_window);
+            current.as_ref().expect("open window").clone()
+        };
+        // 5 s intake deadline already elapsed, timer callback has not run; member A still pending.
+        CatalogProducer::lock(&window.progress).deadline = Instant::now();
+        assert!(window.is_intake_open());
+
+        let b = FakeProvider::with_capability(
+            "cap2-b",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![
+                model("cb-one", None, None),
+                model("cb-two", None, None),
+                model("cb-three", None, None),
+            ])],
+        );
+        let b_instance: Arc<dyn LlmProvider> = b.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![a_instance, b_instance])
+            .expect("cap2-b installed");
+        catalog.schedule_automatic(&root);
+        assert!(!window.is_intake_open());
+
+        // B's new window publishes after its quiet period while old member A is still pending.
+        let b_notice = tokio::time::timeout(Duration::from_secs(1), notices.recv())
+            .await
+            .expect("new window summary")
+            .expect("new window notice");
         assert_catalog_refresh_notice(
             &b_notice.payload,
             ActivityStatus::Succeeded,
             "Model catalog refresh: 1 succeeded, 0 failed, 3 models updated.",
         );
-        expect_no_notice(&mut notices).await;
+        assert!(!window.is_intake_open());
 
-        a_release.notify_one();
-        let a_update = updates.recv().await.expect("round a update");
-        let a_notice = notices.recv().await.expect("round a notice");
-        assert_eq!(a_update.payload.provider_id, "ext-round-a");
-        assert!(a_update.id < a_notice.id);
+        release.notify_one();
+        catalog.wait_until_idle().await;
+        let remaining = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(remaining.len(), 1, "sealed old window flushes its accepted member once");
         assert_catalog_refresh_notice(
-            &a_notice.payload,
+            &remaining[0].payload,
             ActivityStatus::Succeeded,
             "Model catalog refresh: 1 succeeded, 0 failed, 2 models updated.",
         );
-        catalog.wait_until_idle().await;
-        assert!(updates
-            .drain_observer_snapshot()
-            .expect("observer stream")
-            .is_empty());
-        assert!(notices
-            .drain_observer_snapshot()
-            .expect("observer stream")
-            .is_empty());
-        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_discovered_twice_while_open_is_counted_in_only_one_window_once() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let provider = FakeProvider::new(
+            "double-discover",
+            [FakeReply::Blocked {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                models: vec![model("dd-one", None, None), model("dd-two", None, None)],
+            }],
+        );
+        let fixture = plain_fixture(Arc::clone(&provider), entry(Some(true)));
+        let mut notices = fixture
+            .root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("notices subscribed");
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+
+        let first = fixture.catalog.start_flight(
+            "double-discover",
+            Arc::clone(&provider_dyn),
+            true,
+            None,
+        );
+        let StartFlight::Current(first) = first else {
+            panic!("first flight is current");
+        };
+        assert!(first.leader);
+        let second = fixture.catalog.start_flight(
+            "double-discover",
+            Arc::clone(&provider_dyn),
+            true,
+            None,
+        );
+        let StartFlight::Current(second) = second else {
+            panic!("second flight joins current flight");
+        };
+        assert!(!second.leader);
+
+        // Both overlapping passes discover the same physical flight: pending stays one.
+        let window_pending = {
+            let current = CatalogProducer::lock(&fixture.catalog.inner.current_window);
+            let batch = current.as_ref().expect("open window").clone();
+            drop(current);
+            let pending = CatalogProducer::lock(&batch.progress).pending;
+            drop(batch);
+            pending
+        };
+        assert_eq!(window_pending, 1);
+
+        let producer = Arc::clone(&fixture.catalog);
+        let scope = fixture.root.clone();
+        let leader = tokio::spawn(async move {
+            producer
+                .run_flight(&scope, "double-discover", provider_dyn, first)
+                .await
+        });
+        entered.notified().await;
+        release.notify_one();
+        let completion = leader.await.expect("leader joins");
+        assert!(matches!(completion.outcome, RefreshOutcome::Updated { count: 2, .. }));
+        fixture.catalog.wait_until_idle().await;
+
+        let seen = notices.drain_observer_snapshot().expect("observer stream");
+        assert_eq!(seen.len(), 1);
+        assert_catalog_refresh_notice(
+            &seen[0].payload,
+            ActivityStatus::Succeeded,
+            "Model catalog refresh: 1 succeeded, 0 failed, 2 models updated.",
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

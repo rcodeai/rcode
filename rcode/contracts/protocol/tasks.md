@@ -14,3 +14,4 @@
 - [x] Tolerant generic slash-command-name classification using the shared lexer, without registered or hardcoded business names (`PROTO-API-10`, `PROTO-ACC-19`)
 - [x] Uniform generic status variable declarations, typed projection, and demand, including `busy` and `live_session_count` (`PROTO-API-11`, `PROTO-ACC-20`)
 - [x] Three-state `ModelDiscoveryCapability` enum and `LlmProvider::model_discovery()` default `Unsupported` contract with round-trip and legacy default tests (`PROTO-API-05`, `PROTO-ACC-04`)
+- [x] Extend `RouteRequest`/`RouteSelection` segment/native-pin fields and defaulted `RouteLoadScope`/`RouteLoadGuard`/`ProviderRouter::retain_load` API with `usage_identity` contract docs (`PROTO-API-05`, `PROTO-ACC-28`).

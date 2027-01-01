@@ -145,6 +145,7 @@ fn settings(base_url: &str) -> ProviderSettings {
         ))),
         native_context_scope: Some("responses-test-account".to_string()),
         extra_headers: HashMap::from([("x-test-header".to_string(), "configured".to_string())]),
+        native_tool_append: false,
         ..ProviderSettings::default()
     }
 }
@@ -239,6 +240,7 @@ fn request(provider: &str, messages: Vec<DialogMessage>, tools: Vec<ToolDefiniti
         max_retries: Some(0),
         thinking_level: None,
         extra: Map::new(),
+        native_tool_appends: Vec::new(),
     }
 }
 
@@ -3911,6 +3913,7 @@ fn deepseek_cache_config(
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
+            native_tool_append: false,
         },
     );
     let mut document = ConfigDocument::new();

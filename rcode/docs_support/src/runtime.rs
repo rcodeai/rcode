@@ -204,6 +204,7 @@ fn assert_complex_guide_coverage(graph: &rcode_config_contract::BindingGraph) {
         "shell.native_executable",
         "tool_runtime.bgtask_auto_after_ms",
         "tool_runtime.bgtask_wake_delay_ms",
+        "tool_runtime.default_read_chars",
         "tool_runtime.default_timeout_ms",
         "tool_runtime.edit_mode",
         "tool_runtime.edit_rules",

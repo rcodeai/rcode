@@ -3,7 +3,7 @@ use std::sync::Arc;
 use rcode_core::{ConfigDocument, CoreError, CoreResult, Engine, EngineBuilder, Extension, Scope};
 use rcode_config_contract::{ApplyTiming, BindingRegistry, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, OwnerDeclaration, PartialSection, PersistenceSensitivity, SectionAbsent, SectionNull, UnknownFields};
 use rcode_core::ConfigResolutionContext;
-use rcode_protocol::{LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelSpec, ProviderDeclaration, ProviderOwner, ProviderRegistry, RouteRequest, SessionId};
+use rcode_protocol::{AgentId, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelSpec, ProviderDeclaration, ProviderOwner, ProviderRegistry, RouteRequest, SessionId};
 use serde_json::json;
 
 struct PhysicalOwner;
@@ -70,11 +70,16 @@ fn engine(section: serde_json::Value) -> Engine {
         .build().unwrap()
 }
 
-fn request(group: &str, model: &str) -> RouteRequest {
+fn request(scope: &Scope, group: &str, model: &str) -> RouteRequest {
     RouteRequest {
         session_id: SessionId::new("session"),
         logical: ModelSpec { provider: group.into(), model: model.into(), thinking_level: None },
         preferences: Vec::new(), excluded_members: Vec::new(), physical_candidates: vec!["physical".into()],
+        session_incarnation: scope.id(),
+        agent_id: AgentId::new("agent-1"),
+        parent_agent_id: None,
+        segment_epoch: 0,
+        native_pinned: false,
     }
 }
 
@@ -87,11 +92,11 @@ async fn initial_activation_routes_alias_and_rejects_empty_membership() {
     engine.init().await.unwrap();
     let scope = engine.root_scope();
     let registry = scope.require_service::<ProviderRegistry>().unwrap();
-    let selected = registry.resolve_route(&scope, &request("virtual", "friendly")).await.unwrap();
+    let selected = registry.resolve_route(&scope, &request(&scope, "virtual", "friendly")).await.unwrap();
     assert_eq!(selected.physical_provider, "physical");
     assert_eq!(selected.physical_model, "upstream");
     assert!(registry.admit(&selected.admission).is_some());
-    assert!(registry.resolve_route(&scope, &request("empty", "friendly")).await.is_err());
+    assert!(registry.resolve_route(&scope, &request(&scope, "empty", "friendly")).await.is_err());
     engine.shutdown().await.unwrap();
 }
 

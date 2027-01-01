@@ -275,6 +275,7 @@ fn automatic_entry(kind: &str, endpoint: &str) -> rcode_llm_providers::ProviderE
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: std::collections::HashMap::new(),
+        native_tool_append: false,
     }
 }
 

@@ -591,6 +591,7 @@ fn vf_request(intent: FileOperation, path: &str) -> VirtualFileRequest {
         },
         intent,
         path: path.to_string(),
+        detail_max_chars: None,
     }
 }
 

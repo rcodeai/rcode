@@ -1931,12 +1931,14 @@ fn file_approval_preview_round_trips_kind_tagged_variants() {
                 end_line: Some(5),
                 start_char: None,
                 end_char: Some(100),
+                default_read_chars: 8000,
             },
             serde_json::json!({
                 "kind": "read",
                 "start_line": 2,
                 "end_line": 5,
-                "end_char": 100
+                "end_char": 100,
+                "default_read_chars": 8000
             }),
         ),
         (
@@ -1945,8 +1947,9 @@ fn file_approval_preview_round_trips_kind_tagged_variants() {
                 end_line: None,
                 start_char: None,
                 end_char: None,
+                default_read_chars: 0,
             },
-            serde_json::json!({ "kind": "read" }),
+            serde_json::json!({ "kind": "read", "default_read_chars": 0 }),
         ),
         (
             FileApprovalPreview::EditPreimage,
@@ -1983,6 +1986,76 @@ fn file_approval_preview_round_trips_kind_tagged_variants() {
 }
 
 #[test]
+fn read_preview_default_read_chars_wire_and_broker_json() {
+    for (bounds, count) in [
+        ((None, None, None, None), 8000),
+        ((None, None, None, None), 0),
+        ((None, None, None, None), 12500),
+        ((Some(3), Some(9), Some(2), Some(40)), 12500),
+    ] {
+        let (start_line, end_line, start_char, end_char) = bounds;
+        let preview = FileApprovalPreview::Read {
+            start_line,
+            end_line,
+            start_char,
+            end_char,
+            default_read_chars: count,
+        };
+        let encoded = serde_json::to_value(&preview).expect("serialize read preview");
+        assert_eq!(encoded["kind"], "read");
+        assert_eq!(encoded["default_read_chars"], count);
+        let decoded: FileApprovalPreview =
+            serde_json::from_value(encoded).expect("round-trip read preview");
+        assert_eq!(decoded, preview);
+
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-default-chars"))
+            .expect("session owner");
+        let pending = broker.request_with_preview(
+            SessionId::new("session-default-chars"),
+            AgentId::new("session-default-chars.agent-0"),
+            TurnId::new("turn-1"),
+            format!("call-{count}"),
+            "Read source.txt",
+            ApprovalOperation::File {
+                action: FileOperation::Read,
+                workspace_root: PathBuf::from("/workspace"),
+                path: PathBuf::from("source.txt"),
+                resolved_path: PathBuf::from("/workspace/source.txt"),
+                destination: None,
+                resolved_destination: None,
+            },
+            preview,
+        );
+        let request = only_request(&owner);
+        let preview_json = owner
+            .preview_json(&request.request_id)
+            .expect("pending read preview json");
+        let value: serde_json::Value =
+            serde_json::from_str(&preview_json).expect("parse broker preview json");
+        assert_eq!(value["default_read_chars"], count);
+        drop(pending);
+    }
+
+    let legacy: FileApprovalPreview = serde_json::from_value(serde_json::json!({
+        "kind": "read",
+        "start_line": 4
+    }))
+    .expect("legacy read preview without default_read_chars");
+    assert_eq!(
+        legacy,
+        FileApprovalPreview::Read {
+            start_line: Some(4),
+            end_line: None,
+            start_char: None,
+            end_char: None,
+            default_read_chars: 8000,
+        }
+    );
+}
+
+#[test]
 fn file_approval_preview_debug_redacts_preview_data() {
     let previews: [(FileApprovalPreview, &[&str]); 4] = [
         (
@@ -1991,8 +2064,9 @@ fn file_approval_preview_debug_redacts_preview_data() {
                 end_line: Some(9),
                 start_char: Some(11),
                 end_char: Some(13),
+                default_read_chars: 1234567,
             },
-            &["7", "9", "11", "13"],
+            &["7", "9", "11", "13", "1234567"],
         ),
         (
             FileApprovalPreview::EditPreimage,

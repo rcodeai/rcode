@@ -303,7 +303,11 @@ Prompts show enough source context to distinguish the session and agent without 
 
 The request's required `description` expresses intent only and never substitutes for the original command or expanded operation; approval pairs the effective call's post-hook description with the effective operation.
 
-Previews are display-only submitted context, never an applied result. Read previews distinguish the default first 8,000 characters from explicit inclusive line and character bounds; edit preimage previews identify the full pre-edit read; write previews carry the complete submitted content; edit previews include the edit mode and complete effective instructions. All preview text is inert, with controls escaped and line breaks preserved. Plain prints the complete preview; TUI shows compact details with visible overflow and the entire text under `F2`.
+Previews are display-only submitted context, never an applied result. For a `read` preview with all four inclusive line and character bounds absent, Plain, TUI compact details, and `F2` details render the invocation-captured `default_read_chars` rather than a fixed constant. Values above zero state the default first character count (`8000` renders `First 8,000 characters`, and custom counts render their exact decimal value).
+
+A `default_read_chars` of `0` states that the default character cap is disabled and the full default selection is bounded by the output budget, never `First 0 characters`. Explicit bounds list their inclusive ranges and ignore `default_read_chars`; legacy previews omitting the field default to `8000`.
+
+Edit preimage previews identify the full pre-edit read, write previews carry the complete submitted content, and edit previews include the edit mode and complete effective instructions. All preview text is inert, with controls escaped and line breaks preserved. Plain prints the complete preview; TUI shows compact details with visible overflow and the entire text under `F2`.
 
 Each prompt requires an explicit allow-once or deny choice. Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain handles pending requests sequentially.
 
@@ -535,7 +539,7 @@ Completion reads the cached snapshot and performs no per-keystroke network reque
 
 Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens are custom levels, and `auto`/`default` canonicalize to `:default` (unspecified upstream thinking, not `none`).
 
-`/model` also accepts `@name` preset aliases in primary and fallback selections. Aliases resolve through the session's captured `agent_runtime.model_presets` map and persist only as physical targets; catalog completion does not enumerate alias names.
+`/model` also accepts `@name` preset aliases in primary and fallback selections. Aliases resolve through the session's captured `agent_runtime.model_presets` map and persist only as resolved complete targets with physical or virtual provider IDs, never aliases; catalog completion does not enumerate alias names.
 
 `/model reset` copies both session reset defaults — the default primary and `fallback_models` — into the focused session atomically. For an unroled session these are the current `agent_runtime` defaults from one configuration snapshot; for a session with a main role they are frozen role-adjusted defaults captured at creation.
 

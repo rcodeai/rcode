@@ -2,13 +2,13 @@
 //!
 //! Spec: PROTO-API-05, BAL-API-03, BAL-API-04, BAL-API-05, AGT-API-04
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rcode_core::{CoreResult, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelCatalogSnapshot, ModelSpec, ProviderModelCatalog, SessionId, ThinkingLevel};
+use crate::{AgentId, ModelCatalogSnapshot, ModelSpec, ProviderModelCatalog, SessionId, ThinkingLevel};
 
 /// Transport failure classification, separate from the original `CoreError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +97,12 @@ pub struct RouteRequest {
     pub preferences: Vec<RoutePreference>,
     pub excluded_members: Vec<String>,
     pub physical_candidates: Vec<String>,
+    // Spec: PROTO-API-05 — nonsecret in-process routing metadata; never serialized.
+    pub session_incarnation: ScopeId,
+    pub agent_id: AgentId,
+    pub parent_agent_id: Option<AgentId>,
+    pub segment_epoch: u64,
+    pub native_pinned: bool,
 }
 
 /// Generation- and identity-bound evidence for feedback on one chosen route.
@@ -139,6 +145,8 @@ pub struct RouteSelection {
     pub preference: RoutePreference,
     /// Router-issued token fencing concurrent provisional reservations.
     pub reservation: u64,
+    // Spec: PROTO-API-05 — true for per-agent cache-segment affinity, false for session affinity.
+    pub segment_scoped: bool,
 }
 
 /// Router decision after a typed failure; Runtime alone decides whether switching is safe.
@@ -148,6 +156,17 @@ pub enum RouteFeedback {
     OrdinaryRetry,
 }
 
+// Spec: PROTO-API-05
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteLoadScope {
+    Segment,
+    Attempt,
+}
+
+/// Opaque RAII load unit; dropping the last strong reference releases it (`PROTO-API-05`).
+// Spec: PROTO-API-05
+pub trait RouteLoadGuard: Send + Sync {}
+
 /// One owner's virtual routing capability. It cannot modify native request history.
 #[async_trait::async_trait]
 pub trait ProviderRouter: Send + Sync {
@@ -155,6 +174,11 @@ pub trait ProviderRouter: Send + Sync {
     fn feedback(&self, selection: &RouteSelection, failure: &ProviderFailure, dispatch_identity: Option<&str>) -> RouteFeedback;
     /// Settle the exact provisional reservation after Runtime accepts or rejects it.
     fn settle(&self, selection: &RouteSelection, committed: Option<u64>);
+    /// Retain segment membership or hand off reservation weight to an in-flight attempt.
+    // Spec: PROTO-API-05 (PROTO-ACC-28)
+    fn retain_load(&self, _selection: &RouteSelection, _scope: RouteLoadScope) -> Option<Arc<dyn RouteLoadGuard>> {
+        None
+    }
     /// Project only from physical rows; do not recursively invoke discovery.
     fn project_catalog(&self, group_id: &str, physical: &ModelCatalogSnapshot) -> Option<ProviderModelCatalog>;
     /// Physical members to refresh once for a targeted virtual catalog refresh.
@@ -209,6 +233,20 @@ pub struct RebalanceOutcome {
     pub moved: u64,
     pub pending: u64,
     pub unchanged: u64,
+}
+
+impl RebalanceOutcome {
+    // Spec: PROTO-API-05 / BAL-API-05
+    pub fn message(&self) -> String {
+        if self.pending == 0 {
+            format!("Balance rebalance: {} moved, {} pending, {} unchanged.", self.moved, self.pending, self.unchanged)
+        } else {
+            format!(
+                "Balance rebalance: {} applied, {} queued, {} unchanged. Queued moves take effect on the next safe request for each agent. Active requests and native continuations stay on their current provider. No restart required.",
+                self.moved, self.pending, self.unchanged
+            )
+        }
+    }
 }
 
 /// Shared administration. Unknown targets and unavailable services are errors.

@@ -203,6 +203,7 @@ fn projection_request(canonical: &[DialogMessage], target: &ModelSpec) -> LlmReq
         system_prompt: None,
         messages: canonical.to_vec(),
         tools: Vec::new(),
+        native_tool_appends: Vec::new(),
         temperature: None,
         max_tokens: None,
         timeout_ms: None,
@@ -1156,40 +1157,98 @@ async fn c23_inactive_context_manager_preserves_provider_wire_and_unknown_usage(
     assert_eq!(captured[0], captured[1], "provider path and exact request body must match");
 }
 
-/// The actual provider request carries bounded, deterministic skill metadata without bodies
-/// or fabricated provider usage, both with and without context management.
+/// The actual provider request carries the fixed id-free skill://index hint independent of
+/// catalog contents and budgets, while skill://index carries the budgeted catalog evidence and
+/// missing provider usage stays unknown, both with and without context management.
 #[tokio::test]
 async fn skills_usage_wire_is_bounded_deterministic_and_keeps_usage_unknown() {
-    const BUDGET: usize = 520;
+    use rcode_protocol::{
+        keys as protocol_keys, AgentContextState, ContextMode, FileOperation, TurnId, TurnState,
+        VirtualFileRegistry, VirtualFileRequest,
+    };
+    const HINT_MARKER: &str = "Read skill://index to find skills.";
     let temporary = tempfile::tempdir().expect("create skills wire workspace");
     let session = SessionId::new("skills-wire");
     let agent = AgentId::new(format!("{}.agent-0", session.0));
-    let description = "猫".repeat(60);
+    let variants = [
+        (false, 520, "alpha", "Alpha", "猫".repeat(60), "beta", "Beta", "oversized metadata ".repeat(80), "SKILLS_ALPHA_LAZY_BODY", "SKILLS_BETA_LAZY_BODY"),
+        (true, 700, "gamma", "Gamma", "different catalog description".to_string(), "zeta", "Zeta", "second oversized metadata ".repeat(80), "SKILLS_GAMMA_LAZY_BODY", "SKILLS_ZETA_LAZY_BODY"),
+    ];
     let mut captured = Vec::new();
 
-    for with_context in [false, true] {
+    for (with_context, budget, first_id, first_name, first_desc, second_id, second_name, second_desc, first_body, second_body) in variants {
         let data_dir = temporary.path().join(if with_context { "managed" } else { "standalone" });
         let mut document = parity_config(&data_dir);
         document.get_mut("context_management").unwrap()["triggers"] = serde_json::json!([]);
+        let mut items = serde_json::Map::new();
+        items.insert(first_id.to_string(), serde_json::json!({
+            "name": first_name,
+            "description": first_desc,
+            "when_to_use": "Use for Unicode",
+            "body": first_body
+        }));
+        items.insert(second_id.to_string(), serde_json::json!({
+            "name": second_name,
+            "description": second_desc,
+            "body": second_body
+        }));
         document.insert("skills".to_string(), serde_json::json!({
-            "max_description_chars": BUDGET,
-            "items": {
-                "alpha": {
-                    "name": "Alpha",
-                    "description": description,
-                    "when_to_use": "Use for Unicode",
-                    "body": "SKILLS_ALPHA_LAZY_BODY"
-                },
-                "beta": {
-                    "name": "Beta",
-                    "description": "oversized metadata ".repeat(80),
-                    "body": "SKILLS_BETA_LAZY_BODY"
-                }
-            }
+            "max_description_chars": budget,
+            "items": items
         }));
         let (provider, wire) = context_wire::spawn_missing_usage();
         let (engine, task) = start_engine_with_skills(provider, document, with_context, true).await;
         let root = engine.root_scope();
+
+        let agent_state = AgentContextState {
+            session_id: session.clone(),
+            agent_id: agent.clone(),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        };
+        let turn_state = TurnState {
+            session_id: session.clone(),
+            agent_id: agent.clone(),
+            turn_id: TurnId::new("skills-index-read"),
+            iteration: 0,
+            provider: context_wire::PROVIDER_ID.to_string(),
+            model: context_wire::MODEL.to_string(),
+            started_at_ms: 0,
+        };
+        root.set_local(&protocol_keys::AGENT_CONTEXT, agent_state.clone());
+        root.set_local(&protocol_keys::TURN_STATE, turn_state.clone());
+        let index_provider = root
+            .require_service::<VirtualFileRegistry>()
+            .expect("virtual file registry")
+            .get("skill")
+            .expect("skill virtual file provider")
+            .provider()
+            .clone();
+        let index_text = index_provider
+            .read(&root, &VirtualFileRequest {
+                agent: agent_state,
+                turn: turn_state,
+                intent: FileOperation::Read,
+                path: "index".to_string(),
+                detail_max_chars: None,
+            })
+            .await
+            .expect("read skill://index")
+            .expect("skill://index snapshot")
+            .text;
+        root.remove_local(&protocol_keys::AGENT_CONTEXT).expect("remove agent context local");
+        root.remove_local(&protocol_keys::TURN_STATE).expect("remove turn state local");
+        assert!(index_text.chars().count() <= budget);
+        let index: serde_json::Value = serde_json::from_str(&index_text).expect("index JSON");
+        assert!(index["items"].as_array().is_some_and(|items| items.iter().any(|item| item["id"] == first_id)),
+            "index carries first catalog item: {index_text}");
+        assert!(index["omitted"].as_array().is_some_and(|omitted| omitted.iter().any(|entry| entry["id"] == second_id && entry["reason"] == "budget_exceeded")),
+            "index omits oversized item with budget_exceeded: {index_text}");
+        assert!(!index_text.contains(first_body) && !index_text.contains(second_body));
+
         let mut completed = root.event_bus()
             .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All).unwrap();
         let mut responses = root.event_bus()
@@ -1204,20 +1263,29 @@ async fn skills_usage_wire_is_bounded_deterministic_and_keeps_usage_unknown() {
         assert_eq!(requests.len(), 1);
         let system = wire_messages(&requests[0]).iter()
             .filter(|message| message["role"] == "system")
-            .map(wire_text).collect::<Vec<_>>().join("\n");
-        let start = system.find("Skills are available lazily").expect("skill usage on provider wire");
-        let usage = &system[start..];
-        let omission = usage.find("\nOmitted: ").expect("budget omission");
-        let end = usage[omission + 1..].find('\n')
-            .map_or(usage.len(), |offset| omission + 1 + offset);
-        let usage = &usage[..end];
-        assert!(usage.chars().count() <= BUDGET);
-        assert!(usage.len() > BUDGET, "Unicode budget must count scalars, not bytes");
-        assert!(usage.contains(&format!("- alpha (config): Alpha - {description} [when_to_use: Use for Unicode]")));
-        assert!(usage.contains("beta@config (budget_exceeded)"));
-        assert!(!usage.contains("oversized metadata"));
-        assert!(!system.contains("SKILLS_ALPHA_LAZY_BODY"));
-        assert!(!system.contains("SKILLS_BETA_LAZY_BODY"));
+            .map(wire_text).collect::<Vec<_>>()
+            .join("\n");
+        let start = system.find(HINT_MARKER).expect("skill usage hint on provider wire");
+        let rest = &system[start..];
+        let end = rest.find('\n').unwrap_or(rest.len());
+        let usage = &rest[..end];
+        for expected in [
+            "skill://index",
+            "skill://skills/<id>/SKILL.md",
+            "skill://skills/<id>/files/<rel>",
+            "truncated",
+            "do not activate skills or grant permissions",
+        ] {
+            assert!(usage.contains(expected), "hint must contain {expected}: {usage}");
+        }
+        for forbidden in [
+            first_id, first_name, second_id, second_name, "猫", "oversized metadata",
+            "Omitted", "BudgetExceeded", "budget_exceeded", "SKILLS_",
+        ] {
+            assert!(!usage.contains(forbidden), "hint must not contain {forbidden}: {usage}");
+        }
+        assert!(!system.contains(first_body));
+        assert!(!system.contains(second_body));
         if with_context {
             let trace = open_authorized_trace(&root, &session, &agent)
                 .await.expect("real manager observed the dispatch");
@@ -1226,7 +1294,7 @@ async fn skills_usage_wire_is_bounded_deterministic_and_keeps_usage_unknown() {
         captured.push(usage.to_owned());
         stop_engine(&root, task).await;
     }
-    assert_eq!(captured[0], captured[1], "skill usage must be deterministic");
+    assert_eq!(captured[0], captured[1], "fixed skill usage hint must be byte-identical across differing catalogs and budgets");
 }
 
 fn copy_test_directory(source: &std::path::Path, destination: &std::path::Path) {

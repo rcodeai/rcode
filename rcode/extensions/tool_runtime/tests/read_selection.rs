@@ -6,7 +6,10 @@
 
 mod common;
 
-use common::{call, caller, execute, initialized, section_with};
+use common::{
+    call, caller, config_document, execute, init, initialized, section_with, workspace_policy,
+    PinnedRun,
+};
 use omp_edit::store::file_hash;
 use rcode_core::{EventReceiver, Scope, ScopeFilter};
 use rcode_protocol::{topics, ParamType};
@@ -544,4 +547,191 @@ async fn hashline_selection_keeps_absolute_lines_full_tag_and_partial_rejection(
     let empty = read_one(&caller, json!({ "path": "long.txt", "start_line": 99 })).await;
     assert!(!empty.is_error, "{}", empty.output);
     assert_eq!(empty.output, format!("[long.txt#{current_tag}]"));
+}
+
+fn hundred_char_lines(count: usize) -> String {
+    (0..count)
+        .map(|line| format!("L{line:03}-{}\n", "x".repeat(94)))
+        .collect()
+}
+
+#[tokio::test]
+async fn default_read_chars_nondefault_zero_explicit_hard_cap_and_replay_suffix() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let mid = hundred_char_lines(100); // 10,000 scalars: above 8,000 but below 12,000.
+    let big = hundred_char_lines(150); // 15,000 scalars.
+    assert_eq!(mid.chars().count(), 10_000);
+    assert_eq!(big.chars().count(), 15_000);
+    write(&workspace.join("mid.txt"), &mid);
+    write(&workspace.join("big.txt"), &big);
+
+    // Captured 12,000: a 10,000-scalar file is whole, and replay/suffix stats compare to 12,000
+    // rather than the legacy 8,000 (which would have reported a partial "of 100 lines" suffix).
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "default_read_chars": 12_000, "max_output_chars": 30_000 }),
+    ))
+    .await;
+    let caller_12k = caller(&root);
+    let mut completed = caller_12k
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation subscription");
+    let whole = read_one(&caller_12k, json!({ "path": "mid.txt" })).await;
+    assert!(!whole.is_error && !whole.truncated, "{}", whole.output);
+    assert_eq!(whole.output, mid);
+    let presentations = drain(&mut completed);
+    assert_eq!(presentations.len(), 1);
+    let suffix = presentations[0]
+        .result_header_suffix
+        .as_deref()
+        .expect("read suffix");
+    assert!(suffix.starts_with("100 lines"), "whole-file suffix: {suffix}");
+    assert!(!suffix.contains("of 100 lines"), "must not treat as 8,000-clipped: {suffix}");
+
+    let clipped = read_one(&caller_12k, json!({ "path": "big.txt" })).await;
+    assert!(clipped.truncated, "default omission marks truncation");
+    let prefix_12000: String = big.chars().take(12_000).collect();
+    assert!(clipped.output.starts_with(&prefix_12000));
+    assert!(clipped.output.contains("150 lines") && clipped.output.contains("15000 characters"));
+    assert!(clipped.output.contains("[omitted content:"));
+    assert!(!clipped.output.contains("L120-"));
+    assert_eq!(drain(&mut completed).len(), 1);
+
+    let explicit = read_one(
+        &caller_12k,
+        json!({ "path": "big.txt", "start_char": 12_001, "end_char": 12_500 }),
+    )
+    .await;
+    assert_eq!(explicit.output, big.chars().skip(12_000).take(500).collect::<String>());
+    assert!(!explicit.truncated);
+
+    // Captured 0 disables only the default cap; hard max_output_chars still bounds output.
+    let (root_zero, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "default_read_chars": 0, "max_output_chars": 30_000 }),
+    ))
+    .await;
+    let caller_zero = caller(&root_zero);
+    let uncapped = read_one(&caller_zero, json!({ "path": "big.txt" })).await;
+    assert_eq!(uncapped.output, big);
+    assert!(!uncapped.truncated);
+    let explicit_zero = read_one(
+        &caller_zero,
+        json!({ "path": "big.txt", "start_char": 1, "end_char": 13_000 }),
+    )
+    .await;
+    assert_eq!(explicit_zero.output.chars().count(), 13_000);
+    assert!(!explicit_zero.truncated);
+
+    let (root_hard, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "default_read_chars": 0, "max_output_chars": 1_000 }),
+    ))
+    .await;
+    let hard = read_one(&caller(&root_hard), json!({ "path": "big.txt" })).await;
+    assert!(hard.truncated, "hard cap still truncates when default cap is 0");
+    assert_eq!(hard.output.chars().count(), 1_000);
+    assert!(!hard.output.contains("[omitted content:"), "no default hint for zero cap");
+
+    // Hashline reads share the captured selection and full preimage tags.
+    let tag = file_hash(&big);
+    let (root_hash, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "hashline", "default_read_chars": 12_000, "max_output_chars": 30_000 }),
+    ))
+    .await;
+    let hash_clipped = read_one(&caller(&root_hash), json!({ "path": "big.txt" })).await;
+    assert!(hash_clipped.truncated);
+    assert!(hash_clipped.output.starts_with(&format!("[big.txt#{tag}]\n")));
+    assert!(hash_clipped.output.contains("120:L119-"));
+    assert!(!hash_clipped.output.contains("121:L120-"));
+    assert!(hash_clipped.output.contains("[omitted content: file has 150 lines and 15000 characters"));
+    let hash_explicit = read_one(
+        &caller(&root_hash),
+        json!({ "path": "big.txt", "start_line": 140, "end_line": 150 }),
+    )
+    .await;
+    assert!(!hash_explicit.truncated);
+    assert!(hash_explicit.output.contains("140:L139-"));
+    assert!(hash_explicit.output.contains("150:L149-"));
+    assert!(!hash_explicit.output.contains("[omitted content:"));
+
+    let (root_hash_zero, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "hashline", "default_read_chars": 0, "max_output_chars": 30_000 }),
+    ))
+    .await;
+    let hash_zero = read_one(&caller(&root_hash_zero), json!({ "path": "big.txt" })).await;
+    assert!(!hash_zero.truncated, "hashline zero default must not default-clip");
+    assert!(hash_zero.output.contains("150:L149-"));
+    assert!(!hash_zero.output.contains("[omitted content:"));
+}
+
+#[tokio::test]
+async fn direct_read_tool_execute_samples_live_sampler_once_per_invocation() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let big = hundred_char_lines(150);
+    write(&workspace.join("big.txt"), &big);
+
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
+        &workspace,
+        json!({ "default_read_chars": 12_000, "max_output_chars": 30_000 }),
+    )));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let tool = common::registry(&root).get("read").expect("read tool");
+    let policy = workspace_policy(&root);
+    let args = || json!({ "path": "big.txt" }).as_object().unwrap().clone();
+
+    let before = tool
+        .execute(&root, &policy, args())
+        .await
+        .expect("direct read before reload");
+    assert!(before.starts_with(&big.chars().take(12_000).collect::<String>()));
+    assert!(before.contains("[omitted content:"));
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({ "default_read_chars": 0, "max_output_chars": 30_000 }),
+    )))
+    .await;
+    let after = tool
+        .execute(&root, &policy, args())
+        .await
+        .expect("direct read after reload");
+    assert_eq!(after, big, "direct Tool::execute fallback observes live sampler");
+
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn direct_hashline_read_respects_hard_cap_at_zero_default() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let big = hundred_char_lines(100);
+    write(&workspace.join("big.txt"), &big);
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "hashline", "default_read_chars": 0, "max_output_chars": 600 }),
+    ))
+    .await;
+    let tool = common::registry(&root).get("read").expect("read tool");
+    let policy = workspace_policy(&root);
+    let out = tool
+        .execute(
+            &root,
+            &policy,
+            json!({ "path": "big.txt" }).as_object().unwrap().clone(),
+        )
+        .await
+        .expect("direct hashline read");
+    assert!(out.starts_with(&format!("[big.txt#{}]", file_hash(&big))));
+    assert!(out.chars().count() <= 600, "direct hashline output must honor hard cap: {}", out.chars().count());
+    assert!(!out.contains("[omitted content:"), "zero default cap emits no default hint");
 }
