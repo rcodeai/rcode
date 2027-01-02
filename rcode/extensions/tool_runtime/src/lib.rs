@@ -26,6 +26,9 @@ mod tools;
 mod virtual_access;
 mod virtual_output;
 
+#[cfg(test)]
+mod w09_tests;
+
 /// Returns at most `limit` Unicode scalar values without allocating.
 ///
 /// Spec: TOOL-API-03
@@ -453,6 +456,7 @@ impl Extension for ToolRuntimeExtension {
         let dynamic_tool_tool: Arc<dyn Tool> = Arc::new(tools::DynamicToolBridge);
         let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
         let subagent_limits = Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default()));
+        let owner_for_executor = self.config_owners()?.tool_runtime;
         let executor = Arc::new(executor::ToolRuntimeExecutor::new(
             Arc::clone(&registry),
             Arc::clone(&shell_tool),
@@ -462,6 +466,7 @@ impl Extension for ToolRuntimeExtension {
             Arc::clone(&self.edit_mode_default),
             Arc::clone(&subagent_limits),
             Arc::clone(&self.tool_flags),
+            owner_for_executor,
         ));
 
         *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
@@ -530,6 +535,7 @@ impl Extension for ToolRuntimeExtension {
             Arc::clone(&self.edit_mode_default),
             Arc::clone(&self.tool_flags),
         ));
+        edit_state.set_workspace_owner(owners.tool_runtime.clone());
         bindings
             .executor
             .set_edit_state(Arc::clone(&edit_state));

@@ -1589,7 +1589,11 @@ impl RuntimeCore {
         operation_id: Option<&OperationId>,
         reserved_scope: Option<Scope>,
     ) -> CoreResult<rcode_protocol::TurnCompletedEvent> {
-        let turn_scope = reserved_scope.unwrap_or_else(|| session.agent_scope.fork_pinned());
+        let turn_scope = reserved_scope.unwrap_or_else(|| {
+            session.agent_scope.fork_with_pinned_config(
+                self.session_current_snapshot(session),
+            )
+        });
         // The retry is already reserved and cancellable; keep the exact scope visible and clear
         // the active-turn pointer on every preflight, rejection, panic, and completion exit.
         *lock_or_recover(&session.active_turn) = Some(ActiveTurn {
@@ -1995,7 +1999,9 @@ impl RuntimeCore {
                 }
             }
         }
-        let turn_scope = session.agent_scope.fork_pinned();
+        let turn_scope = session
+            .agent_scope
+            .fork_with_pinned_config(self.session_current_snapshot(session));
         if let Err(error) = turn_scope.register_service(Arc::new(TurnOperationContext {
             operation_id: operation_id.cloned(),
             source: job.source,

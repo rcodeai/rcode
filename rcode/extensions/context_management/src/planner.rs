@@ -739,7 +739,7 @@ pub(crate) async fn before_dispatch(
     effective_window: Option<u64>,
 ) -> CoreResult<ContextProjection> {
     check_cancel(execution)?;
-    let config = config::parse(&execution.scope().config())?;
+    let config = config::resolve_for(execution)?;
     let config_value = config_value(&config)?;
     let (session_id, agent_id) = identities(execution)?;
     let binding = BindingParams {
@@ -960,7 +960,7 @@ pub(crate) async fn on_overflow(
     _effective_window: Option<u64>,
 ) -> CoreResult<Option<ContextProjection>> {
     check_cancel(execution)?;
-    let config = config::parse(&execution.scope().config())?;
+    let config = config::resolve_for(execution)?;
     if !config.trigger_enabled(config::TRIGGER_CONTEXT_OVERFLOW) {
         return Ok(None);
     }
@@ -1443,7 +1443,7 @@ pub(crate) async fn manual(
     action: &ManualAction,
 ) -> Result<String, ManualError> {
     check_cancel(execution)?;
-    let config = config::parse(&execution.scope().config())
+    let config = config::resolve_for(execution)
         .map_err(manual_map("context configuration is invalid"))?;
     let config_value = config_value(&config)?;
     let (session_id, agent_id) = identities(execution)?;
@@ -1681,6 +1681,7 @@ mod tests {
         reject_projection: Option<String>,
         cancel_on_replay: bool,
         summary_prompts: Mutex<Vec<String>>,
+        resolved: Mutex<Vec<Option<String>>>,
         pause_summary: bool,
         native_calls: AtomicUsize,
         summary_calls: AtomicUsize,
@@ -1703,7 +1704,8 @@ mod tests {
             &self.agent
         }
 
-        fn resolve_models(&self, _selection: Option<&str>) -> CoreResult<Vec<ModelSpec>> {
+        fn resolve_models(&self, selection: Option<&str>) -> CoreResult<Vec<ModelSpec>> {
+            self.resolved.lock().unwrap().push(selection.map(str::to_owned));
             Ok(self.models.clone())
         }
 
@@ -1811,6 +1813,7 @@ mod tests {
             reject_projection: None,
             cancel_on_replay: false,
             summary_prompts: Mutex::new(Vec::new()),
+            resolved: Mutex::new(Vec::new()),
             pause_summary: false,
             native_calls: AtomicUsize::new(0),
             summary_calls: AtomicUsize::new(0),
@@ -4042,6 +4045,193 @@ mod tests {
         let after = cancelled.lease.blob.lock().unwrap().clone().unwrap();
         assert_eq!(after.revision, old.revision);
         assert_eq!(after.payload, old.payload);
+    }
+
+    mod workspace_next_use {
+        use super::*;
+        use rcode_config_contract::{
+            ConfigScope, Disclosure, SourcedConfigRead, SourcedConfigReadInput, SourceFlags,
+            SourcedConfigReader, WorkspaceLeaseFuture, WorkspaceProjectionSubscription,
+        };
+        use rcode_core::{ConfigDocument, ConfigSnapshot, Scope};
+        use rcode_protocol::{ContextManager, SessionMeta};
+        use serde_json::{json, Value};
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        struct StubReader {
+            reads: Mutex<Vec<(ConfigScope, Option<Arc<SourcedConfigRead>>)>>,
+        }
+
+        impl StubReader {
+            fn publish(&self, scope: ConfigScope, snapshot: &Arc<ConfigSnapshot>) {
+                let read = Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+                    scope: scope.clone(),
+                    snapshot: Arc::clone(snapshot),
+                    global_layer: None,
+                    project_shared: None,
+                    project_local: None,
+                    aggregate_source: Disclosure::Known(SourceFlags::default()),
+                    field_sources: Vec::new(),
+                    trust_generation: Some(1),
+                    global_fallback: false,
+                }));
+                let mut reads = self.reads.lock().unwrap();
+                if let Some(entry) = reads.iter_mut().find(|(candidate, _)| candidate == &scope) {
+                    entry.1 = Some(read);
+                } else {
+                    reads.push((scope, Some(read)));
+                }
+            }
+        }
+
+        impl SourcedConfigReader for StubReader {
+            fn read(&self, scope: &ConfigScope) -> Option<Arc<SourcedConfigRead>> {
+                self.reads.lock().unwrap().iter().find(|(candidate, _)| candidate == scope).and_then(|(_, read)| read.clone())
+            }
+            fn acquire_workspace<'a>(&'a self, _: &'a Path) -> WorkspaceLeaseFuture<'a> { Box::pin(async { None }) }
+            fn subscribe_workspace(&self, _: &Path) -> Option<WorkspaceProjectionSubscription> { None }
+        }
+
+        fn snapshot(section: Value) -> Arc<ConfigSnapshot> {
+            let mut doc = ConfigDocument::new();
+            doc.insert("context_management".into(), section);
+            ConfigSnapshot::detached(doc, 1, 0)
+        }
+
+        fn session_meta(session: &str, dir: PathBuf) -> SessionMeta {
+            SessionMeta {
+                session_id: SessionId::new(session),
+                title: None,
+                directory: Some(dir),
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            }
+        }
+
+        fn session_canonical(session: &str) -> Vec<DialogMessage> {
+            let mut messages = vec![
+                DialogMessage::system("system context", 0),
+                DialogMessage::user("settled question", 1),
+                DialogMessage::assistant("settled answer", vec![], 2),
+                DialogMessage::user("protected unanswered input", 3),
+            ];
+            for (index, message) in messages.iter_mut().enumerate() {
+                message.id = Some(rcode_protocol::MessageId::new(format!("msg-{index}")));
+            }
+            let proof = rcode_protocol::AcceptedReplyProof::new(
+                SessionId::new(session),
+                AgentId(format!("{session}.agent-0")),
+                messages[2].id.clone().unwrap(),
+                messages[1].id.clone().unwrap(),
+            );
+            proof.write_to_message(&mut messages[2]).unwrap();
+            messages
+        }
+
+        #[test]
+        fn ctx_acc_07_dispatch_overflow_manual_status_use_cwd_next_use_config() {
+            block_on(async {
+                let state = StoredState {
+                    revision: Some(1),
+                    measurement: Default::default(),
+                    target_policy: None,
+                    owner: None,
+                    notes: crate::state::Notes::default(),
+                    observation: Some(observation(Some(900), Some(50), Some(1000))),
+                    projection: None,
+                };
+                let mut global_doc = ConfigDocument::new();
+                global_doc.insert("context_management".into(), json!({"triggers": [], "output_reserve_ratio": 0.1}));
+                let root = Scope::new_root(global_doc);
+                let reader = Arc::new(StubReader { reads: Mutex::new(Vec::new()) });
+                root.register_service::<dyn SourcedConfigReader>(reader.clone()).unwrap();
+                let dir_a = PathBuf::from("/tmp/ctx-plan-a");
+                let dir_b = PathBuf::from("/tmp/ctx-plan-b");
+                let scope_a_key = ConfigScope::Workspace { canonical_cwd: dir_a.clone() };
+                let scope_b_key = ConfigScope::Workspace { canonical_cwd: dir_b.clone() };
+                reader.publish(scope_a_key.clone(), &snapshot(json!({
+                    "triggers": [],
+                    "output_reserve_ratio": 0.25,
+                    "summary_target": "@preset_a",
+                    "strategy_order": ["incremental_summary"]
+                })));
+                reader.publish(scope_b_key, &snapshot(json!({
+                    "triggers": ["usage_threshold", "context_overflow"],
+                    "threshold": 0.5,
+                    "recovery_target_ratio": 0.2,
+                    "output_reserve_ratio": 0.4,
+                    "summary_target": "@preset_b",
+                    "strategy_order": ["incremental_summary"]
+                })));
+                let pinned = snapshot(json!({"triggers": ["usage_threshold"], "threshold": 0.7, "output_reserve_ratio": 0.9}));
+                let make_exec = |session: &str, dir: PathBuf, summary: &str| {
+                    let mut exec = super::execution(Vec::new(), Some(stored_blob(&state)));
+                    let lease = Arc::get_mut(&mut exec.lease).unwrap();
+                    lease.session = SessionId::new(session);
+                    lease.messages = session_canonical(session);
+                    exec.agent = AgentId(format!("{session}.agent-0"));
+                    exec.summary = Some(summary.to_string());
+                    let scope = root.fork_with_pinned_config(pinned.clone());
+                    scope.set_local(&keys::SESSION_META, session_meta(session, dir));
+                    exec.scope = scope;
+                    exec
+                };
+                let req_for = |exec: &FakeExecution| base_request(&target(), exec.lease.messages.clone());
+
+                // status_for output_reserve_ratio is per-cwd and ignores the pinned turn config.
+                let status_a = crate::manager::status_for(&make_exec("session.one", dir_a.clone(), "unused"), &AgentId::new("session.one.agent-0")).await.unwrap();
+                assert_eq!(status_a.input_budget, Some(750));
+                let exec_b_status = make_exec("session-b", dir_b.clone(), "unused");
+                assert_eq!(crate::manager::status_for(&exec_b_status, &exec_b_status.agent).await.unwrap().input_budget, Some(600));
+                let status_via_service = crate::Manager.status(&make_exec("session.one", dir_a.clone(), "unused")).await.unwrap();
+                assert_eq!(status_via_service.input_budget, Some(750));
+
+                // before_dispatch and summary_target: B compacts with @preset_b; A does not trigger.
+                let exec_a = make_exec("session.one", dir_a.clone(), "summary A");
+                let canonical_a = exec_a.lease.messages.clone();
+                let proj_a = before_dispatch(&exec_a, &req_for(&exec_a), &target(), Some(1000)).await.unwrap();
+                assert_eq!(proj_a.messages, canonical_a);
+                assert_eq!(exec_a.summary_calls.load(Ordering::SeqCst), 0);
+
+                let exec_b = make_exec("session-b", dir_b.clone(), "summary B");
+                let canonical_b = exec_b.lease.messages.clone();
+                let proj_b = before_dispatch(&exec_b, &req_for(&exec_b), &target(), Some(1000)).await.unwrap();
+                assert!(proj_b.messages.iter().any(|message| message.content == "summary B"));
+                assert!(exec_b.resolved.lock().unwrap().contains(&Some("@preset_b".into())));
+                assert_eq!(exec_b.lease.messages, canonical_b);
+
+                // on_overflow reads A's workspace triggers (disabled) and B's (enabled).
+                let exec_overflow_a = make_exec("session.one", dir_a.clone(), "overflow A");
+                assert!(on_overflow(&exec_overflow_a, &req_for(&exec_overflow_a), &target(), None).await.unwrap().is_none());
+                let exec_overflow_b = make_exec("session-b", dir_b.clone(), "overflow B");
+                let canonical_b_overflow = exec_overflow_b.lease.messages.clone();
+                let overflow_b = on_overflow(&exec_overflow_b, &req_for(&exec_overflow_b), &target(), None).await.unwrap().expect("B overflow enabled");
+                assert!(overflow_b.messages.iter().any(|message| message.content == "overflow B"));
+                assert_eq!(exec_overflow_b.lease.messages, canonical_b_overflow);
+
+                // Manual /compact resolves A's summary_target through session-captured resolve_models.
+                let exec_manual_a = make_exec("session.one", dir_a.clone(), "manual A");
+                assert_eq!(manual(&exec_manual_a, &ManualAction::Strategy(SUMMARY_STRATEGY.into())).await.unwrap(), "Compacted context using incremental summary");
+                assert!(exec_manual_a.resolved.lock().unwrap().contains(&Some("@preset_a".into())));
+
+                // Mid-turn publication switch on A is observed at the next use on the same scope.
+                reader.publish(scope_a_key, &snapshot(json!({
+                    "triggers": ["context_overflow"],
+                    "output_reserve_ratio": 0.5,
+                    "strategy_order": ["incremental_summary"]
+                })));
+                let reused_scope = exec_a.scope.clone();
+                assert_eq!(crate::manager::status_for(&exec_a, &exec_a.agent).await.unwrap().input_budget, Some(500));
+                let mut exec_a_next = make_exec("session.one", dir_a.clone(), "overflow after edit");
+                exec_a_next.scope = reused_scope;
+                let canonical_a_next = exec_a_next.lease.messages.clone();
+                assert!(on_overflow(&exec_a_next, &req_for(&exec_a_next), &target(), None).await.unwrap().is_some());
+                assert_eq!(exec_a_next.lease.messages, canonical_a_next);
+            });
+        }
     }
 
 }

@@ -2,7 +2,7 @@ use crate::config::{self, EditMode, EditRule, ToolRuntimeConfig, NAMESPACE};
 use rcode_config_contract::{
     ApplyTiming, ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
-    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, GuideSource, InputSyntax,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FieldScope, GuideSource, InputSyntax,
     InputDeclaration, IntegerSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration,
     OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
@@ -831,7 +831,8 @@ fn declaration() -> OwnerDeclaration {
                 DEFAULT_TIMEOUT_MS_FINAL,
                 DEFAULT_TIMEOUT_MS_DEFAULT,
                 FieldAbsent::DefaultFact,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
             field_declaration(
                 BGTASK_AUTO_AFTER_MS_FIELD,
                 BGTASK_AUTO_AFTER_MS_PATH,
@@ -852,14 +853,16 @@ fn declaration() -> OwnerDeclaration {
                 MAX_OUTPUT_CHARS_FINAL,
                 MAX_OUTPUT_CHARS_DEFAULT,
                 FieldAbsent::DefaultFact,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
             field_declaration(
                 DEFAULT_READ_CHARS_FIELD,
                 DEFAULT_READ_CHARS_PATH,
                 DEFAULT_READ_CHARS_FINAL,
                 DEFAULT_READ_CHARS_DEFAULT,
                 FieldAbsent::DefaultFact,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
             field_declaration(
                 MAX_PARALLEL_CALLS_FIELD,
                 MAX_PARALLEL_CALLS_PATH,
@@ -913,7 +916,8 @@ fn declaration() -> OwnerDeclaration {
                 None,
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
             FieldDeclaration::new(
                 EDIT_RULES_FIELD,
                 EDIT_RULES_PATH,
@@ -925,7 +929,8 @@ fn declaration() -> OwnerDeclaration {
                 None,
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
             field_declaration(
                 FILE_POLICY_FIELD,
                 FILE_POLICY_PATH,
@@ -2422,6 +2427,81 @@ mod tests {
     }
 
     #[test]
+    fn w09_field_scope_declarations_opt_in_only_five_leaves() {
+        use rcode_config_contract::FieldScope;
+        use rcode_core::ConfigPath;
+
+        let declaration = declaration();
+        assert_eq!(declaration.fields.len(), 18);
+        for field in &declaration.fields {
+            let expected_workspace = matches!(
+                field.key,
+                DEFAULT_TIMEOUT_MS_FIELD
+                    | MAX_OUTPUT_CHARS_FIELD
+                    | DEFAULT_READ_CHARS_FIELD
+                    | EDIT_MODE_FIELD
+                    | EDIT_RULES_FIELD
+            );
+            assert_eq!(
+                field.scope(),
+                if expected_workspace {
+                    FieldScope::Workspace
+                } else {
+                    FieldScope::Global
+                },
+                "{} scope",
+                field.key.name()
+            );
+            assert_eq!(
+                field.apply,
+                if matches!(field.key, EDIT_MODE_FIELD | EDIT_RULES_FIELD) {
+                    ApplyTiming::NewSession
+                } else {
+                    ApplyTiming::NextUse
+                }
+            );
+        }
+        assert_eq!(
+            field_declaration::<usize>(
+                MAX_PARALLEL_CALLS_FIELD,
+                MAX_PARALLEL_CALLS_PATH,
+                MAX_PARALLEL_CALLS_DEFAULT,
+                MAX_PARALLEL_CALLS_DEFAULT,
+                FieldAbsent::DefaultFact,
+            )
+            .scope(),
+            FieldScope::Global
+        );
+
+        let scope = scope(None);
+        let owner = owner(&scope);
+        let graph = owner.verify().expect("verified binding graph");
+        let workspace_paths: Vec<ConfigPath> = [
+            "edit_mode",
+            "edit_rules",
+            "default_timeout_ms",
+            "max_output_chars",
+            "default_read_chars",
+        ]
+        .into_iter()
+        .map(|leaf| ConfigPath::new(["tool_runtime", leaf]).expect("valid path"))
+        .collect();
+        for field in &declaration.fields {
+            let path = ConfigPath::new(["tool_runtime", field.key.name()]).expect("valid path");
+            let expected = if workspace_paths.contains(&path) {
+                Some(FieldScope::Workspace)
+            } else {
+                Some(FieldScope::Global)
+            };
+            assert_eq!(graph.field_scope(&path), expected, "{}", field.key.name());
+        }
+        assert_eq!(
+            graph.field_scope(&ConfigPath::new(["tool_runtime"]).expect("prefix")),
+            None
+        );
+    }
+
+    #[test]
     fn edit_session_fields_are_new_session_and_other_fields_are_next_use() {
         let declaration = declaration();
         assert_eq!(declaration.fields.len(), 18);
@@ -2433,7 +2513,20 @@ mod tests {
             } else {
                 ApplyTiming::NextUse
             };
+            let expected_scope = if matches!(
+                field.key,
+                DEFAULT_TIMEOUT_MS_FIELD
+                    | MAX_OUTPUT_CHARS_FIELD
+                    | DEFAULT_READ_CHARS_FIELD
+                    | EDIT_MODE_FIELD
+                    | EDIT_RULES_FIELD
+            ) {
+                FieldScope::Workspace
+            } else {
+                FieldScope::Global
+            };
             field.absent == FieldAbsent::DefaultFact
+                && field.scope() == expected_scope
                 && field.disclosure == DisclosurePolicy::OwnerSafeProjection
                 && field.persistence_sensitivity == PersistenceSensitivity::Ordinary
                 && field.apply == expected_apply

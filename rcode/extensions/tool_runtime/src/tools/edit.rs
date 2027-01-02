@@ -130,6 +130,7 @@ fn omp_mode(mode: ConfigEditMode) -> OmpEditMode {
 pub(crate) struct EditState {
     default_mode: Arc<EditModeSampler>,
     tool_flags: Arc<ToolFlagSampler>,
+    workspace_owner: std::sync::RwLock<Option<crate::bindings::OwnerBindings>>,
     stores: Mutex<HashMap<(String, String), Arc<EditStore>>>,
     settle_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     /// Pending hashline read credit keyed by the presentation execution ID, which is unique per
@@ -167,6 +168,7 @@ impl EditState {
         Self {
             default_mode,
             tool_flags,
+            workspace_owner: std::sync::RwLock::new(None),
             stores: Mutex::new(HashMap::new()),
             settle_locks: Mutex::new(HashMap::new()),
             pending_reads: Mutex::new(HashMap::new()),
@@ -176,9 +178,24 @@ impl EditState {
         }
     }
 
-    /// Live owner-default read character budget for direct non-executor invocations.
-    pub(crate) fn default_read_chars(&self) -> usize {
-        self.tool_flags.current_default_read_chars()
+    pub(crate) fn set_workspace_owner(&self, owner: crate::bindings::OwnerBindings) {
+        *self
+            .workspace_owner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
+    }
+
+    /// Per-invocation default read character budget for direct non-executor invocations.
+    pub(crate) fn default_read_chars(&self, scope: &Scope) -> usize {
+        self.workspace_owner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|owner| config::load_workspace_next_use(scope, owner))
+            .map_or_else(
+                || self.tool_flags.current_default_read_chars(),
+                |configuration| configuration.default_read_chars,
+            )
     }
 
     /// Current owner-default mode for unscoped definitions or direct invocations.

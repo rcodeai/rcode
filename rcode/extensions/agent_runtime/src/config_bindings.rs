@@ -12,7 +12,7 @@ use rcode_config_contract::{
     ArraySyntax, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax,
     GuideSource, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax,
     MemberSelection,
-    ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration,
+    FieldScope, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration,
     PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
     PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
     CONFIG_CONTRACT_PRESENTATION,
@@ -1730,28 +1730,28 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(enable_model_info),
             declare_field!(enable_session_context),
             declare_field!(enable_context_trace),
-            declare_field!(default_provider),
-            declare_field!(default_model),
-            declare_field!(default_thinking_level),
-            declare_field!(fallback_models),
-            declare_field!(model_presets),
-            declare_field!(roles),
-            declare_field!(system_prompt),
-            declare_field!(temperature),
-            declare_field!(max_tokens),
-            declare_field!(request_timeout_ms),
-            declare_field!(streaming_timeout_ms),
-            declare_field!(max_retries),
+            declare_field!(default_provider).with_scope(FieldScope::Workspace),
+            declare_field!(default_model).with_scope(FieldScope::Workspace),
+            declare_field!(default_thinking_level).with_scope(FieldScope::Workspace),
+            declare_field!(fallback_models).with_scope(FieldScope::Workspace),
+            declare_field!(model_presets).with_scope(FieldScope::Workspace),
+            declare_field!(roles).with_scope(FieldScope::Workspace),
+            declare_field!(system_prompt).with_scope(FieldScope::Workspace),
+            declare_field!(temperature).with_scope(FieldScope::Workspace),
+            declare_field!(max_tokens).with_scope(FieldScope::Workspace),
+            declare_field!(request_timeout_ms).with_scope(FieldScope::Workspace),
+            declare_field!(streaming_timeout_ms).with_scope(FieldScope::Workspace),
+            declare_field!(max_retries).with_scope(FieldScope::Workspace),
             declare_field!(stream_responses),
-            declare_field!(max_tool_iterations),
+            declare_field!(max_tool_iterations).with_scope(FieldScope::Workspace),
             declare_field!(max_concurrent_sessions),
-            declare_field!(max_subagent_depth),
-            declare_field!(max_concurrent_subagents),
-            declare_field!(tool_batch_timeout_ms),
+            declare_field!(max_subagent_depth).with_scope(FieldScope::Workspace),
+            declare_field!(max_concurrent_subagents).with_scope(FieldScope::Workspace),
+            declare_field!(tool_batch_timeout_ms).with_scope(FieldScope::Workspace),
             declare_field!(auto_create_session),
             declare_field!(mailbox_capacity),
-            declare_field!(system_prompts),
-            declare_field!(time_context),
+            declare_field!(system_prompts).with_scope(FieldScope::Workspace),
+            declare_field!(time_context).with_scope(FieldScope::Workspace),
         ],
     )
 }
@@ -2548,6 +2548,145 @@ mod tests {
         let scope = Scope::new_root(document);
         let bindings = register(&scope).expect("register agent runtime CQC owner");
         (bindings, scope.config())
+    }
+
+    #[test]
+    fn field_scope_opts_in_exactly_eighteen_approved_leaves() {
+        use rcode_config_contract::FieldScope;
+        use std::collections::BTreeSet;
+
+        const WORKSPACE_LEAVES: [&str; 18] = [
+            "default_provider",
+            "default_model",
+            "default_thinking_level",
+            "fallback_models",
+            "model_presets",
+            "roles",
+            "system_prompt",
+            "system_prompts",
+            "time_context",
+            "temperature",
+            "max_tokens",
+            "request_timeout_ms",
+            "streaming_timeout_ms",
+            "tool_batch_timeout_ms",
+            "max_retries",
+            "max_tool_iterations",
+            "max_subagent_depth",
+            "max_concurrent_subagents",
+        ];
+        const GLOBAL_LEAVES: [&str; 11] = [
+            "enable_mailbox",
+            "enable_shared_workspace",
+            "enable_injection",
+            "enable_subagents",
+            "enable_model_info",
+            "enable_session_context",
+            "enable_context_trace",
+            "stream_responses",
+            "max_concurrent_sessions",
+            "auto_create_session",
+            "mailbox_capacity",
+        ];
+
+        let (bindings, _) = register_bindings(ConfigDocument::new());
+        let graph = bindings.graph().expect("verified binding graph");
+        let mut observed_workspace = BTreeSet::new();
+        for name in WORKSPACE_LEAVES {
+            let path = ConfigPath::new([SECTION, name]).expect("field path");
+            assert_eq!(
+                graph.field_scope(&path),
+                Some(FieldScope::Workspace),
+                "agent_runtime.{name} must be Workspace"
+            );
+            observed_workspace.insert(name);
+            let child = ConfigPath::new([SECTION, name, "child"]).expect("child path");
+            assert_eq!(
+                graph.enclosing_field_scope(&child),
+                Some(FieldScope::Workspace),
+                "agent_runtime.{name} subtree must inherit Workspace admission"
+            );
+        }
+        assert_eq!(observed_workspace.len(), 18);
+
+        for name in GLOBAL_LEAVES {
+            let path = ConfigPath::new([SECTION, name]).expect("global field path");
+            assert_eq!(
+                graph.field_scope(&path),
+                Some(FieldScope::Global),
+                "agent_runtime.{name} must remain Global"
+            );
+            assert_ne!(
+                graph.enclosing_field_scope(&path),
+                Some(FieldScope::Workspace)
+            );
+        }
+
+        let prefix = ConfigPath::new([SECTION]).expect("section prefix path");
+        assert_eq!(graph.field_scope(&prefix), None);
+        assert_eq!(graph.enclosing_field_scope(&prefix), None);
+
+        // Cross-check that no other declared owner leaf opts into Workspace.
+        let declared = super::owner_declaration();
+        let declared_workspace: BTreeSet<&str> = declared
+            .fields
+            .iter()
+            .filter(|field| field.scope() == FieldScope::Workspace)
+            .map(|field| field.key.name())
+            .collect();
+        assert_eq!(declared_workspace, observed_workspace);
+        assert_eq!(declared.fields.len(), WORKSPACE_LEAVES.len() + GLOBAL_LEAVES.len());
+    }
+
+    #[test]
+    fn workspace_scope_opt_in_keeps_existing_apply_timings() {
+        use rcode_config_contract::FieldScope;
+
+        let declaration = super::owner_declaration();
+        let expected = [
+            ("default_provider", ApplyTiming::NewSession),
+            ("default_model", ApplyTiming::NewSession),
+            ("default_thinking_level", ApplyTiming::NewSession),
+            ("fallback_models", ApplyTiming::NewSession),
+            ("model_presets", ApplyTiming::NewSession),
+            ("roles", ApplyTiming::NextTurn),
+            ("system_prompt", ApplyTiming::NextTurn),
+            ("system_prompts", ApplyTiming::NextTurn),
+            ("time_context", ApplyTiming::NextTurn),
+            ("temperature", ApplyTiming::NextTurn),
+            ("max_tokens", ApplyTiming::NextTurn),
+            ("request_timeout_ms", ApplyTiming::NextTurn),
+            ("streaming_timeout_ms", ApplyTiming::NextTurn),
+            ("tool_batch_timeout_ms", ApplyTiming::NextTurn),
+            ("max_retries", ApplyTiming::NextTurn),
+            ("max_tool_iterations", ApplyTiming::NextTurn),
+            ("max_subagent_depth", ApplyTiming::NextTurn),
+            ("max_concurrent_subagents", ApplyTiming::NextTurn),
+        ];
+        for (name, timing) in expected {
+            let field = declaration
+                .fields
+                .iter()
+                .find(|field| field.key.name() == name)
+                .expect("declared field");
+            assert_eq!(field.scope(), FieldScope::Workspace);
+            assert_eq!(field.apply, timing, "ApplyTiming changed for {name}");
+        }
+        for (name, timing) in [
+            ("enable_mailbox", ApplyTiming::NextTurn),
+            ("stream_responses", ApplyTiming::NextTurn),
+            ("max_concurrent_sessions", ApplyTiming::NextUse),
+            ("auto_create_session", ApplyTiming::NextTurn),
+            ("mailbox_capacity", ApplyTiming::OwnerDefined("agent_context_creation")),
+        ] {
+            let field = declaration
+                .fields
+                .iter()
+                .find(|field| field.key.name() == name)
+                .expect("declared global field");
+            assert_eq!(field.scope(), FieldScope::Global);
+            assert_eq!(field.apply, timing, "Global ApplyTiming changed for {name}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use crate::bindings::OwnerBindings;
 use crate::shell_config::ShellConfig;
-use rcode_config_contract::{session_setting, FieldPath};
+use rcode_config_contract::{session_setting, ConfigScope, FieldPath, SourcedConfigReader};
 use rcode_core::{
     CountResolver, ConfigDiagnostic, ConfigResolutionContext, ConfigSnapshot,
     ConfigValidationPayload, ConfigValueError, CoreError, CoreResult, DurationResolver,
@@ -1164,6 +1164,34 @@ pub(crate) fn load(
     snapshot: Arc<ConfigSnapshot>,
 ) -> CoreResult<ToolRuntimeConfig> {
     owner.evaluate_snapshot(snapshot)
+}
+
+/// Reads the typed `tool_runtime` configuration for the caller's exact workspace projection at
+/// the `NextUse` boundary.
+///
+/// Resolves `canonical_cwd` only from inherited trusted `SessionMeta.directory`, reads one detached
+/// `SourcedConfigRead` from root `SourcedConfigReader`, evaluates `read.snapshot()` through the
+/// owner's `DurationResolver`/`CountResolver` bindings, and validates. Any missing cwd, missing
+/// reader, missing exact projection, evaluation error, or validation failure returns `None` so
+/// callers keep their inherited global-only values; never writes root state or merges layers.
+///
+/// Spec: TOOL-API-02, TOOL-ACC-23, CQC-API-05
+pub(crate) fn load_workspace_next_use(
+    scope: &Scope,
+    owner: &OwnerBindings,
+) -> Option<ToolRuntimeConfig> {
+    let meta = scope
+        .get_inherited::<SessionMeta>(&keys::SESSION_META)
+        .ok()
+        .flatten()?;
+    let canonical_cwd = meta.directory?;
+    let reader: Arc<dyn SourcedConfigReader> =
+        scope.service::<dyn SourcedConfigReader>()?;
+    let read = reader.read(&ConfigScope::Workspace { canonical_cwd })?;
+    let snapshot = Arc::clone(read.snapshot());
+    let configuration = load(owner, snapshot).ok()?;
+    configuration.validate().ok()?;
+    Some(configuration)
 }
 
 /// Registers the atomic hot-reload validation gate for this extension's namespace.

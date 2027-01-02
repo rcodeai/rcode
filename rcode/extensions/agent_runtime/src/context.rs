@@ -78,8 +78,7 @@ impl Drop for CancellationLink {
     }
 }
 
-fn link_cancellation(caller: &Scope, agent: &Scope) -> (Scope, CancellationLink) {
-    let execution = agent.fork_pinned();
+fn link_cancellation(caller: &Scope, execution: Scope) -> (Scope, CancellationLink) {
     if caller.cancellation().is_cancelled() {
         execution.cancel();
     }
@@ -714,7 +713,10 @@ impl ContextRuntime for RuntimeContext {
             _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
             result = runtime.acquire_standalone_lease(&handle) => result?,
         };
-        let (actual_scope, link) = link_cancellation(scope, &actual_scope);
+        let execution = handle
+            .agent_scope
+            .fork_with_pinned_config(runtime.session_current_snapshot(&handle));
+        let (actual_scope, link) = link_cancellation(scope, execution);
         Ok(Box::new(TurnContextExecution::from_inspection(
             actual_scope, agent_id.clone(), inspection, Some(link),
         ).with_trace_handle(Arc::downgrade(&handle))))

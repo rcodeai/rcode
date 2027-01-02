@@ -713,7 +713,7 @@ async fn read_execution(
         }
         path if path == "history" || path.starts_with("history/") => {
             if request.intent != FileOperation::Read { return Err(error("context history is read-only")); }
-            if !crate::config::parse(&execution.scope().config_store().current())?.enable_history {
+            if !crate::config::resolve_for(execution)?.enable_history {
                 return Err(error("context history is disabled"));
             }
             let messages = execution.lease().load_messages(agent).await?;
@@ -2520,5 +2520,156 @@ mod tests {
 
         assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
         assert_canonical_unchanged(&f);
+    }
+
+    mod workspace_history {
+        use super::*;
+        use rcode_config_contract::{
+            ConfigScope, Disclosure, SourcedConfigRead, SourcedConfigReadInput, SourceFlags,
+            SourcedConfigReader, WorkspaceLeaseFuture, WorkspaceProjectionSubscription,
+        };
+        use rcode_core::{ConfigDocument, ConfigSnapshot, Scope};
+        use rcode_protocol::SessionMeta;
+        use serde_json::{json, Value};
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        struct StubReader {
+            reads: Mutex<Vec<(ConfigScope, Option<Arc<SourcedConfigRead>>)>>,
+        }
+
+        impl StubReader {
+            fn publish(&self, scope: ConfigScope, section: Value) {
+                let mut doc = ConfigDocument::new();
+                doc.insert("context_management".into(), section);
+                let snapshot: Arc<ConfigSnapshot> = ConfigSnapshot::detached(doc, 1, 0);
+                let read = Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+                    scope: scope.clone(),
+                    snapshot,
+                    global_layer: None,
+                    project_shared: None,
+                    project_local: None,
+                    aggregate_source: Disclosure::Known(SourceFlags::default()),
+                    field_sources: Vec::new(),
+                    trust_generation: Some(1),
+                    global_fallback: false,
+                }));
+                let mut reads = self.reads.lock().unwrap();
+                if let Some(entry) = reads.iter_mut().find(|(candidate, _)| candidate == &scope) {
+                    entry.1 = Some(read);
+                } else {
+                    reads.push((scope, Some(read)));
+                }
+            }
+        }
+
+        impl SourcedConfigReader for StubReader {
+            fn read(&self, scope: &ConfigScope) -> Option<Arc<SourcedConfigRead>> {
+                self.reads.lock().unwrap().iter().find(|(candidate, _)| candidate == scope).and_then(|(_, read)| read.clone())
+            }
+            fn acquire_workspace<'a>(&'a self, _: &'a Path) -> WorkspaceLeaseFuture<'a> { Box::pin(async { None }) }
+            fn subscribe_workspace(&self, _: &Path) -> Option<WorkspaceProjectionSubscription> { None }
+        }
+
+        fn meta(session: &str, directory: Option<PathBuf>) -> SessionMeta {
+            SessionMeta {
+                session_id: SessionId::new(session),
+                title: None,
+                directory,
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            }
+        }
+
+        async fn usage_budget(scope: &Scope, agent: &AgentContextState, turn: &TurnState, path: &str) -> u64 {
+            let snap = ContextFiles.read(scope, &vreq(agent, turn, FileOperation::Read, path)).await.unwrap().unwrap();
+            let status: ContextStatus = serde_json::from_str(&snap.text).unwrap();
+            status.input_budget.unwrap()
+        }
+
+        #[test]
+        fn ctx_acc_07_workspace_history_admission_and_usage_are_isolated_per_cwd() {
+            let f = fixture();
+            register_child(&f.lease_a, "agent-2");
+            register_child(&f.lease_b, "agent-2");
+            let mut messages = vec![DialogMessage::user("😀\"".repeat(2200), 1)];
+            messages.extend((1..33).map(|i| DialogMessage::system(format!("message {i}"), i)));
+            let messages = identify(messages);
+            for agent in ["agent-1", "agent-2"] {
+                f.lease_a.histories.lock().unwrap().insert(agent.into(), messages.clone());
+                f.lease_b.histories.lock().unwrap().insert(agent.into(), messages.clone());
+            }
+            let observation = ContextObservation {
+                model: ModelSpec::parse("provider/model:default").unwrap(),
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                context_window: Some(1000),
+            };
+            for (lease, agent) in [(&f.lease_a, "agent-1"), (&f.lease_a, "agent-2"), (&f.lease_b, "agent-1")] {
+                seed_state(lease, agent, 1, "note", Some(observation.clone()), 1);
+            }
+
+            let dir_a = PathBuf::from("/tmp/ctx-hist-a");
+            let dir_b = PathBuf::from("/tmp/ctx-hist-b");
+            let key_a = ConfigScope::Workspace { canonical_cwd: dir_a.clone() };
+            let key_b = ConfigScope::Workspace { canonical_cwd: dir_b.clone() };
+            let reader = Arc::new(StubReader { reads: Mutex::new(Vec::new()) });
+            reader.publish(key_a.clone(), json!({"enable_history": true, "output_reserve_ratio": 0.2}));
+            reader.publish(key_b.clone(), json!({"enable_history": true, "output_reserve_ratio": 0.6}));
+            reader.publish(ConfigScope::Global, json!({"enable_history": true, "output_reserve_ratio": 0.15}));
+            f.root.register_service::<dyn SourcedConfigReader>(reader.clone()).unwrap();
+
+            let session_a = f.root.fork();
+            session_a.set_local(&keys::SESSION_META, meta("session-a", Some(dir_a.clone())));
+            let session_b = f.root.fork();
+            session_b.set_local(&keys::SESSION_META, meta("session-b", Some(dir_b)));
+            let session_none = f.root.fork();
+            session_none.set_local(&keys::SESSION_META, meta("session-a", None));
+
+            let (scope_a, agent_a, turn_a) = in_turn(&session_a, "session-a", "agent-1", "turn-a");
+            let (scope_b, agent_b, turn_b) = in_turn(&session_b, "session-b", "agent-1", "turn-b");
+            let (scope_n, agent_n, turn_n) = in_turn(&session_none, "session-a", "agent-1", "turn-n");
+
+            block_on(async {
+                assert_eq!(usage_budget(&scope_a, &agent_a, &turn_a, "usage").await, 800);
+                assert_eq!(usage_budget(&scope_a, &agent_a, &turn_a, "agent/agent-2/usage").await, 800);
+                assert_eq!(usage_budget(&scope_b, &agent_b, &turn_b, "usage").await, 400);
+                assert_eq!(usage_budget(&scope_n, &agent_n, &turn_n, "usage").await, 850);
+
+                let mut issued_a = Vec::new();
+                for base in ["history", "agent/agent-2/history"] {
+                    let index = ContextFiles.read(&scope_a, &vreq(&agent_a, &turn_a, FileOperation::Read, base)).await.unwrap().unwrap();
+                    let index: Value = serde_json::from_str(&index.text).unwrap();
+                    let source = format!("{base}/{}", index["entries"][0]["ref"].as_str().unwrap());
+                    let page = ContextFiles.read(&scope_a, &vreq(&agent_a, &turn_a, FileOperation::Read, &source)).await.unwrap().unwrap();
+                    let page: Value = serde_json::from_str(&page.text).unwrap();
+                    issued_a.extend([
+                        base.to_owned(),
+                        source,
+                        format!("{base}/{}", index["next"].as_str().unwrap()),
+                        format!("{base}/{}", page["next"].as_str().unwrap()),
+                    ]);
+                }
+
+                // A disables history on NextUse: all previously issued A refs/cursors are denied.
+                reader.publish(key_a, json!({"enable_history": false, "output_reserve_ratio": 0.5}));
+                let loaded_a = f.lease_a.messages_loaded.load(Ordering::SeqCst);
+                for path in &issued_a {
+                    assert!(ContextFiles.read(&scope_a, &vreq(&agent_a, &turn_a, FileOperation::Read, path)).await.is_err(), "{path}");
+                }
+                assert_eq!(f.lease_a.messages_loaded.load(Ordering::SeqCst), loaded_a);
+                assert_eq!(usage_budget(&scope_a, &agent_a, &turn_a, "usage").await, 500);
+
+                // B and the directory=None Session keep reading with their own true settings.
+                assert!(ContextFiles.read(&scope_b, &vreq(&agent_b, &turn_b, FileOperation::Read, "history")).await.is_ok());
+                assert!(ContextFiles.read(&scope_b, &vreq(&agent_b, &turn_b, FileOperation::Read, "agent/agent-2/history")).await.is_ok());
+                assert!(ContextFiles.read(&scope_n, &vreq(&agent_n, &turn_n, FileOperation::Read, "history")).await.is_ok());
+                for path in &issued_a {
+                    assert!(ContextFiles.read(&scope_n, &vreq(&agent_n, &turn_n, FileOperation::Read, path)).await.is_ok(), "{path}");
+                }
+            });
+        }
     }
 }

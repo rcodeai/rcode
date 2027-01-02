@@ -15,7 +15,7 @@ fn status(observation: Option<ContextObservation>, reserve: f64) -> ContextStatu
 
 /// Computes measured usage for one selected same-session agent through the caller's execution.
 pub(crate) async fn status_for(execution: &dyn ContextExecution, agent: &AgentId) -> CoreResult<ContextStatus> {
-    let config = config::parse(&execution.scope().config())?;
+    let config = config::resolve_for(execution)?;
     let state = state::load_for(execution, agent).await?;
     let observation = match state::check_owner_for(execution, agent, &state)? {
         state::OwnerState::Fork => None,

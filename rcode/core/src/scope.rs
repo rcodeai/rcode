@@ -81,6 +81,11 @@ impl Scope {
     }
     /// Forks a child with an independent local state map and a derived child token.
     pub fn fork(&self) -> Scope { self.fork_with(&self.node.token, None) }
+    /// Forks a child pinning the exact supplied `ConfigSnapshot` without writing its `ConfigStore`.
+    /// Descendants inherit the pin via nearest-ancestor `config()` lookup (`CORE-API-03`).
+    pub fn fork_with_pinned_config(&self, snapshot: Arc<ConfigSnapshot>) -> Scope {
+        self.fork_with(&self.node.token, Some(snapshot))
+    }
     /// Forks a child that pins the current configuration snapshot (`CTR-INV-04`).
     pub fn fork_pinned(&self) -> Scope { self.fork_with(&self.node.token, Some(self.config())) }
     /// Forks a supervised child that keeps the caller as lookup/identity parent and pins the

@@ -1428,12 +1428,13 @@ fn config_fallback_models(config: &AgentRuntimeConfig) -> CoreResult<Vec<ModelSp
 /// current effective config snapshot (`AGT-API-03`).
 fn model_reset_defaults(
     runtime: &RuntimeCore,
+    handle: &SessionHandle,
     meta: &SessionMeta,
 ) -> CoreResult<(ModelSpec, Vec<ModelSpec>)> {
     if let Some(defaults) = selected_role_model_defaults(meta)? {
         return Ok(defaults);
     }
-    let config = runtime.read_config_snapshot(&runtime.root.config())?;
+    let config = runtime.read_config_snapshot(&runtime.session_current_snapshot(handle))?;
     Ok((config.default_primary()?, config_fallback_models(&config)?))
 }
 
@@ -1441,6 +1442,7 @@ fn model_reset_defaults(
 /// (`AGT-API-03`).
 fn resolve_model_patch(
     runtime: &RuntimeCore,
+    handle: &SessionHandle,
     meta: &SessionMeta,
     patch: SessionModelPatch,
 ) -> CoreResult<SessionModelPatch> {
@@ -1453,7 +1455,7 @@ fn resolve_model_patch(
     if !primary_clear && !fallbacks_clear {
         return Ok(patch);
     }
-    let (primary_default, fallbacks_default) = model_reset_defaults(runtime, meta)?;
+    let (primary_default, fallbacks_default) = model_reset_defaults(runtime, handle, meta)?;
     let primary = match patch.primary {
         ModelFieldPatch::Clear => ModelFieldPatch::Set(primary_default),
         other => other,
@@ -1491,6 +1493,7 @@ fn validate_metadata_patch(patch: &BTreeMap<String, Option<String>>) -> CoreResu
 /// Resolves null model-key deletions to frozen role or current defaults (`AGT-API-03`).
 fn resolve_metadata_patch(
     runtime: &RuntimeCore,
+    handle: &SessionHandle,
     meta: &SessionMeta,
     mut patch: BTreeMap<String, Option<String>>,
 ) -> CoreResult<(BTreeMap<String, Option<String>>, Option<SessionModelPatch>)> {
@@ -1503,7 +1506,7 @@ fn resolve_metadata_patch(
             .is_some_and(|raw| raw.split(',').any(|item| item.trim().starts_with('@'))));
     let presets = if has_alias { Some(session_model_presets(meta)?) } else { None };
     if resets_primary || resets_fallbacks {
-        let (primary_default, fallbacks_default) = model_reset_defaults(runtime, meta)?;
+        let (primary_default, fallbacks_default) = model_reset_defaults(runtime, handle, meta)?;
         if resets_primary {
             patch.insert(session_metadata_keys::MODEL.to_string(), Some(primary_default.to_string()));
         }
@@ -3895,13 +3898,6 @@ impl RuntimeCore {
         }
         let snapshot = self.root.config();
         let config = self.read_config_snapshot(&snapshot)?;
-        if let Some(role_name) = role.as_deref() {
-            if config.selected_main_role(role_name).is_none() {
-                return Err(CoreError::Config(format!(
-                    "unknown or ineligible main role '{role_name}'"
-                )));
-            }
-        }
         {
             let sessions = lock_or_recover(&self.sessions);
             if sessions.contains_key(&session_id) {
@@ -3919,6 +3915,16 @@ impl RuntimeCore {
         }
         let directory = canonical_session_directory(directory)?;
         let workspace_lease = self.acquire_workspace_lease(Some(&directory)).await;
+        let capture_snapshot =
+            Self::workspace_capture_snapshot(workspace_lease.as_ref(), &snapshot);
+        let capture_config = self.read_config_snapshot(&capture_snapshot)?;
+        if let Some(role_name) = role.as_deref() {
+            if capture_config.selected_main_role(role_name).is_none() {
+                return Err(CoreError::Config(format!(
+                    "unknown or ineligible main role '{role_name}'"
+                )));
+            }
+        }
 
         let mut meta = SessionMeta {
             session_id: session_id.clone(),
@@ -3930,7 +3936,7 @@ impl RuntimeCore {
             extra: serde_json::Map::new(),
         };
         // Resolve user selections against the same snapshot used for session settings.
-        let presets = ModelPresets::new(config.model_presets.clone())?;
+        let presets = ModelPresets::new(capture_config.model_presets.clone())?;
         let mut preset_tail = Vec::new();
         let mut primary_alias = false;
         if let Some(raw) = meta.metadata.get(session_metadata_keys::MODEL) {
@@ -3953,8 +3959,6 @@ impl RuntimeCore {
                 expanded_fallbacks = true;
             }
         }
-        let capture_snapshot =
-            Self::workspace_capture_snapshot(workspace_lease.as_ref(), &snapshot);
         let init = SessionSettingsInit::new(&self.config_bindings, capture_snapshot)?
             .with_role(role.as_deref());
         init.initialize(&mut meta)?;
@@ -4054,7 +4058,8 @@ impl RuntimeCore {
         reader.acquire_workspace(directory).await
     }
 
-    /// Selects the lease's published projection snapshot when available, else the root snapshot.
+    /// Selects the lease's published projection snapshot (including a global-only fallback
+    /// snapshot as-is) when available, else the supplied root snapshot.
     fn workspace_capture_snapshot(
         lease: Option<&WorkspaceProjectionLease>,
         root: &Arc<ConfigSnapshot>,
@@ -4063,6 +4068,17 @@ impl RuntimeCore {
             .and_then(WorkspaceProjectionLease::read)
             .map(|read| Arc::clone(read.snapshot()))
             .unwrap_or_else(|| Arc::clone(root))
+    }
+
+    /// Samples one current snapshot from this session's held lease projection (global-only
+    /// fallback snapshot used as-is), falling back to current root config only when there is no
+    /// lease or `lease.read()` is `None` (`AGT-API-03`, `AGT-API-04`, `CTR-INV-04`).
+    pub(crate) fn session_current_snapshot(
+        &self,
+        handle: &SessionHandle,
+    ) -> Arc<ConfigSnapshot> {
+        let lease = lock_or_recover(&handle.workspace_lease);
+        Self::workspace_capture_snapshot(lease.as_ref(), &self.root.config())
     }
 
     /// Releases the handle's held projection lease at most once.
@@ -4467,7 +4483,11 @@ impl RuntimeCore {
         };
         // The exact retry scope exists before idle reservation; `claim_idle_turn` installs the
         // cancellable active-turn entry synchronously with the reservation, before any await.
-        job.retry_scope = Some(handle.agent_scope.fork_pinned());
+        job.retry_scope = Some(
+            handle
+                .agent_scope
+                .fork_with_pinned_config(self.session_current_snapshot(&handle)),
+        );
         if let Err(job) = self.claim_idle_turn(&handle, job).await {
             let error = CoreError::Config(format!("session '{}' is not idle", session_id.0));
             self.fail_turn_job(&handle.scope, job, error).await;
@@ -6160,12 +6180,13 @@ impl SessionController for RuntimeCore {
                 Some(None)
             );
             if resets_model {
-                let snapshot = handle.scope.config();
+                let snapshot = self.session_current_snapshot(&handle);
                 self.ensure_session_settings_initialized_locked(&handle, snapshot, &handle.scope)
                     .await?;
             }
             let previous = handle.meta();
-            let (resolved, model_patch) = resolve_metadata_patch(self, &previous, metadata)?;
+            let (resolved, model_patch) =
+                resolve_metadata_patch(self, &handle, &previous, metadata)?;
             let updated = if let Some(model_patch) = model_patch {
                 handle.store.patch_session_metadata_and_model(session_id, resolved, model_patch).await?.meta
             } else {
@@ -6344,13 +6365,13 @@ impl SessionController for RuntimeCore {
             let resets_model = matches!(&patch.primary, ModelFieldPatch::Clear)
                 || matches!(&patch.fallbacks, ModelFieldPatch::Clear | ModelFieldPatch::PrependReset(_));
             if resets_model {
-                let snapshot = handle.scope.config();
+                let snapshot = self.session_current_snapshot(&handle);
                 self.ensure_session_settings_initialized_locked(&handle, snapshot, &handle.scope)
                     .await?;
             }
 
             let current_meta = handle.meta();
-            let resolved_patch = resolve_model_patch(self, &current_meta, patch)?;
+            let resolved_patch = resolve_model_patch(self, &handle, &current_meta, patch)?;
             let outcome = handle
                 .store
                 .patch_session_model(session_id, resolved_patch)
@@ -13550,5 +13571,443 @@ mod injection_tests {
             Err(CoreError::Config(_))
         ));
         assert!(!lock_or_recover(&runtime.sessions).contains_key(&session_id));
+    }
+}
+
+#[cfg(test)]
+mod w09_session_projection_tests {
+    use super::*;
+    use crate::config::{AgentRoleConfig, RoleScope};
+    use rcode_config_contract::{
+        ConfigScope, Disclosure, SourcedConfigRead, SourcedConfigReadInput, SourceFlags,
+        WorkspaceLeaseFuture, WorkspaceProjectionSource, WorkspaceProjectionSubscription,
+        WorkspaceRevisionFuture,
+    };
+    use rcode_core::ConfigDocument;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+
+    struct W09Source {
+        read: Mutex<Option<Arc<SourcedConfigRead>>>,
+        revision: AtomicU64,
+    }
+
+    impl W09Source {
+        fn new(read: Option<Arc<SourcedConfigRead>>) -> Arc<Self> {
+            Arc::new(Self {
+                read: Mutex::new(read),
+                revision: AtomicU64::new(1),
+            })
+        }
+
+        fn set(&self, read: Option<Arc<SourcedConfigRead>>) {
+            *self.read.lock().unwrap() = read;
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl WorkspaceProjectionSource for W09Source {
+        fn read(&self) -> Option<Arc<SourcedConfigRead>> {
+            self.read.lock().unwrap().clone()
+        }
+
+        fn snapshot_read(&self) -> (u64, Option<Arc<SourcedConfigRead>>) {
+            (self.current_revision(), self.read())
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.revision.load(Ordering::SeqCst)
+        }
+
+        fn changed(&self) -> WorkspaceRevisionFuture<'_> {
+            Box::pin(async move { self.current_revision() })
+        }
+
+        fn release_lease(&self) {}
+    }
+
+    struct W09Reader {
+        source: Arc<W09Source>,
+    }
+
+    impl SourcedConfigReader for W09Reader {
+        fn read(&self, _scope: &ConfigScope) -> Option<Arc<SourcedConfigRead>> {
+            self.source.read()
+        }
+
+        fn acquire_workspace<'a>(
+            &'a self,
+            canonical_cwd: &'a Path,
+        ) -> WorkspaceLeaseFuture<'a> {
+            let source: Arc<dyn WorkspaceProjectionSource> = self.source.clone();
+            let cwd = canonical_cwd.to_path_buf();
+            Box::pin(async move {
+                Some(WorkspaceProjectionLease::from_source(cwd, source))
+            })
+        }
+
+        fn subscribe_workspace(
+            &self,
+            _canonical_cwd: &Path,
+        ) -> Option<WorkspaceProjectionSubscription> {
+            None
+        }
+    }
+
+    fn w09_doc(config: &AgentRuntimeConfig) -> ConfigDocument {
+        let mut doc = ConfigDocument::new();
+        doc.insert(
+            crate::config::SECTION.to_string(),
+            serde_json::to_value(config).expect("serialize agent runtime config"),
+        );
+        doc
+    }
+
+    fn w09_snapshot(config: &AgentRuntimeConfig, version: u64) -> Arc<ConfigSnapshot> {
+        ConfigSnapshot::detached(w09_doc(config), version, 10_000 + version)
+    }
+
+    fn w09_read(
+        cwd: &Path,
+        snapshot: &Arc<ConfigSnapshot>,
+        global_fallback: bool,
+    ) -> Arc<SourcedConfigRead> {
+        Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+            scope: ConfigScope::Workspace {
+                canonical_cwd: cwd.to_path_buf(),
+            },
+            snapshot: Arc::clone(snapshot),
+            global_layer: None,
+            project_shared: None,
+            project_local: None,
+            aggregate_source: Disclosure::Known(SourceFlags::default()),
+            field_sources: Vec::new(),
+            trust_generation: Some(1),
+            global_fallback,
+        }))
+    }
+
+    fn w09_lease(cwd: &Path, source: &Arc<W09Source>) -> WorkspaceProjectionLease {
+        WorkspaceProjectionLease::from_source(cwd.to_path_buf(), source.clone())
+    }
+
+    fn w09_meta(id: &str, directory: Option<PathBuf>) -> SessionMeta {
+        SessionMeta {
+            session_id: SessionId::new(id),
+            title: None,
+            directory,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn w09_create_unifies_role_preset_and_capture_on_lease_snapshot() {
+        let canonical_dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let mut root_cfg = AgentRuntimeConfig {
+            default_provider: "rootp".to_string(),
+            default_model: "rootm".to_string(),
+            default_thinking_level: "low".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        root_cfg.model_presets.insert(
+            "fast".to_string(),
+            vec!["rootp/rootm:high".to_string()],
+        );
+        root_cfg.roles.insert(
+            "wsbuilder".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Subagent,
+                description: "Root-only subagent scope".to_string(),
+                ..AgentRoleConfig::default()
+            },
+        );
+        root_cfg.roles.insert(
+            "rootonly".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Main,
+                description: "Root main role".to_string(),
+                ..AgentRoleConfig::default()
+            },
+        );
+
+        let mut ws_cfg = AgentRuntimeConfig {
+            default_provider: "wsp".to_string(),
+            default_model: "wsm".to_string(),
+            default_thinking_level: "low".to_string(),
+            fallback_models: vec!["wsp/fb:high".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        ws_cfg.model_presets.insert(
+            "fast".to_string(),
+            vec!["wsp/m1:high".to_string(), "wsp/m2:low".to_string()],
+        );
+        ws_cfg.roles.insert(
+            "wsbuilder".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Main,
+                description: "Workspace main builder".to_string(),
+                model: Some("wsp/rolem:high".to_string()),
+                ..AgentRoleConfig::default()
+            },
+        );
+
+        let root = Scope::new_root(w09_doc(&root_cfg));
+        let root_snapshot = root.config();
+        let runtime = activated_test_runtime(root.clone());
+        let ws_snapshot = w09_snapshot(&ws_cfg, 7);
+        let source = W09Source::new(Some(w09_read(
+            &canonical_dir,
+            &ws_snapshot,
+            false,
+        )));
+        root.register_service::<dyn SourcedConfigReader>(Arc::new(W09Reader {
+            source: Arc::clone(&source),
+        }))
+        .unwrap();
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert(session_metadata_keys::MODEL.to_string(), "@fast".to_string());
+        let (handle, _) = runtime
+            .create_session_inner(
+                SessionId::new("w09-create-main"),
+                None,
+                Vec::new(),
+                metadata,
+                Some(canonical_dir.clone()),
+                Some("wsbuilder".to_string()),
+                None,
+            )
+            .await
+            .expect("create with workspace-only main role and workspace preset");
+        let meta = handle.meta();
+        assert_eq!(
+            meta.metadata.get(session_metadata_keys::MODEL).map(String::as_str),
+            Some("wsp/m1:high")
+        );
+        assert_eq!(
+            meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str),
+            Some("wsp/m2:low,wsp/fb:high")
+        );
+        let frozen_role = selected_role(&meta).unwrap().expect("frozen role");
+        assert_eq!(frozen_role.name, "wsbuilder");
+        assert_eq!(frozen_role.config.model.as_deref(), Some("wsp/rolem:high"));
+        let captured_presets = session_model_presets(&meta).unwrap();
+        assert_eq!(
+            captured_presets.resolve("@fast").unwrap()[0].to_string(),
+            "wsp/m1:high"
+        );
+        assert!(Arc::ptr_eq(
+            &runtime.session_current_snapshot(&handle),
+            &ws_snapshot
+        ));
+
+        // Role defaults stay frozen even after the lease stops serving a projection.
+        source.set(None);
+        let (role_primary, _) = model_reset_defaults(&runtime, &handle, &meta).unwrap();
+        assert_eq!(role_primary.to_string(), "wsp/rolem:high");
+        assert!(Arc::ptr_eq(
+            &runtime.session_current_snapshot(&handle),
+            &root_snapshot
+        ));
+        handle.scope.cancel();
+
+        // Root-only role/preset selections are rejected when the lease projection omits them.
+        source.set(Some(w09_read(&canonical_dir, &ws_snapshot, false)));
+        let role_err = runtime
+            .create_session_inner(
+                SessionId::new("w09-create-root-role"),
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(canonical_dir.clone()),
+                Some("rootonly".to_string()),
+                None,
+            )
+            .await
+            .err()
+            .expect("root-only main role must not validate against root config");
+        assert!(role_err.to_string().contains("unknown or ineligible main role"));
+
+        let mut root_preset_meta = BTreeMap::new();
+        root_preset_meta.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "@rootmissing".to_string(),
+        );
+        assert!(runtime
+            .create_session_inner(
+                SessionId::new("w09-create-root-preset"),
+                None,
+                Vec::new(),
+                root_preset_meta,
+                Some(canonical_dir),
+                None,
+                None,
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn w09_session_current_snapshot_fallback_and_pin_isolation() {
+        let canonical_dir = std::env::temp_dir();
+        let root_cfg = AgentRuntimeConfig {
+            default_provider: "rootp".to_string(),
+            default_model: "rootm".to_string(),
+            default_thinking_level: "low".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let root = Scope::new_root(w09_doc(&root_cfg));
+        let root_snapshot = root.config();
+        let runtime = activated_test_runtime(root);
+
+        let ws_a1 = w09_snapshot(
+            &AgentRuntimeConfig {
+                default_model: "wsa1".to_string(),
+                ..root_cfg.clone()
+            },
+            11,
+        );
+        let ws_a2 = w09_snapshot(
+            &AgentRuntimeConfig {
+                default_model: "wsa2".to_string(),
+                ..root_cfg.clone()
+            },
+            12,
+        );
+        let source_a = W09Source::new(Some(w09_read(&canonical_dir, &ws_a1, false)));
+        let meta_a = w09_meta("w09-pin-a", Some(canonical_dir.clone()));
+        let (handle_a, _rx_a) = runtime.build_live_handle(
+            meta_a,
+            runtime.fallback_store.clone(),
+            &root_cfg,
+            None,
+        );
+        *lock_or_recover(&handle_a.workspace_lease) =
+            Some(w09_lease(&canonical_dir, &source_a));
+
+        // Unbound handle falls back to the exact root snapshot.
+        let (unbound, _rx_u) = runtime.build_live_handle(
+            w09_meta("w09-unbound", None),
+            runtime.fallback_store.clone(),
+            &root_cfg,
+            None,
+        );
+        assert!(Arc::ptr_eq(
+            &runtime.session_current_snapshot(&unbound),
+            &root_snapshot
+        ));
+
+        // Pinned scope keeps snap A1 across republication; a new fork sees A2 from the lease.
+        let pinned_a = handle_a
+            .agent_scope
+            .fork_with_pinned_config(runtime.session_current_snapshot(&handle_a));
+        assert!(Arc::ptr_eq(&pinned_a.config(), &ws_a1));
+        source_a.set(Some(w09_read(&canonical_dir, &ws_a2, false)));
+        assert!(Arc::ptr_eq(&pinned_a.config(), &ws_a1));
+        assert!(Arc::ptr_eq(
+            &runtime.session_current_snapshot(&handle_a),
+            &ws_a2
+        ));
+        assert!(Arc::ptr_eq(&runtime.root.config(), &root_snapshot));
+
+        // A global-only fallback snapshot is consumed as-is, never replaced by root config.
+        let global_fb = w09_snapshot(
+            &AgentRuntimeConfig {
+                default_model: "globalfb".to_string(),
+                ..root_cfg.clone()
+            },
+            13,
+        );
+        source_a.set(Some(w09_read(&canonical_dir, &global_fb, true)));
+        assert!(Arc::ptr_eq(
+            &runtime.session_current_snapshot(&handle_a),
+            &global_fb
+        ));
+
+        // lease.read() == None falls back to current root config.
+        source_a.set(None);
+        assert!(Arc::ptr_eq(
+            &runtime.session_current_snapshot(&handle_a),
+            &root_snapshot
+        ));
+    }
+
+    #[tokio::test]
+    async fn w09_unroled_model_reset_samples_lease_then_root_fallback() {
+        let canonical_dir = std::env::temp_dir();
+        let root_cfg = AgentRuntimeConfig {
+            default_provider: "rootp".to_string(),
+            default_model: "rootm".to_string(),
+            default_thinking_level: "low".to_string(),
+            fallback_models: vec!["rootp/rfb:low".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        let root = Scope::new_root(w09_doc(&root_cfg));
+        let runtime = activated_test_runtime(root);
+        let ws_cfg = AgentRuntimeConfig {
+            default_provider: "wsp".to_string(),
+            default_model: "wsm".to_string(),
+            default_thinking_level: "high".to_string(),
+            fallback_models: vec!["wsp/wfb:low".to_string()],
+            ..root_cfg.clone()
+        };
+        let ws_snapshot = w09_snapshot(&ws_cfg, 21);
+        let source = W09Source::new(Some(w09_read(
+            &canonical_dir,
+            &ws_snapshot,
+            false,
+        )));
+        let meta = w09_meta("w09-reset-unroled", Some(canonical_dir.clone()));
+        let (handle, _rx) = runtime.build_live_handle(
+            meta.clone(),
+            runtime.fallback_store.clone(),
+            &root_cfg,
+            None,
+        );
+        *lock_or_recover(&handle.workspace_lease) = Some(w09_lease(&canonical_dir, &source));
+
+        let clear = SessionModelPatch {
+            primary: ModelFieldPatch::Clear,
+            fallbacks: ModelFieldPatch::Clear,
+        };
+        let resolved = resolve_model_patch(&runtime, &handle, &meta, clear).unwrap();
+        assert!(matches!(
+            &resolved.primary,
+            ModelFieldPatch::Set(spec) if spec.to_string() == "wsp/wsm:high"
+        ));
+        match &resolved.fallbacks {
+            ModelFieldPatch::Set(models) => {
+                assert_eq!(ModelSpec::format_list(models), "wsp/wfb:low");
+            }
+            other => panic!("expected Set fallbacks, got {other:?}"),
+        }
+
+        let mut raw_patch = BTreeMap::new();
+        raw_patch.insert(session_metadata_keys::MODEL.to_string(), None);
+        let (resolved_meta, _) =
+            resolve_metadata_patch(&runtime, &handle, &meta, raw_patch).unwrap();
+        assert_eq!(
+            resolved_meta.get(session_metadata_keys::MODEL).and_then(|v| v.as_deref()),
+            Some("wsp/wsm:high")
+        );
+
+        // Global-only fallback lease read uses its snapshot as-is; read()==None falls back to root.
+        let fb_cfg = AgentRuntimeConfig {
+            default_provider: "fbp".to_string(),
+            default_model: "fbm".to_string(),
+            ..root_cfg.clone()
+        };
+        let global_only = w09_snapshot(&fb_cfg, 22);
+        source.set(Some(w09_read(&canonical_dir, &global_only, true)));
+        let (primary, _) = model_reset_defaults(&runtime, &handle, &meta).unwrap();
+        assert_eq!(primary.to_string(), "fbp/fbm:low");
+
+        source.set(None);
+        let (primary, fallbacks) = model_reset_defaults(&runtime, &handle, &meta).unwrap();
+        assert_eq!(primary.to_string(), "rootp/rootm:low");
+        assert_eq!(ModelSpec::format_list(&fallbacks), "rootp/rfb:low");
     }
 }

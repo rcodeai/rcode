@@ -1249,7 +1249,7 @@ impl Tool for ReadFileTool {
     ) -> CoreResult<String> {
         // Public direct Tool::execute always samples live independently of any enclosing
         // executor task-local pin (for example when invoked inside a nested VFS provider).
-        let default_read_chars = self.state.default_read_chars();
+        let default_read_chars = self.state.default_read_chars(scope);
         self.execute_with_presentation(scope, workspace_policy, arguments, None, default_read_chars)
             .await
     }
@@ -1262,7 +1262,7 @@ impl Tool for ReadFileTool {
         presentation: ToolPresentationHandle,
     ) -> CoreResult<String> {
         let default_read_chars = crate::captured_read_chars()
-            .unwrap_or_else(|| self.state.default_read_chars());
+            .unwrap_or_else(|| self.state.default_read_chars(scope));
         self.execute_with_presentation(
             scope,
             workspace_policy,

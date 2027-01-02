@@ -666,6 +666,7 @@ pub(crate) struct ToolRuntimeExecutor {
     bgtask_timing: Arc<BgtaskTimingSampler>,
     edit_mode_default: Arc<EditModeSampler>,
     tool_flags: Arc<ToolFlagSampler>,
+    tool_runtime_owner: crate::bindings::OwnerBindings,
     subagent_limits: Arc<RwLock<SubagentLimits>>,
     edit_state: RwLock<Option<Arc<EditState>>>,
     bound_fs_tools: RwLock<Option<BoundFsTools>>,
@@ -682,6 +683,7 @@ impl ToolRuntimeExecutor {
         edit_mode_default: Arc<EditModeSampler>,
         subagent_limits: Arc<RwLock<SubagentLimits>>,
         tool_flags: Arc<ToolFlagSampler>,
+        tool_runtime_owner: crate::bindings::OwnerBindings,
     ) -> Self {
         Self {
             registry,
@@ -691,6 +693,7 @@ impl ToolRuntimeExecutor {
             bgtask_timing,
             edit_mode_default,
             tool_flags,
+            tool_runtime_owner,
             subagent_limits,
             edit_state: RwLock::new(None),
             bound_fs_tools: RwLock::new(None),
@@ -1159,7 +1162,9 @@ impl ToolRuntimeExecutor {
     ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
         let flags = self.tool_flags.sample();
-        let default_read_chars = flags.default_read_chars;
+        let default_read_chars =
+            config::load_workspace_next_use(scope, &self.tool_runtime_owner)
+                .map_or(flags.default_read_chars, |configuration| configuration.default_read_chars);
         let timing = self.bgtask_timing.sample();
         let bgtask_delays = BgTaskDelays {
             auto_after_ms: timing.auto_after_ms,
@@ -2326,6 +2331,17 @@ impl ToolRuntimeExecutor {
                         .await;
                 }
             }
+        }
+
+        // TOOL-API-02 workspace opt-in: per-use workspace limits narrow only this local captured
+        // policy by `min` and never widen the inherited global or child-narrowed ceilings.
+        if let Some(workspace) = config::load_workspace_next_use(scope, &self.tool_runtime_owner) {
+            workspace_policy.default_timeout_ms = workspace_policy
+                .default_timeout_ms
+                .min(workspace.default_timeout_ms);
+            workspace_policy.max_output_chars = workspace_policy
+                .max_output_chars
+                .min(workspace.max_output_chars);
         }
 
         if !is_bound_fs {

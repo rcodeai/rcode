@@ -2220,7 +2220,9 @@ pub(crate) async fn continue_report(
     let Some(claim) = ChildExecutionClaim::try_acquire(Arc::clone(&handle), agent_id.clone()) else {
         return Ok(ReportContinuationOutcome::Busy);
     };
-    let scope = handle.agent_scope.fork_pinned();
+    let scope = handle
+        .agent_scope
+        .fork_with_pinned_config(runtime.session_current_snapshot(&handle));
     run_continuation_with_lease(
         &runtime,
         &handle,

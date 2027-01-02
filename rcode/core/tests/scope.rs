@@ -3,7 +3,7 @@
 //!
 //! CTR-INV-07: every test owns its own `Scope::new_root` tree; no process-global state is touched.
 
-use rcode_core::{ConfigDocument, CoreError, Scope, StateKey};
+use rcode_core::{ConfigDocument, ConfigReloadStatus, ConfigSnapshot, CoreError, Scope, StateKey};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -445,4 +445,48 @@ fn pinned_fork_freezes_its_config_view() {
         pinned.fork().config().raw_section("value"),
         Some(&serde_json::json!(1))
     );
+}
+
+#[tokio::test]
+async fn w09_fork_with_pinned_config_pins_exact_arc_and_inherits_to_descendants() {
+    let mut initial = ConfigDocument::new();
+    initial.insert("value".to_string(), serde_json::json!(1));
+    let (root, authority) = Scope::new_root_with_config_source(initial.clone());
+    root.config_store().freeze_startup().unwrap();
+
+    let mut detached_doc = ConfigDocument::new();
+    detached_doc.insert("value".to_string(), serde_json::json!(99));
+    let snapshot = ConfigSnapshot::detached(detached_doc, 77, 1234);
+
+    let pinned = root.fork_with_pinned_config(Arc::clone(&snapshot));
+    let sibling = root.fork();
+
+    assert!(Arc::ptr_eq(&pinned.config(), &snapshot));
+    assert_eq!(pinned.parent_id(), Some(root.id()));
+    assert!(!pinned.cancellation().is_cancelled());
+
+    // Unrelated root reloads do not replace the pinned snapshot or touch config_store().
+    let mut reloaded = initial.clone();
+    reloaded.insert("value".to_string(), serde_json::json!(2));
+    let outcome = authority.propose_reload(&root, reloaded).await.unwrap();
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(root.config().version(), 2);
+    assert!(Arc::ptr_eq(&pinned.config(), &snapshot));
+    assert_eq!(sibling.config().raw_section("value"), Some(&serde_json::json!(2)));
+    assert_eq!(pinned.config_store().current().version(), 2);
+
+    // Ordinary and pinned forks, plus supervised forks, inherit the nearest pin by Arc identity.
+    let plain_child = pinned.fork();
+    let pinned_child = pinned.fork_pinned();
+    let supervised_child = pinned.fork_supervised(&root).unwrap();
+    assert!(Arc::ptr_eq(&plain_child.config(), &snapshot));
+    assert!(Arc::ptr_eq(&pinned_child.config(), &snapshot));
+    assert!(Arc::ptr_eq(&supervised_child.config(), &snapshot));
+
+    // Cancellation still derives from the caller's child token hierarchy.
+    pinned.cancel();
+    assert!(pinned.cancellation().is_cancelled());
+    assert!(plain_child.cancellation().is_cancelled());
+    assert!(!root.cancellation().is_cancelled());
+    assert!(!sibling.cancellation().is_cancelled());
 }

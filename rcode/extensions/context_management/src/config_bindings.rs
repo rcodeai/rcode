@@ -1,6 +1,6 @@
 //! Owner-local configuration validation and presentation (CTX-API-04, CQC-API-01..02).
 use std::sync::{Arc, LazyLock};
-use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax, InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
+use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FieldScope, FloatSyntax, InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
 use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, HookOutcome, Scope, HOOK_CONFIG_VALIDATE};
 use crate::config::{self, ContextConfig};
 use crate::planner;
@@ -268,7 +268,8 @@ fn owner_declaration() -> OwnerDeclaration {
                 None,
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
             defaulted_field_declaration(OUTPUT_RESERVE_RATIO_FIELD, OUTPUT_RESERVE_RATIO_PATH, OUTPUT_RESERVE_RATIO.id(), OUTPUT_RESERVE_RATIO_DEFAULT.id()),
             defaulted_field_declaration(RECOVERY_TARGET_RATIO_FIELD, RECOVERY_TARGET_RATIO_PATH, RECOVERY_TARGET_RATIO.id(), RECOVERY_TARGET_RATIO_DEFAULT.id()),
             FieldDeclaration::new(
@@ -282,7 +283,8 @@ fn owner_declaration() -> OwnerDeclaration {
                 None,
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
         ],
     )
 }
@@ -300,6 +302,7 @@ fn defaulted_field_declaration(key: FieldKey, path: FieldPath, final_value: Fact
         DisclosurePolicy::OwnerSafeProjection,
         PersistenceSensitivity::Ordinary,
     )
+    .with_scope(FieldScope::Workspace)
 }
 
 fn register_facts(owner: &OwnerRegistration) -> CoreResult<()> {
@@ -598,6 +601,37 @@ mod tests {
         match value {
             Disclosure::Known(actual) => assert_eq!(actual.as_str(), expected),
             Disclosure::Withheld => panic!("expected known value {expected}"),
+        }
+    }
+
+    #[test]
+    fn ctx_acc_07_verified_leaves_opt_into_workspace_scope_only() {
+        let (_, graph) = setup(json!({}));
+        let names = [
+            "enable_history",
+            "triggers",
+            "strategy_order",
+            "threshold",
+            "threshold_tokens",
+            "output_reserve_ratio",
+            "recovery_target_ratio",
+            "summary_target",
+        ];
+        for name in names {
+            let path = rcode_core::ConfigPath::new(["context_management", name]).unwrap();
+            assert_eq!(graph.field_scope(&path), Some(FieldScope::Workspace), "{name}");
+        }
+        for segments in [
+            &["context_management"][..],
+            &["context_management", "unknown"][..],
+            &["context_management", "threshold", "child"][..],
+        ] {
+            let path = rcode_core::ConfigPath::new(segments.iter().copied()).unwrap();
+            assert_eq!(graph.field_scope(&path), None, "{segments:?}");
+        }
+        for field in &owner_declaration().fields {
+            assert_eq!(field.apply, ApplyTiming::NextUse);
+            assert_eq!(field.scope(), FieldScope::Workspace);
         }
     }
 
