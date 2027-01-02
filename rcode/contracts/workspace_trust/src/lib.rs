@@ -39,6 +39,8 @@ pub struct WorkspaceTrustSnapshot {
     pub generation: u64,
     pub permission_version: u64,
     pub permissions: BTreeSet<String>,
+    pub revocation_generations: BTreeMap<String, u64>,
+    pub revocations_known: bool,
 }
 
 impl WorkspaceTrustSnapshot {

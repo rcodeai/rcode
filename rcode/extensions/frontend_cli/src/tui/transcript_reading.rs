@@ -225,8 +225,10 @@ impl TuiModel {
         let capacity = Self::projection_capacity(height);
         let (total, start, rows, matched_anchor, fallback_index) =
             self.transcript_visual_projection(layout, Some(capacity), anchor, window_start);
+        let merged = self.merged_display_lines();
+        let lines: &[TuiLine] = merged.as_deref().unwrap_or(&self.lines);
         let anchor_is_filtered = anchor.is_some_and(|anchor| {
-            self.lines.iter().any(|line| {
+            lines.iter().any(|line| {
                 line.block == Some(anchor.block)
                     && line.source_line == anchor.source_line
                     && line.notification_kind.is_some_and(|kind| {
@@ -235,7 +237,7 @@ impl TuiModel {
             })
         });
         let anchor_is_retained = anchor.is_some_and(|anchor| {
-            self.lines.iter().any(|line| {
+            lines.iter().any(|line| {
                 line.block == Some(anchor.block) && line.source_line == anchor.source_line
             })
         });

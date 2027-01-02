@@ -94,6 +94,15 @@ impl Extension for WorkspaceTrustExtension {
         };
         // Storage stays disabled until `post_init` confirms `data_root()`.
         let store = TrustStore::new(scope.service::<dyn DataStore>(), scope.clone(), master_enabled.clone());
+        let weak_store = Arc::downgrade(&store);
+        scope.config_store().register_observer(
+            "workspace_trust.master_switch",
+            move |_previous, effective| {
+                if let Some(store) = weak_store.upgrade() {
+                    store.observe_master_snapshot(effective);
+                }
+            },
+        )?;
         scope.register_service::<dyn WorkspaceTrustGate>(store.gate())?;
 
         config::register_enabled_config(scope)?;

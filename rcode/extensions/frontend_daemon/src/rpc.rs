@@ -1433,7 +1433,7 @@ struct UpdateModelParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SelectorScope { Session(SessionId), Global }
+enum SelectorScope { Session(SessionId), Global, Workspace(SessionId) }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1482,13 +1482,16 @@ impl EventName {
         Some(event)
     }
 }
+// Spec: DMN-API-03 (DMN-ACC-26). Exactly one scope selector and its own event allowlist.
 fn parse_selector(value: Value) -> Result<Selector, RpcError> {
     let object = value.as_object().ok_or_else(RpcError::invalid_params)?;
     let global = object.get("global");
     let session = object.get("session_id");
-    let (scope, is_global) = match (session, global) {
-        (Some(Value::String(id)), None) => (SelectorScope::Session(SessionId::new(id.clone())), false),
-        (None, Some(Value::Bool(true))) => (SelectorScope::Global, true),
+    let workspace = object.get("workspace_session_id");
+    let (scope, is_global, is_workspace) = match (session, global, workspace) {
+        (Some(Value::String(id)), None, None) => (SelectorScope::Session(SessionId::new(id.clone())), false, false),
+        (None, Some(Value::Bool(true)), None) => (SelectorScope::Global, true, false),
+        (None, None, Some(Value::String(id))) => (SelectorScope::Workspace(SessionId::new(id.clone())), false, true),
         _ => return Err(RpcError::invalid_params()),
     };
     if object.len() != 2 { return Err(RpcError::invalid_params()); }
@@ -1497,7 +1500,12 @@ fn parse_selector(value: Value) -> Result<Selector, RpcError> {
     let mut events = Vec::with_capacity(names.len());
     for name in names {
         let Some(name) = name.as_str() else { return Err(RpcError::invalid_params()); };
-        let Some(event) = EventName::parse(name, is_global) else { return Err(RpcError::invalid_params()); };
+        let parsed = if is_workspace {
+            EventName::parse(name, true).filter(|event| matches!(event, EventName::OperationMessage | EventName::Activity))
+        } else {
+            EventName::parse(name, is_global)
+        };
+        let Some(event) = parsed else { return Err(RpcError::invalid_params()); };
         if !seen.insert(event) { return Err(RpcError::invalid_params()); }
         events.push(event);
     }
@@ -1509,6 +1517,7 @@ fn selector_value(selector: &Selector) -> Value {
     match &selector.scope {
         SelectorScope::Session(session_id) => json!({"scope":{"session_id":session_id},"events":events}),
         SelectorScope::Global => json!({"scope":{"global":true},"events":events}),
+        SelectorScope::Workspace(session_id) => json!({"scope":{"workspace_session_id":session_id},"events":events}),
     }
 }
 async fn dispatch(
@@ -2703,6 +2712,11 @@ impl SessionRoutes {
     fn occupies_slot(&self) -> bool { !self.live.is_empty() || self.deletion.is_some() }
 }
 struct GlobalRoute { id: u64, cutoff: u64 }
+struct WorkspaceRoutes {
+    session_scope_id: ScopeId,
+    workspace_scope_id: ScopeId,
+    live: HashMap<EventName, EventRoute>,
+}
 #[derive(Clone, Copy)]
 struct StatusWatch { scope_id: ScopeId, cutoff: u64, route_id: u64 }
 
@@ -2826,6 +2840,7 @@ async fn handle_ordered_bus_event(
     event: BusEvent,
     sessions: &mut HashMap<SessionId, SessionRoutes>,
     globals: &HashMap<EventName, GlobalRoute>,
+    workspaces: &mut HashMap<SessionId, WorkspaceRoutes>,
     watches: &mut HashMap<(Bar, SessionId), StatusWatch>,
     seen: &mut HashSet<u64>,
     seen_order: &mut VecDeque<u64>,
@@ -2843,6 +2858,7 @@ async fn handle_ordered_bus_event(
                         BusEvent::ModelsUpdated(update),
                         sessions,
                         globals,
+                        workspaces,
                         watches,
                         seen,
                         seen_order,
@@ -2858,6 +2874,7 @@ async fn handle_ordered_bus_event(
         event,
         sessions,
         globals,
+        workspaces,
         watches,
         seen,
         seen_order,
@@ -2874,6 +2891,7 @@ async fn forward_events(
 ) {
     let mut sessions: HashMap<SessionId, SessionRoutes> = HashMap::new();
     let mut globals: HashMap<EventName, GlobalRoute> = HashMap::new();
+    let mut workspaces: HashMap<SessionId, WorkspaceRoutes> = HashMap::new();
     let mut watches: HashMap<(Bar, SessionId), StatusWatch> = HashMap::new();
     let mut next_route = AtomicU64::new(1);
     let mut seen = HashSet::new();
@@ -2915,15 +2933,15 @@ async fn forward_events(
         };
         match action {
             Some(ForwardAction::Event(event)) => {
-                handle_ordered_bus_event(&state, &scope, &mut subs, event, &mut sessions, &globals, &mut watches, &mut seen, &mut seen_order).await;
+                handle_ordered_bus_event(&state, &scope, &mut subs, event, &mut sessions, &globals, &mut workspaces, &mut watches, &mut seen, &mut seen_order).await;
             }
             Some(ForwardAction::Control(control)) => match control {
                 ForwardControl::EventSelector { selector, subscribe, id, ack } => {
                     let result = if subscribe {
                         if ingress.is_closed() { Err(RpcError::operation_failed(None)) }
-                        else { install_selector(&scope, &state, &mut sessions, &mut globals, &mut next_route, &selector).await }
+                        else { install_selector(&scope, &state, &mut sessions, &mut globals, &mut workspaces, &mut next_route, &selector).await }
                     } else {
-                        remove_selector(&state, &mut sessions, &mut globals, &selector);
+                        remove_selector(&state, &mut sessions, &mut globals, &mut workspaces, &selector);
                         Ok(selector_value(&selector))
                     };
                     if let Ok(value) = &result {
@@ -2946,7 +2964,7 @@ async fn forward_events(
                     if let Some(ack) = ack { let _ = ack.send(response); }
                 }
                 ForwardControl::DrainObservers { ack } => {
-                    drain_queued(&state, &scope, &mut subs, &mut sessions, &globals, &mut watches, &mut seen, &mut seen_order).await;
+                    drain_queued(&state, &scope, &mut subs, &mut sessions, &globals, &mut workspaces, &mut watches, &mut seen, &mut seen_order).await;
                     let _ = ack.send(());
                 }
                 ForwardControl::Disconnect => break,
@@ -2961,10 +2979,90 @@ async fn install_selector(
     state: &ConnectionState,
     sessions: &mut HashMap<SessionId, SessionRoutes>,
     globals: &mut HashMap<EventName, GlobalRoute>,
+    workspaces: &mut HashMap<SessionId, WorkspaceRoutes>,
     next_route: &mut AtomicU64,
     selector: &Selector,
 ) -> Result<Value, RpcError> {
     match &selector.scope {
+        SelectorScope::Workspace(session_id) => {
+            // Spec: DMN-API-03 (DMN-ACC-26). Resolve liveness (S0) and exact association W
+            // without attaching, record F, then re-verify both before mutating state.
+            let service = scope
+                .service::<dyn rcode_protocol::WorkspaceScopes>()
+                .ok_or_else(|| RpcError::operation_failed(None))?;
+            let session_scope_id = status_api::live_scope(scope, session_id)
+                .await
+                .map_err(|_| RpcError::operation_failed(None))?
+                .ok_or_else(|| RpcError::operation_failed(None))?;
+            let workspace_scope_id = service
+                .workspace_for_session(session_id, session_scope_id)
+                .map(|workspace| workspace.id())
+                .ok_or_else(|| RpcError::operation_failed(None))?;
+
+            if !workspaces.contains_key(session_id) {
+                let mut occupying: HashSet<&SessionId> = sessions
+                    .iter()
+                    .filter(|(_, entry)| entry.occupies_slot())
+                    .map(|(key, _)| key)
+                    .collect();
+                occupying.extend(workspaces.keys());
+                if occupying.len() >= SESSION_SUBSCRIPTION_CAPACITY
+                    && !sessions.get(session_id).is_some_and(SessionRoutes::occupies_slot)
+                {
+                    return Err(RpcError::capacity());
+                }
+            }
+
+            let same_binding = workspaces.get(session_id).is_some_and(|entry| {
+                entry.session_scope_id == session_scope_id
+                    && entry.workspace_scope_id == workspace_scope_id
+            });
+            let mut pending = Vec::new();
+            for event in &selector.events {
+                if !matches!(event, EventName::OperationMessage | EventName::Activity) {
+                    return Err(RpcError::invalid_params());
+                }
+                if same_binding
+                    && workspaces.get(session_id).is_some_and(|entry| entry.live.contains_key(event))
+                {
+                    continue;
+                }
+                let cutoff = publish_fence(scope).await.map_err(|_| RpcError::operation_failed(None))?;
+                pending.push((*event, EventRoute {
+                    id: next_route.fetch_add(1, Ordering::Relaxed),
+                    cutoff,
+                    scope_id: Some(workspace_scope_id),
+                }));
+            }
+
+            let live_after = status_api::live_scope(scope, session_id)
+                .await
+                .map_err(|_| RpcError::operation_failed(None))?;
+            let workspace_after = service
+                .workspace_for_session(session_id, session_scope_id)
+                .map(|workspace| workspace.id());
+            if live_after != Some(session_scope_id) || workspace_after != Some(workspace_scope_id) {
+                return Err(RpcError::operation_failed(None));
+            }
+
+            if !same_binding {
+                let mut removed = HashSet::new();
+                if let Some(old) = workspaces.remove(session_id) {
+                    removed.extend(old.live.into_values().map(|route| route.id));
+                }
+                state.outbound.remove_routes(&removed);
+                workspaces.insert(session_id.clone(), WorkspaceRoutes {
+                    session_scope_id,
+                    workspace_scope_id,
+                    live: HashMap::new(),
+                });
+            }
+            if let Some(entry) = workspaces.get_mut(session_id) {
+                for (event, route) in pending {
+                    entry.live.insert(event, route);
+                }
+            }
+        }
         SelectorScope::Global => {
             let mut pending = Vec::new();
             for event in &selector.events {
@@ -3043,10 +3141,20 @@ fn remove_selector(
     state: &ConnectionState,
     sessions: &mut HashMap<SessionId, SessionRoutes>,
     globals: &mut HashMap<EventName, GlobalRoute>,
+    workspaces: &mut HashMap<SessionId, WorkspaceRoutes>,
     selector: &Selector,
 ) {
     let mut removed = HashSet::new();
     match &selector.scope {
+        SelectorScope::Workspace(session_id) => {
+            // Available without liveness after close/unbind (DMN-ACC-26).
+            if let Some(entry) = workspaces.get_mut(session_id) {
+                for event in &selector.events {
+                    if let Some(route) = entry.live.remove(event) { removed.insert(route.id); }
+                }
+                if entry.live.is_empty() { workspaces.remove(session_id); }
+            }
+        }
         SelectorScope::Global => {
             for event in &selector.events {
                 if let Some(route) = globals.remove(event) { removed.insert(route.id); }
@@ -3115,6 +3223,7 @@ async fn handle_bus_event(
     event: BusEvent,
     sessions: &mut HashMap<SessionId, SessionRoutes>,
     globals: &HashMap<EventName, GlobalRoute>,
+    workspaces: &mut HashMap<SessionId, WorkspaceRoutes>,
     watches: &mut HashMap<(Bar, SessionId), StatusWatch>,
     seen: &mut HashSet<u64>,
     seen_order: &mut VecDeque<u64>,
@@ -3351,12 +3460,55 @@ async fn handle_bus_event(
             enqueue_routed(state, event_name, payload.clone(), HashSet::from([route.id]));
         }
     }
+    // Spec: DMN-API-03 / DMN-EXC-04 (DMN-ACC-26). Workspace envelopes match ONLY exact
+    // `envelope.scope_id == W` on authorized workspace routes, never root or session routes.
+    if matches!(event_name, EventName::OperationMessage | EventName::Activity) {
+        let candidates: Vec<(SessionId, ScopeId, u64, u64)> = workspaces
+            .iter()
+            .filter(|(_, entry)| entry.workspace_scope_id == event_scope)
+            .filter_map(|(anchor, entry)| {
+                entry.live.get(&event_name).map(|route| (anchor.clone(), entry.session_scope_id, route.cutoff, route.id))
+            })
+            .collect();
+        if !candidates.is_empty() {
+            let service = scope.service::<dyn rcode_protocol::WorkspaceScopes>();
+            let mut routes = HashSet::new();
+            let mut stale = Vec::new();
+            for (anchor, session_scope_id, cutoff, route_id) in candidates {
+                if id <= cutoff { continue; }
+                let live_now = status_api::live_scope(scope, &anchor).await.ok().flatten();
+                let workspace_now = match (live_now, service.as_ref()) {
+                    (Some(current), Some(service)) if current == session_scope_id => service
+                        .workspace_for_session(&anchor, session_scope_id)
+                        .map(|workspace| workspace.id()),
+                    _ => None,
+                };
+                if live_now == Some(session_scope_id) && workspace_now == Some(event_scope) {
+                    routes.insert(route_id);
+                } else {
+                    stale.push((anchor, session_scope_id, event_scope));
+                }
+            }
+            for (anchor, _, _) in stale {
+                retire_workspace_binding(state, workspaces, &anchor);
+            }
+            if !routes.is_empty() {
+                enqueue_routed(state, event_name, payload.clone(), routes);
+            }
+        }
+    }
     if event_name == EventName::FrontendPresentation {
         return;
     }
 
     if event_name == EventName::Closed {
         if let Some(session_id) = session_id.as_ref() {
+            let close_workspace = workspaces
+                .get(session_id)
+                .is_some_and(|entry| entry.session_scope_id == event_scope || lineage.contains(&entry.session_scope_id));
+            if close_workspace {
+                retire_workspace_binding(state, workspaces, session_id);
+            }
             retire_closed_session(state, sessions, session_id, event_scope, &lineage);
             retire_closed_watches(state, watches, session_id, event_scope, &lineage, id);
         }
@@ -3435,6 +3587,17 @@ async fn live_scope_matches(scope: &Scope, session_id: &SessionId, expected: Opt
 }
 fn enqueue_routed(state: &ConnectionState, name: EventName, payload: Value, routes: HashSet<u64>) {
     let _ = queue_notification(state, name.as_str(), &payload, routes);
+}
+
+fn retire_workspace_binding(
+    state: &ConnectionState,
+    workspaces: &mut HashMap<SessionId, WorkspaceRoutes>,
+    anchor: &SessionId,
+) {
+    if let Some(entry) = workspaces.remove(anchor) {
+        let removed: HashSet<u64> = entry.live.into_values().map(|route| route.id).collect();
+        state.outbound.remove_routes(&removed);
+    }
 }
 
 fn prune_retired_routes(state: &ConnectionState, sessions: &mut HashMap<SessionId, SessionRoutes>) {
@@ -3524,6 +3687,7 @@ async fn drain_queued(
     subs: &mut ConnectionSubscriptions,
     sessions: &mut HashMap<SessionId, SessionRoutes>,
     globals: &HashMap<EventName, GlobalRoute>,
+    workspaces: &mut HashMap<SessionId, WorkspaceRoutes>,
     watches: &mut HashMap<(Bar, SessionId), StatusWatch>,
     seen: &mut HashSet<u64>,
     seen_order: &mut VecDeque<u64>,
@@ -3532,7 +3696,7 @@ async fn drain_queued(
         ($receiver:expr, $variant:ident) => {
             if let Some(events) = $receiver.drain_observer_snapshot() {
                 for event in events {
-                    handle_ordered_bus_event(state, scope, subs, BusEvent::$variant(event), sessions, globals, watches, seen, seen_order).await;
+                    handle_ordered_bus_event(state, scope, subs, BusEvent::$variant(event), sessions, globals, workspaces, watches, seen, seen_order).await;
                 }
             }
         };
@@ -3781,6 +3945,7 @@ mod tests {
         );
         let mut sessions = HashMap::<SessionId, SessionRoutes>::new();
         let globals = HashMap::<EventName, GlobalRoute>::new();
+        let mut workspaces = HashMap::new();
         let mut watches = HashMap::<(Bar, SessionId), StatusWatch>::new();
         let mut seen = HashSet::new();
         let mut seen_order = VecDeque::new();
@@ -3812,6 +3977,7 @@ mod tests {
                 BusEvent::LlmCompleted(event),
                 &mut sessions,
                 &globals,
+                &mut workspaces,
                 &mut watches,
                 &mut seen,
                 &mut seen_order,
@@ -3875,6 +4041,7 @@ mod tests {
         );
         let mut sessions = HashMap::new();
         let globals = HashMap::new();
+        let mut workspaces = HashMap::new();
         let mut watches = HashMap::new();
         let mut seen = HashSet::new();
         let mut seen_order = VecDeque::new();
@@ -3886,6 +4053,7 @@ mod tests {
             BusEvent::OperationMessage(notice),
             &mut sessions,
             &globals,
+            &mut workspaces,
             &mut watches,
             &mut seen,
             &mut seen_order,

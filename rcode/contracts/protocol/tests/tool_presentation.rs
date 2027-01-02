@@ -2929,14 +2929,14 @@ fn arbitrary_virtual_extra_never_extracts_structured_fields() {
         "status": "partial",
         "results": [
             {
-                "path": "config://values/a",
+                "path": "config://global/values/a",
                 "status": "failure",
                 "output": null,
                 "error": "must not be mined\nsecond guidance line",
                 "truncated": false
             },
             {
-                "path": "config://values/b",
+                "path": "config://global/values/b",
                 "status": "success",
                 "output": "ok",
                 "error": null,

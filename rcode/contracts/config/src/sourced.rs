@@ -527,6 +527,53 @@ mod tests {
     }
 
     #[test]
+    fn project_temporary_evidence_preserves_temp_flags_and_snapshot_binding() {
+        let snapshot = detached("project-merged", 9);
+        let other_snapshot = detached("other-project-merged", 9);
+        let shared_flags = SourceFlags {
+            project_shared_temporary_overlay: true,
+            ..Default::default()
+        };
+        let local_flags = SourceFlags {
+            project_local_temporary_overlay: true,
+            ..Default::default()
+        };
+        assert!(!shared_flags.temporary_overlay);
+        assert!(!local_flags.temporary_overlay);
+        let aggregate = shared_flags.union(local_flags);
+        let mut input = sourced_input(
+            ConfigScope::Workspace { canonical_cwd: "/workspace/a".into() },
+            &snapshot,
+        );
+        input.field_sources = vec![FieldSourceEvidence { path: VALUE_PATH, source: aggregate }];
+        input.aggregate_source = Disclosure::Known(aggregate);
+        let read = SourcedConfigRead::from_input(input);
+        assert_eq!(read.origin(), Disclosure::Known(EffectiveOrigin::Workspace));
+        assert_eq!(read.field_source(&VALUE_PATH), Disclosure::Known(aggregate));
+        let fixture = metadata_fixture();
+        assert_eq!(
+            payload_evidence_source(
+                &fixture.graph,
+                &fixture.value,
+                &snapshot,
+                read.evidence_for(&fixture.value),
+                &VALUE_PATH,
+            ),
+            Disclosure::Known(aggregate),
+        );
+        assert_eq!(
+            payload_evidence_source(
+                &fixture.graph,
+                &fixture.value,
+                &other_snapshot,
+                read.evidence_for(&fixture.value),
+                &VALUE_PATH,
+            ),
+            Disclosure::Withheld,
+        );
+    }
+
+    #[test]
     fn sourced_read_evidence_binds_exact_snapshot_and_withholds_pending() {
         let snapshot = detached("selected", 4);
         let other_snapshot = detached("other", 4);

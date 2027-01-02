@@ -1,7 +1,7 @@
 use super::{
     lock, merge, override_warning, ConfigReloadOutcome, CoreError, CoreResult, LoaderCore, Scope,
 };
-use rcode_config_contract::{ConfigOverrideSink, LowerConfig, OverrideOp};
+use rcode_config_contract::{ConfigOverrideSink, LowerConfig, OverrideOp, OverrideTarget};
 use rcode_core::BoxFuture;
 use std::sync::Arc;
 
@@ -13,6 +13,29 @@ impl ConfigOverrideSink for LoaderCore {
     ) -> BoxFuture<'_, CoreResult<ConfigReloadOutcome>> {
         let owner = owner.to_owned();
         Box::pin(async move { self.apply_override_batch(&owner, ops).await })
+    }
+    fn apply_target(
+        &self,
+        owner: &str,
+        target: OverrideTarget,
+        ops: Vec<OverrideOp>,
+    ) -> BoxFuture<'_, CoreResult<ConfigReloadOutcome>> {
+        let owner = owner.to_owned();
+        Box::pin(async move {
+            match target {
+                OverrideTarget::Global => self.apply_override_batch(&owner, ops).await,
+                OverrideTarget::Workspace { canonical_cwd, layer } => {
+                    super::workspace::overlay::apply_workspace_target(
+                        self,
+                        canonical_cwd,
+                        layer,
+                        &owner,
+                        ops,
+                    )
+                    .await
+                }
+            }
+        })
     }
     fn current_lower_config(&self) -> Option<Arc<LowerConfig>> {
         self.accepted_lower_sources()

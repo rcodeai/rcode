@@ -1262,6 +1262,7 @@ impl ConfigEditor for FilterEditor {
             protected,
             unavailable: self.unavailable,
             nested,
+            effective_origin: Disclosure::Withheld,
         };
         Box::pin(async move { Ok(inspection) })
     }
@@ -1309,6 +1310,72 @@ impl ConfigEditor for FilterEditor {
         _confirmation: Option<rcode_config_contract::SaveConfirmation>,
         _source: OperationSource,
     ) -> EditorMutationFuture<'a, rcode_config_contract::SaveOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn inspect_scoped<'a>(
+        &'a self,
+        _path: Option<String>,
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, rcode_config_contract::Inspection> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn status_scoped<'a>(
+        &'a self,
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, rcode_config_contract::EditorStatus> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn complete_path_scoped<'a>(
+        &'a self,
+        _prefix: &'a [String],
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn set_project<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn unset_project<'a>(
+        &'a self,
+        _path: String,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn save_project<'a>(
+        &'a self,
+        _confirmation: Option<rcode_config_contract::SaveConfirmation>,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectSaveOutcome> {
         Box::pin(async {
             EditorReply {
                 operation_id: None,
@@ -2291,6 +2358,72 @@ impl ConfigEditor for CompletionEditor {
             }
         })
     }
+
+    fn inspect_scoped<'a>(
+        &'a self,
+        _path: Option<String>,
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, rcode_config_contract::Inspection> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn status_scoped<'a>(
+        &'a self,
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, rcode_config_contract::EditorStatus> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn complete_path_scoped<'a>(
+        &'a self,
+        _prefix: &'a [String],
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn set_project<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn unset_project<'a>(
+        &'a self,
+        _path: String,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn save_project<'a>(
+        &'a self,
+        _confirmation: Option<rcode_config_contract::SaveConfirmation>,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectSaveOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
 }
 
 struct SaveEditor {
@@ -2448,6 +2581,72 @@ impl ConfigEditor for SaveEditor {
                         outcome,
                     }
                 }
+            }
+        })
+    }
+
+    fn inspect_scoped<'a>(
+        &'a self,
+        _path: Option<String>,
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, rcode_config_contract::Inspection> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn status_scoped<'a>(
+        &'a self,
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, rcode_config_contract::EditorStatus> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn complete_path_scoped<'a>(
+        &'a self,
+        _prefix: &'a [String],
+        _scope: rcode_config_contract::ConfigScope,
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn set_project<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn unset_project<'a>(
+        &'a self,
+        _path: String,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn save_project<'a>(
+        &'a self,
+        _confirmation: Option<rcode_config_contract::SaveConfirmation>,
+        _target: rcode_config_contract::ProjectTarget,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::ProjectSaveOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
             }
         })
     }

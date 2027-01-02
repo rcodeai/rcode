@@ -5,11 +5,14 @@ use super::*;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use rcode_config_contract::{
-    ApplyTiming, DisclosurePolicy, FactDeclaration, FieldDeclaration, FieldNull, GuideSource,
-    InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration, PersistenceSensitivity,
-    PresentationDeclaration, PresentationKey, PresentationRow, RestartDeclaration,
-    SafeDisplayValue, SectionAbsent, SectionNull, PartialSection, UnknownFields,
-    CONFIG_CONTRACT_PRESENTATION,
+    ApplyTiming, DisclosurePolicy, FactDeclaration, FieldDeclaration, FieldNull, FieldScope,
+    GuideSource, InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration,
+    PersistenceSensitivity, PresentationDeclaration, PresentationKey, PresentationRow,
+    RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull, PartialSection,
+    UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+};
+use rcode_workspace_trust_contract::{
+    WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustSnapshot,
 };
 use rcode_protocol::{
     StatusBarItemProvider, StatusBarRegistry, StatusDisplayInput, StatusValueDemand,
@@ -20,7 +23,8 @@ use rcode_core::ConfigResolutionContext;
 use rcode_protocol::{
     AgentContextState, AgentId, ContextMode, FileAction, FileOperation, SessionId, TurnId,
     TurnState, VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
-    VirtualFileRegistry, VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion,
+    VirtualFileFeedback, VirtualFileRegistry, VirtualFileRequest, VirtualFileSnapshot,
+    VirtualFileVersion,
 };
 
 // Field paths/facts for the test owner. Every fact produces `Option<String>` from the raw
@@ -318,7 +322,7 @@ impl Extension for VirtualFilesOwner {
             PartialSection::FillFieldDefaults,
             UnknownFields::Ignore,
             vec![
-                vf_declaration(VF_VALUE_FIELD, VF_VALUE_PATH, &VF_VALUE_FACT, None, ApplyTiming::Immediate, None, PersistenceSensitivity::Ordinary),
+                vf_declaration(VF_VALUE_FIELD, VF_VALUE_PATH, &VF_VALUE_FACT, None, ApplyTiming::Immediate, None, PersistenceSensitivity::Ordinary).with_scope(FieldScope::Workspace),
                 vf_declaration(VF_OTHER_FIELD, VF_OTHER_PATH, &VF_OTHER_FACT, None, ApplyTiming::Immediate, None, PersistenceSensitivity::Ordinary),
                 vf_declaration(VF_MODE_FIELD, VF_MODE_PATH, &VF_MODE_FACT, None, ApplyTiming::Immediate, None, PersistenceSensitivity::Ordinary),
                 vf_declaration(VF_RESTART_FIELD, VF_RESTART_PATH, &VF_RESTART_FACT, None, ApplyTiming::Restart, Some(restart), PersistenceSensitivity::Ordinary),
@@ -572,6 +576,13 @@ impl ScopedVirtualFileProvider {
             .read_approved(&self.scope, &vf_request(intent, path), expected)
             .await
     }
+
+    fn with_scope(&self, scope: &Scope) -> Self {
+        Self {
+            provider: Arc::clone(&self.provider),
+            scope: scope.clone(),
+        }
+    }
 }
 
 fn vf_provider(scope: &Scope) -> Arc<ScopedVirtualFileProvider> {
@@ -674,13 +685,78 @@ async fn vf_default_action(
 
 const VF_GUIDE: &str = "# Synthetic usage guide\n\nIllustrative synthetic example only; see the owning definition for syntax.\n";
 
+fn vf_assert_global_read_feedback(feedback: &Option<VirtualFileFeedback>) {
+    if let Some(feedback) = feedback {
+        assert_eq!(feedback.message, None);
+        assert!(feedback.warnings.is_empty() && feedback.suggestions.is_empty());
+        let data = feedback.data.as_ref().expect("read feedback data");
+        let map = data.as_object().expect("read feedback data object");
+        for key in map.keys() {
+            assert_eq!(key.as_str(), "effective_origin");
+        }
+        if let Some(origin) = map.get("effective_origin") {
+            assert!(matches!(
+                origin.as_str(),
+                Some("global" | "workspace" | "mixed")
+            ));
+        }
+    }
+}
+
+fn vf_assert_ordinary_commit_data(
+    data: &Option<Value>,
+    status: &str,
+    pending: bool,
+    value: &str,
+) {
+    let map = data
+        .as_ref()
+        .and_then(Value::as_object)
+        .expect("commit data object");
+    assert_eq!(map.get("status").and_then(Value::as_str), Some(status));
+    assert_eq!(map.get("pending").and_then(Value::as_bool), Some(pending));
+    assert_eq!(map.get("value").and_then(Value::as_str), Some(value));
+    for key in map.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "status" | "pending" | "value" | "effective_origin"
+            ),
+            "unexpected commit data key {key}"
+        );
+    }
+    if let Some(origin) = map.get("effective_origin") {
+        assert!(matches!(
+            origin.as_str(),
+            Some("global" | "workspace" | "mixed")
+        ));
+    }
+}
+
+fn vf_assert_generic_accept_data(data: &Option<Value>, pending: Option<bool>) {
+    let map = data
+        .as_ref()
+        .and_then(Value::as_object)
+        .expect("generic data object");
+    assert_eq!(map.get("status").and_then(Value::as_str), Some("accepted"));
+    assert!(map.get("value").is_none());
+    for key in map.keys() {
+        assert!(matches!(key.as_str(), "status" | "pending" | "effective_origin"));
+    }
+    match (map.get("pending"), pending) {
+        (None, None) => {}
+        (Some(actual), Some(expected)) => assert_eq!(actual.as_bool(), Some(expected)),
+        other => panic!("unexpected pending disclosure: {other:?}"),
+    }
+}
+
 const VF_DIAG_UNKNOWN_ROUTE: (&str, &str) = (
     "config virtual file route is not supported",
-    "Use config://values/<key>, config://groups/, config://definitions/<key>, or config://guides/<key>.",
+    "Use config://global/values/<key>, config://global/batch, config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const VF_DIAG_MISSING_KEY: (&str, &str) = (
     "config virtual file route is missing a key",
-    "Use config://values/<key>, config://groups/, config://definitions/<key>, or config://guides/<key>.",
+    "Use config://global/values/<key>, config://project/shared/values/<key>, config://project/local/values/<key>, config://groups/, or config://definitions/<key>.",
 );
 const VF_DIAG_GROUPS_SLASH: (&str, &str) = (
     "config groups route requires a trailing slash",
@@ -692,11 +768,11 @@ const VF_DIAG_CANONICAL: (&str, &str) = (
 );
 const VF_DIAG_READ_ONLY: (&str, &str) = (
     "config metadata routes are read-only",
-    "Use Read with config://groups/, config://definitions/<key>, or config://guides/<key>; change settings with config://values/<key>.",
+    "Use Read with config://groups/, config://definitions/<key>, or config://guides/<key>; change settings with config://global/values/<key>.",
 );
 const VF_DIAG_WRITE_ONLY: (&str, &str) = (
     "config value is write-only and cannot be read",
-    "Use Write with config://values/<key> to replace the value; Read and Edit are not allowed.",
+    "Use Write with config://global/values/<key> (or the matching project values route) to replace the value; Read and Edit are not allowed.",
 );
 const VF_DIAG_INVALID_TOML: (&str, &str) = (
     "config value must be one valid nonexecutable TOML value",
@@ -708,7 +784,7 @@ const VF_DIAG_CONFLICT: (&str, &str) = (
 );
 const VF_DIAG_UNSUPPORTED: (&str, &str) = (
     "config values support only put changes",
-    "Submit a Put to config://values/<key>; Delete and Move are not supported.",
+    "Submit a Put to config://global/values/<key> (or a matching project values route); Delete and Move are not supported.",
 );
 const VF_DIAG_FORBIDDEN: (&str, &str) = (
     "config path is not accessible or changeable through the virtual file surface",
@@ -732,11 +808,23 @@ const VF_DIAG_PROVIDER: (&str, &str) = (
 );
 const VF_DIAG_BATCH_WRITE_ONLY: (&str, &str) = (
     "config batch is write-only",
-    "Use Write with config://batch and a TOML document of registered settings.",
+    "Use Write with config://global/batch (or config://project/shared/batch or config://project/local/batch) and a TOML document of registered settings.",
 );
 const VF_DIAG_BATCH_INVALID: (&str, &str) = (
     "config batch must contain registered nonexecutable settings",
     "Submit a nonempty TOML document using exact keys from config://groups/ and no executable strings.",
+);
+const VF_DIAG_PROJECT_TARGET: (&str, &str) = (
+    "config project target is unavailable",
+    "Use a live Session with an active workspace.",
+);
+const VF_DIAG_FIELD_GLOBAL: (&str, &str) = (
+    "config field is global only",
+    "Check the field scope at config://definitions/<key>.",
+);
+const VF_DIAG_PERMISSION_MISSING: (&str, &str) = (
+    "config project permission is missing",
+    "Ask the user to manage workspace permissions with /trust.",
 );
 
 fn vf_error_message<T: std::fmt::Debug>(result: CoreResult<T>, forbidden: &[&str]) -> String {
@@ -939,6 +1027,7 @@ async fn virtual_files_metadata_routes_and_default_actions() {
             "key": "virtual_files.value",
             "path": "demo.value",
             "description": "ordinary public value",
+            "scope": "workspace",
             "syntax": { "kind": "string" }
         })
     );
@@ -1094,8 +1183,12 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         }
     }
     for path in [
-        "values",
-        "values/",
+        "global/values",
+        "global/values/",
+        "project/shared/values",
+        "project/shared/values/",
+        "project/local/values",
+        "project/local/values/",
         "definitions",
         "definitions/",
         "guides",
@@ -1109,7 +1202,15 @@ async fn virtual_files_metadata_routes_and_default_actions() {
             );
         }
     }
-    for path in ["schemas/demo", "schemas/demo.value", "value/demo.value"] {
+    for path in [
+        "values",
+        "values/",
+        "values/demo.value",
+        "batch",
+        "schemas/demo",
+        "schemas/demo.value",
+        "value/demo.value",
+    ] {
         for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
             vf_error_pair(
                 vf_read(&provider, intent, path).await,
@@ -1146,7 +1247,7 @@ async fn virtual_files_metadata_routes_and_default_actions() {
             );
         }
     }
-    for path in ["values/\"\"", "values/demo.\"\""] {
+    for path in ["global/values/\"\"", "global/values/demo.\"\""] {
         for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
             vf_error_pair(
                 vf_read(&provider, intent, path).await,
@@ -1187,10 +1288,12 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         }
     }
     for path in [
-        "values/demo.value",
-        "values/demo.\"a.b\"",
+        "global/values/demo.value",
+        "global/values/demo.\"a.b\"",
         "values",
         "values/",
+        "batch",
+        "global/values/",
         "groups",
         "groups//",
         "groups/demo.",
@@ -1201,14 +1304,14 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "guides/",
         "guides/demo.",
         "guides/demo.'a.b'",
-        "values/demo..value",
-        "values/demo.value.",
-        "values/demo.'a.b'",
-        "values/ demo.value",
-        "values/demo.%76alue",
-        "values/Demo.value",
-        "values/demo.value=1",
-        "values/[demo]",
+        "global/values/demo..value",
+        "global/values/demo.value.",
+        "global/values/demo.'a.b'",
+        "global/values/ demo.value",
+        "global/values/demo.%76alue",
+        "global/values/Demo.value",
+        "global/values/demo.value=1",
+        "global/values/[demo]",
         "schemas/demo.value",
     ] {
         for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
@@ -1465,53 +1568,57 @@ async fn virtual_files_values_reads_released_projection_and_rejects_write_only()
     let dispatches_before = vh.control.presentation_dispatches.load(Ordering::SeqCst);
     let version_before = harness.scope.config().version();
 
-    let value = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let value = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(value.text, "\"file value\"");
-    assert!(value.feedback.is_none());
+    vf_assert_global_read_feedback(&value.feedback);
+    assert_eq!(
+        value.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        Some(json!({ "effective_origin": "global" }))
+    );
     let value_token = vf_token(&value);
-    let repeated = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let repeated = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(repeated.version, value_token, "repeated Read reuses the stable token");
     assert_eq!(repeated.text, value.text);
-    let edit_preimage = vf_read_ok(&provider, FileOperation::Edit, "values/demo.value").await;
+    let edit_preimage = vf_read_ok(&provider, FileOperation::Edit, "global/values/demo.value").await;
     assert_eq!(edit_preimage.version, value_token, "Read and Edit share one token kind");
     assert_eq!(edit_preimage.text, value.text);
-    assert!(edit_preimage.feedback.is_none());
+    assert_eq!(edit_preimage.feedback, value.feedback);
     assert!(
         vh.control.presentation_dispatches.load(Ordering::SeqCst) > dispatches_before,
         "values reads use the released CQC presentation hook"
     );
 
-    let write_preimage = vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await;
+    let write_preimage = vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await;
     assert_eq!(write_preimage.text, "");
     assert!(write_preimage.feedback.is_none());
     let blind_token = vf_token(&write_preimage);
     assert_ne!(blind_token, value_token, "blind Write token is distinct from readable token");
-    let repeated_blind = vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await;
+    let repeated_blind = vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await;
     assert_eq!(repeated_blind.version, blind_token);
     assert_eq!(repeated_blind.text, "");
 
     assert_eq!(vf_demo_raw(harness, &["defaulted"]), None);
-    let defaulted = vf_read_ok(&provider, FileOperation::Read, "values/demo.defaulted").await;
+    let defaulted = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.defaulted").await;
     assert_eq!(defaulted.text, "\"built default\"");
-    assert!(defaulted.feedback.is_none());
+    vf_assert_global_read_feedback(&defaulted.feedback);
     assert_eq!(vf_demo_raw(harness, &["projected"]).unwrap(), json!("raw value"));
-    let projected = vf_read_ok(&provider, FileOperation::Read, "values/demo.projected").await;
+    let projected = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.projected").await;
     assert_eq!(projected.text, "\"projected value\"");
     assert_ne!(projected.version, value_token);
 
     for (path, expected) in [
-        ("values/demo.\"a.b\"", "\"dotted\""),
-        ("values/demo.\"with space\"", "\"spaced\""),
-        ("values/demo.\"a/b\"", "\"slashed\""),
+        ("global/values/demo.\"a.b\"", "\"dotted\""),
+        ("global/values/demo.\"with space\"", "\"spaced\""),
+        ("global/values/demo.\"a/b\"", "\"slashed\""),
     ] {
         let snapshot = vf_read_ok(&provider, FileOperation::Read, path).await;
         assert_eq!(snapshot.text, expected, "canonical quoted key read {path}");
-        assert!(snapshot.feedback.is_none());
+        vf_assert_global_read_feedback(&snapshot.feedback);
     }
-    let watch = vf_read_ok(&provider, FileOperation::Read, "values/config_loader.watch_enabled").await;
+    let watch = vf_read_ok(&provider, FileOperation::Read, "global/values/config_loader.watch_enabled").await;
     assert_eq!(watch.text, "false");
 
-    for path in ["values/demo.optional", "values/demo.unknown", "values/demo.hidden"] {
+    for path in ["global/values/demo.optional", "global/values/demo.unknown", "global/values/demo.hidden"] {
         vf_error_pair(
             vf_read(&provider, FileOperation::Read, path).await,
             VF_DIAG_UNAVAILABLE,
@@ -1519,10 +1626,10 @@ async fn virtual_files_values_reads_released_projection_and_rejects_write_only()
         );
     }
     for path in [
-        "values/demo.group.secret",
-        "values/demo.group.credential",
-        "values/demo.secret_restart",
-        "values/demo.group",
+        "global/values/demo.group.secret",
+        "global/values/demo.group.credential",
+        "global/values/demo.secret_restart",
+        "global/values/demo.group",
     ] {
         for intent in [FileOperation::Read, FileOperation::Edit] {
             vf_error_pair(
@@ -1533,9 +1640,9 @@ async fn virtual_files_values_reads_released_projection_and_rejects_write_only()
         }
     }
     for path in [
-        "values/config_loader.path",
-        "values/config_loader.env_prefix",
-        "values/config_loader",
+        "global/values/config_loader.path",
+        "global/values/config_loader.env_prefix",
+        "global/values/config_loader",
     ] {
         for intent in [FileOperation::Read, FileOperation::Edit, FileOperation::Write] {
             vf_error_pair(
@@ -1546,26 +1653,26 @@ async fn virtual_files_values_reads_released_projection_and_rejects_write_only()
         }
     }
     for path in [
-        "values/demo..value",
-        "values/demo.value.",
-        "values/.demo.value",
-        "values/demo.\"a.b\".",
-        "values/demo.'a.b'",
-        "values/demo. \"a.b\"",
-        "values/demo.\"a.b\" ",
-        "values/ demo.value",
-        "values/demo .value",
-        "values/demo.%76alue",
-        "values/%64emo.value",
-        "values/demo.v\u{00e5}lue",
-        "values/demo\u{ff0e}value",
-        "values/demo.value=1",
-        "values/demo.value = 1",
-        "values/[demo]",
-        "values/demo.value?x",
-        "values/demo.value#x",
-        "values/demo.value\nextra=1",
-        "values/demo.\u{0007}value",
+        "global/values/demo..value",
+        "global/values/demo.value.",
+        "global/values/.demo.value",
+        "global/values/demo.\"a.b\".",
+        "global/values/demo.'a.b'",
+        "global/values/demo. \"a.b\"",
+        "global/values/demo.\"a.b\" ",
+        "global/values/ demo.value",
+        "global/values/demo .value",
+        "global/values/demo.%76alue",
+        "global/values/%64emo.value",
+        "global/values/demo.v\u{00e5}lue",
+        "global/values/demo\u{ff0e}value",
+        "global/values/demo.value=1",
+        "global/values/demo.value = 1",
+        "global/values/[demo]",
+        "global/values/demo.value?x",
+        "global/values/demo.value#x",
+        "global/values/demo.value\nextra=1",
+        "global/values/demo.\u{0007}value",
     ] {
         for intent in [FileOperation::Read, FileOperation::Edit, FileOperation::Write] {
             vf_error_pair(
@@ -1586,12 +1693,12 @@ async fn virtual_files_values_reads_released_projection_and_rejects_write_only()
     }
     for intent in [FileOperation::Read, FileOperation::Edit] {
         vf_error_pair(
-            vf_read(&provider, intent, "values/Demo.value").await,
+            vf_read(&provider, intent, "global/values/Demo.value").await,
             VF_DIAG_UNAVAILABLE,
             &["file value", "top-secret"],
         );
     }
-    let uppercase_write = vf_read_ok(&provider, FileOperation::Write, "values/Demo.value").await;
+    let uppercase_write = vf_read_ok(&provider, FileOperation::Write, "global/values/Demo.value").await;
     assert_eq!(
         uppercase_write.text, "",
         "uppercase bare key remains a valid canonical blind-write path"
@@ -1620,12 +1727,12 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     let original_file = std::fs::read_to_string(&config_path).expect("read original file");
     let version_before = harness.scope.config().version();
 
-    let value_readable = vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await);
+    let value_readable = vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await);
     for (path, forbidden) in [
-        ("values/demo.group.secret", "top-secret"),
-        ("values/demo.group.credential", "cred-value"),
-        ("values/demo.unknown", "unknown"),
-        ("values/demo.optional", "optional"),
+        ("global/values/demo.group.secret", "top-secret"),
+        ("global/values/demo.group.credential", "cred-value"),
+        ("global/values/demo.unknown", "unknown"),
+        ("global/values/demo.optional", "optional"),
     ] {
         let first = vf_read_ok(&provider, FileOperation::Write, path).await;
         assert_eq!(first.text, "", "blind preimage text empty for {path}");
@@ -1651,11 +1758,11 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
         original_file
     );
 
-    let secret_blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.group.secret").await);
+    let secret_blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.group.secret").await);
     let secret_result = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.group.secret",
+        "global/values/demo.group.secret",
         vf_version(&secret_blind.0),
         "\"rotated secret\"",
     )
@@ -1666,7 +1773,7 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     assert!(secret_result.version.is_some());
     let feedback = secret_result.feedback.as_ref().expect("generic feedback");
     assert!(feedback.message.as_deref().is_some_and(|message| !message.is_empty()));
-    assert_eq!(feedback.data, Some(json!({ "status": "accepted", "pending": false })));
+    vf_assert_generic_accept_data(&feedback.data, Some(false));
     let rendered = format!("{secret_result:?}");
     assert!(!rendered.contains("rotated secret"));
     assert!(!rendered.contains("top-secret"));
@@ -1683,11 +1790,11 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     );
 
     let credential_blind =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.group.credential").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.group.credential").await);
     let credential_result = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.group.credential",
+        "global/values/demo.group.credential",
         vf_version(&credential_blind.0),
         "\"new credential\"",
     )
@@ -1695,9 +1802,14 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     .expect("credential write accepted");
     assert_eq!(credential_result.actual_text, None);
     assert!(credential_result.content_withheld);
-    assert_eq!(
-        credential_result.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
-        Some(json!({ "status": "accepted", "pending": false }))
+    assert!(!credential_result
+        .feedback
+        .as_ref()
+        .and_then(|feedback| feedback.data.as_ref())
+        .is_some_and(|data| data.get("value").is_some()));
+    vf_assert_generic_accept_data(
+        &credential_result.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        Some(false),
     );
     let rendered = format!("{credential_result:?}");
     assert!(!rendered.contains("new credential"));
@@ -1706,12 +1818,12 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     let before_pending = harness.scope.config().version();
     let pending_path = ConfigPath::new(["demo", "secret_restart"]).unwrap();
     let restart_blind = vf_token(
-        &vf_read_ok(&provider, FileOperation::Write, "values/demo.secret_restart").await,
+        &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.secret_restart").await,
     );
     let restart_result = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.secret_restart",
+        "global/values/demo.secret_restart",
         vf_version(&restart_blind.0),
         "\"pending secret\"",
     )
@@ -1719,9 +1831,9 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     .expect("sensitive restart write accepted");
     assert_eq!(restart_result.actual_text, None);
     assert!(restart_result.content_withheld);
-    assert_eq!(
-        restart_result.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
-        Some(json!({ "status": "accepted", "pending": true }))
+    vf_assert_generic_accept_data(
+        &restart_result.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        Some(true),
     );
     let rendered = format!("{restart_result:?}");
     assert!(!rendered.contains("pending secret"));
@@ -1733,16 +1845,16 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
         json!("secret active")
     );
     vf_error_pair(
-        vf_read(&provider, FileOperation::Read, "values/demo.secret_restart").await,
+        vf_read(&provider, FileOperation::Read, "global/values/demo.secret_restart").await,
         VF_DIAG_WRITE_ONLY,
         &["pending secret", "secret active"],
     );
 
-    let unknown_blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.unknown").await);
+    let unknown_blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.unknown").await);
     let unknown_result = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.unknown",
+        "global/values/demo.unknown",
         vf_version(&unknown_blind.0),
         "\"unknown value\"",
     )
@@ -1750,9 +1862,9 @@ async fn virtual_files_write_only_writes_withhold_value_and_generic_feedback() {
     .expect("unknown write accepted by existing admission");
     assert_eq!(unknown_result.actual_text, None);
     assert!(unknown_result.content_withheld);
-    assert_eq!(
-        unknown_result.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
-        Some(json!({ "status": "accepted" }))
+    vf_assert_generic_accept_data(
+        &unknown_result.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        None,
     );
     let rendered = format!("{unknown_result:?}");
     assert!(!rendered.contains("unknown value"));
@@ -1771,14 +1883,14 @@ async fn virtual_files_withheld_write_version_cannot_authorize_edit() {
     let original_file = std::fs::read_to_string(&config_path).expect("read original config");
     for (route, raw_path, initial, first, second) in [
         (
-            "values/demo.group.secret",
+            "global/values/demo.group.secret",
             &["group", "secret"][..],
             "top-secret",
             "rotated secret",
             "second secret",
         ),
         (
-            "values/demo.group.credential",
+            "global/values/demo.group.credential",
             &["group", "credential"][..],
             "cred-value",
             "rotated credential",
@@ -1853,7 +1965,7 @@ async fn virtual_files_withheld_write_version_cannot_authorize_edit() {
         vf_read(
             &provider,
             FileOperation::Read,
-            "values/demo.group.secret",
+            "global/values/demo.group.secret",
         )
         .await,
         VF_DIAG_WRITE_ONLY,
@@ -1878,22 +1990,22 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         .expect("subscribe messages");
     let initial_version = harness.scope.config().version();
 
-    let read_value = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let read_value = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(read_value.text, "\"file value\"");
     let read_value_token = vf_token(&read_value);
-    let read_other = vf_read_ok(&provider, FileOperation::Read, "values/demo.other").await;
+    let read_other = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.other").await;
     assert_eq!(read_other.text, "\"file other\"");
     let read_other_token = vf_token(&read_other);
-    let blind_value = vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await;
+    let blind_value = vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await;
     assert_eq!(blind_value.text, "");
     let blind_value_token = vf_token(&blind_value);
     assert_ne!(blind_value_token, read_value_token);
 
     for (intent, path, expected, text, forbidden) in [
-        (FileOperation::Edit, "values/demo.value", blind_value_token.clone(), "\"bad\"", "bad"),
-        (FileOperation::Write, "values/demo.value", read_value_token.clone(), "\"bad\"", "bad"),
-        (FileOperation::Write, "values/demo.other", blind_value_token.clone(), "\"bad\"", "bad"),
-        (FileOperation::Edit, "values/demo.other", read_value_token.clone(), "\"bad\"", "bad"),
+        (FileOperation::Edit, "global/values/demo.value", blind_value_token.clone(), "\"bad\"", "bad"),
+        (FileOperation::Write, "global/values/demo.value", read_value_token.clone(), "\"bad\"", "bad"),
+        (FileOperation::Write, "global/values/demo.other", blind_value_token.clone(), "\"bad\"", "bad"),
+        (FileOperation::Edit, "global/values/demo.other", read_value_token.clone(), "\"bad\"", "bad"),
     ] {
         vf_error_pair(
             vf_put(&provider, intent, path, vf_version(&expected.0), text).await,
@@ -1905,7 +2017,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         vf_put(
             &provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             VirtualFileExpected::Missing,
             "\"missing\"",
         )
@@ -1920,7 +2032,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
     let edited = vf_put(
         &provider,
         FileOperation::Edit,
-        "values/demo.other",
+        "global/values/demo.other",
         vf_version(&read_other_token.0),
         "\"edited\"",
     )
@@ -1930,19 +2042,21 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
     assert!(!edited.content_withheld);
     let edited_feedback = edited.feedback.as_ref().expect("ordinary edit feedback");
     assert!(edited_feedback.message.as_deref().is_some_and(|message| !message.is_empty()));
-    assert_eq!(
-        edited_feedback.data,
-        Some(json!({ "status": "applied", "pending": false, "value": "\"edited\"" }))
+    vf_assert_ordinary_commit_data(
+        &edited_feedback.data,
+        "applied",
+        false,
+        "\"edited\"",
     );
     let edited_token = edited.version.clone().expect("post-acceptance token");
     assert_eq!(harness.scope.config().version(), initial_version + 1);
     assert_eq!(vf_demo_raw(harness, &["other"]).unwrap(), json!("edited"));
     assert!(vf_overlay_has(harness, &["demo", "other"]));
-    let after_edit = vf_read_ok(&provider, FileOperation::Read, "values/demo.other").await;
+    let after_edit = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.other").await;
     assert_eq!(after_edit.text, "\"edited\"");
     assert_eq!(after_edit.version, edited_token);
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Edit, "values/demo.other").await.version,
+        vf_read_ok(&provider, FileOperation::Edit, "global/values/demo.other").await.version,
         edited_token
     );
 
@@ -1950,7 +2064,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&read_value_token.0),
             "\"stale\"",
         )
@@ -1962,7 +2076,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         vf_put(
             &provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&blind_value_token.0),
             "\"stale\"",
         )
@@ -1971,10 +2085,10 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         &["stale"],
     );
 
-    let fresh_value = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let fresh_value = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(fresh_value.text, "\"file value\"");
     assert_ne!(fresh_value.version, read_value_token);
-    let fresh_blind = vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await;
+    let fresh_blind = vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await;
     assert_eq!(fresh_blind.text, "");
     assert_ne!(fresh_blind.version, fresh_value.version);
     assert_ne!(fresh_blind.version, blind_value_token);
@@ -1982,7 +2096,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
     let written = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         vf_version(&fresh_blind.version.0),
         "\"written\"",
     )
@@ -1990,20 +2104,22 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
     .expect("ordinary write commit succeeds");
     assert_eq!(written.actual_text.as_deref(), Some("\"written\""));
     assert!(!written.content_withheld);
-    assert_eq!(
-        written.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
-        Some(json!({ "status": "applied", "pending": false, "value": "\"written\"" }))
+    vf_assert_ordinary_commit_data(
+        &written.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        "applied",
+        false,
+        "\"written\"",
     );
     let written_token = written.version.clone().expect("post-write readable token");
     assert_eq!(harness.scope.config().version(), initial_version + 2);
-    let after_write = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let after_write = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(after_write.text, "\"written\"");
     assert_eq!(after_write.version, written_token);
     vf_error_pair(
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&fresh_value.version.0),
             "\"stale\"",
         )
@@ -2015,7 +2131,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         vf_put(
             &provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&fresh_blind.version.0),
             "\"stale\"",
         )
@@ -2024,7 +2140,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         &["stale"],
     );
 
-    let stable_write = vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await;
+    let stable_write = vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await;
     for bad in [
         "",
         "   ",
@@ -2038,7 +2154,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
             vf_put(
                 &provider,
                 FileOperation::Write,
-                "values/demo.value",
+                "global/values/demo.value",
                 vf_version(&stable_write.version.0),
                 bad,
             )
@@ -2052,24 +2168,24 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
     let escaped = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         vf_version(&stable_write.version.0),
         r#"'\!literal'"#,
     )
     .await
     .expect("escaped ! literal remains a literal and keeps the token valid");
-    let escaped_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let escaped_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(escaped.actual_text.as_deref(), Some(escaped_read.text.as_str()));
     assert_eq!(escaped.version.clone().unwrap(), escaped_read.version);
     assert!(!escaped.content_withheld);
 
-    let current_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let current_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     let current_token = vf_version(&current_read.version.0);
     vf_error_pair(
         vf_commit(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             current_token.clone(),
             VirtualFileChange::Delete,
         )
@@ -2081,10 +2197,10 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         vf_commit(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             current_token.clone(),
             VirtualFileChange::Move {
-                destination: "values/demo.other".to_string(),
+                destination: "global/values/demo.other".to_string(),
                 destination_expected: VirtualFileExpected::Missing,
                 text: "\"moved\"".to_string(),
             },
@@ -2097,7 +2213,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
         vf_put(
             &provider,
             FileOperation::Read,
-            "values/demo.value",
+            "global/values/demo.value",
             current_token.clone(),
             "\"read\"",
         )
@@ -2151,7 +2267,7 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
                 path,
                 vf_version(&current_read.version.0),
                 VirtualFileChange::Move {
-                    destination: "values/demo.other".to_string(),
+                    destination: "global/values/demo.other".to_string(),
                     destination_expected: VirtualFileExpected::Missing,
                     text: "\"moved\"".to_string(),
                 },
@@ -2172,13 +2288,13 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
     let provider = vf_provider(&harness.scope);
     let initial_version = harness.scope.config().version();
 
-    let value_token = vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await);
+    let value_token = vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await);
     assert_editor_error(
         editor_set(harness, "demo.value", "\"!bad\"").await,
         EditorError::InvalidInput,
     );
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await),
         value_token,
         "rejected editor proposal does not advance the epoch"
     );
@@ -2188,7 +2304,7 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
         initial_version + 1,
     );
     assert_ne!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await),
         value_token,
         "accepted editor mutation advances the epoch"
     );
@@ -2196,7 +2312,7 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&value_token.0),
             "\"stale\"",
         )
@@ -2206,16 +2322,16 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
     );
 
     let before_pending_version = harness.scope.config().version();
-    let restart_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.restart").await;
+    let restart_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.restart").await;
     assert_eq!(restart_read.text, "\"active\"");
     let restart_blind =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.restart").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.restart").await);
     let value_before_pending =
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await);
     let pending = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.restart",
+        "global/values/demo.restart",
         vf_version(&restart_blind.0),
         "\"pending value\"",
     )
@@ -2223,13 +2339,11 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
     .expect("pending-only restart commit succeeds");
     assert_eq!(pending.actual_text.as_deref(), Some("\"pending value\""));
     assert!(!pending.content_withheld);
-    assert_eq!(
-        pending.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
-        Some(json!({
-            "status": "partial",
-            "pending": true,
-            "value": "\"pending value\""
-        }))
+    vf_assert_ordinary_commit_data(
+        &pending.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        "partial",
+        true,
+        "\"pending value\"",
     );
     let pending_token = pending.version.clone().expect("post-acceptance token");
     assert_eq!(harness.scope.config().version(), before_pending_version);
@@ -2239,12 +2353,12 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
         .pending_restart_paths()
         .contains(&ConfigPath::new(["demo", "restart"]).unwrap()));
     assert_eq!(vf_demo_raw(harness, &["restart"]).unwrap(), json!("active"));
-    let pending_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.restart").await;
+    let pending_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.restart").await;
     assert_eq!(pending_read.text, "\"pending value\"");
     assert_eq!(pending_read.version, pending_token);
 
     assert_ne!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await),
         value_before_pending,
         "pending-only accepted proposal advances the epoch for other keys"
     );
@@ -2252,7 +2366,7 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&value_before_pending.0),
             "\"stale\"",
         )
@@ -2264,7 +2378,7 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
         vf_put(
             &provider,
             FileOperation::Write,
-            "values/demo.restart",
+            "global/values/demo.restart",
             vf_version(&restart_blind.0),
             "\"again\"",
         )
@@ -2273,19 +2387,19 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
         &["again"],
     );
     let fresh_restart_blind =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.restart").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.restart").await);
     assert_ne!(fresh_restart_blind, restart_blind);
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.restart").await.text,
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.restart").await.text,
         "\"pending value\""
     );
 
     let token_before_clear =
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await);
     let cleared = vf_put(
         &provider,
         FileOperation::Edit,
-        "values/demo.restart",
+        "global/values/demo.restart",
         vf_version(&pending_read.version.0),
         "\"active\"",
     )
@@ -2293,22 +2407,20 @@ async fn virtual_files_pending_only_cas_and_epoch_advancement() {
     .expect("clearing pending restart value succeeds");
     assert_eq!(cleared.actual_text.as_deref(), Some("\"active\""));
     assert!(!cleared.content_withheld);
-    assert_eq!(
-        cleared.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
-        Some(json!({
-            "status": "unchanged",
-            "pending": false,
-            "value": "\"active\""
-        }))
+    vf_assert_ordinary_commit_data(
+        &cleared.feedback.as_ref().and_then(|feedback| feedback.data.clone()),
+        "unchanged",
+        false,
+        "\"active\"",
     );
     assert!(harness.scope.config_store().pending_restart_paths().is_empty());
     assert_eq!(harness.scope.config().version(), before_pending_version);
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.restart").await.text,
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.restart").await.text,
         "\"active\""
     );
     assert_ne!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await),
         token_before_clear,
         "accepted Unchanged proposal also advances the epoch"
     );
@@ -2335,11 +2447,11 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
     let original_file = std::fs::read_to_string(&path).expect("read original config");
     let version_after_startup = harness.scope.config().version();
 
-    let blind_value = vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await);
+    let blind_value = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await);
     let value_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         vf_version(&blind_value.0),
         "\"virtual value\"",
     )
@@ -2347,11 +2459,11 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
     .expect("ordinary virtual write accepted");
     assert_eq!(value_commit.actual_text.as_deref(), Some("\"virtual value\""));
     assert!(!value_commit.content_withheld);
-    let read_other = vf_read_ok(&provider, FileOperation::Read, "values/demo.other").await;
+    let read_other = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.other").await;
     let other_commit = vf_put(
         &provider,
         FileOperation::Edit,
-        "values/demo.other",
+        "global/values/demo.other",
         vf_version(&read_other.version.0),
         "\"virtual other\"",
     )
@@ -2359,11 +2471,11 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
     .expect("ordinary virtual edit accepted");
     assert_eq!(other_commit.actual_text.as_deref(), Some("\"virtual other\""));
     let secret_blind =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.group.secret").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.group.secret").await);
     let secret_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.group.secret",
+        "global/values/demo.group.secret",
         vf_version(&secret_blind.0),
         "\"virtual secret\"",
     )
@@ -2372,11 +2484,11 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
     assert!(secret_commit.content_withheld);
     assert_eq!(secret_commit.actual_text, None);
     let credential_blind =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.group.credential").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.group.credential").await);
     let credential_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.group.credential",
+        "global/values/demo.group.credential",
         vf_version(&credential_blind.0),
         "\"virtual credential\"",
     )
@@ -2459,7 +2571,7 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
     );
 
     let token_before_save =
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await);
     let saved = editor_save(harness, Some(token))
         .await
         .expect("confirmed save succeeds");
@@ -2503,7 +2615,7 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
     assert!(!vf_overlay_has(harness, &["demo", "group", "secret"]));
     assert!(!vf_overlay_has(harness, &["demo", "group", "credential"]));
 
-    let after_save_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let after_save_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(after_save_read.text, "\"virtual value\"");
     assert_ne!(
         after_save_read.version, token_before_save,
@@ -2513,7 +2625,7 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
         vf_put(
             &provider,
             FileOperation::Read,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&token_before_save.0),
             "\"stale\"",
         )
@@ -2525,7 +2637,7 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&token_before_save.0),
             "\"stale\"",
         )
@@ -2534,7 +2646,7 @@ async fn virtual_files_save_semantics_and_provider_never_writes_or_emits() {
         &["stale"],
     );
     vf_error_pair(
-        vf_read(&provider, FileOperation::Read, "values/demo.group.secret").await,
+        vf_read(&provider, FileOperation::Read, "global/values/demo.group.secret").await,
         VF_DIAG_WRITE_ONLY,
         &["virtual secret"],
     );
@@ -2555,7 +2667,7 @@ async fn virtual_files_command_tainted_values_fail_closed_without_value() {
     .await;
     let provider = vf_provider(&vh.harness.scope);
     vf_error_pair(
-        vf_read(&provider, FileOperation::Read, "values/demo.tainted").await,
+        vf_read(&provider, FileOperation::Read, "global/values/demo.tainted").await,
         VF_DIAG_UNAVAILABLE,
         &[
             "virtual-files-secret",
@@ -2564,7 +2676,7 @@ async fn virtual_files_command_tainted_values_fail_closed_without_value() {
         ],
     );
     vf_error_pair(
-        vf_read(&provider, FileOperation::Edit, "values/demo.tainted").await,
+        vf_read(&provider, FileOperation::Edit, "global/values/demo.tainted").await,
         VF_DIAG_UNAVAILABLE,
         &["virtual-files-secret", "output-1"],
     );
@@ -2609,13 +2721,13 @@ async fn virtual_files_validation_metadata_and_provider_failures_use_fixed_pairs
         )
         .expect("register rejecting validator");
     let blind = vf_token(
-        &vf_read_ok(&validation_provider, FileOperation::Write, "values/demo.value").await,
+        &vf_read_ok(&validation_provider, FileOperation::Write, "global/values/demo.value").await,
     );
     vf_error_pair(
         vf_put(
             &validation_provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&blind.0),
             "\"rejected\"",
         )
@@ -2635,7 +2747,7 @@ async fn virtual_files_validation_metadata_and_provider_failures_use_fixed_pairs
     assert!(!vf_overlay_has(validation_harness, &["demo", "value"]));
     assert_eq!(
         vf_token(
-            &vf_read_ok(&validation_provider, FileOperation::Write, "values/demo.value").await
+            &vf_read_ok(&validation_provider, FileOperation::Write, "global/values/demo.value").await
         ),
         blind,
         "validation rejection leaves accepted epoch and tokens unchanged"
@@ -2675,7 +2787,7 @@ async fn virtual_files_validation_metadata_and_provider_failures_use_fixed_pairs
         "groups/",
         "definitions/demo.value",
         "guides/demo.other",
-        "values/demo.value",
+        "global/values/demo.value",
     ] {
         vf_error_pair(
             vf_read(&metadata_provider, FileOperation::Read, path).await,
@@ -2699,7 +2811,7 @@ async fn virtual_files_validation_metadata_and_provider_failures_use_fixed_pairs
         .await
         .expect("extension shutdown succeeds");
     vf_error_pair(
-        vf_read(&shutdown_provider, FileOperation::Read, "values/demo.value").await,
+        vf_read(&shutdown_provider, FileOperation::Read, "global/values/demo.value").await,
         VF_DIAG_PROVIDER,
         &[],
     );
@@ -2707,7 +2819,7 @@ async fn virtual_files_validation_metadata_and_provider_failures_use_fixed_pairs
         vf_put(
             &shutdown_provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             VirtualFileExpected::Missing,
             "\"after shutdown\"",
         )
@@ -2743,7 +2855,7 @@ async fn virtual_files_registration_lifecycle_and_failure_cleanup() {
     );
     let first_provider = vf_provider(&vh.harness.scope);
     assert_eq!(
-        vf_read_ok(&first_provider, FileOperation::Read, "values/demo.value").await.text,
+        vf_read_ok(&first_provider, FileOperation::Read, "global/values/demo.value").await.text,
         "\"file value\""
     );
     let instance_id = resolved.get("config").unwrap().instance_id();
@@ -2851,7 +2963,7 @@ async fn virtual_files_quiesce_gate_drains_stalled_commit_and_detached_settlemen
         .quiesce(&harness.scope, QuiescePhase::DrainProducers)
         .await
         .expect("DrainProducers succeeds");
-    let allowed = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let allowed = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(
         allowed.text, "\"file value\"",
         "StopIngress and DrainProducers leave provider admission intact"
@@ -2888,8 +3000,8 @@ async fn virtual_files_quiesce_gate_drains_stalled_commit_and_detached_settlemen
         .expect("register stalled validation hook");
 
     let initial_version = harness.scope.config().version();
-    let blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await);
-    let request = vf_request(FileOperation::Write, "values/demo.value");
+    let blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await);
+    let request = vf_request(FileOperation::Write, "global/values/demo.value");
     let task_provider = Arc::clone(&provider);
     let commit_task = tokio::spawn(async move {
         task_provider
@@ -2925,18 +3037,18 @@ async fn virtual_files_quiesce_gate_drains_stalled_commit_and_detached_settlemen
             .is_err(),
         "DrainObservers waits for the detached stalled transaction instead of cancelling it"
     );
-    let sealed_read = vf_read(&provider, FileOperation::Read, "values/demo.value")
+    let sealed_read = vf_read(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect_err("new provider reads are refused after the DrainObservers seal");
     assert!(matches!(sealed_read, CoreError::Cancelled));
-    let sealed_write = vf_read(&provider, FileOperation::Write, "values/demo.value")
+    let sealed_write = vf_read(&provider, FileOperation::Write, "global/values/demo.value")
         .await
         .expect_err("new provider write preimages are refused after the seal");
     assert!(matches!(sealed_write, CoreError::Cancelled));
     let sealed_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         VirtualFileExpected::Missing,
         "\"sealed\"",
     )
@@ -2958,7 +3070,7 @@ async fn virtual_files_quiesce_gate_drains_stalled_commit_and_detached_settlemen
     assert!(vf_overlay_has(harness, &["demo", "value"]));
     assert_eq!(harness.scope.config().version(), initial_version + 1);
     assert!(matches!(
-        vf_read(&provider, FileOperation::Read, "values/demo.value")
+        vf_read(&provider, FileOperation::Read, "global/values/demo.value")
             .await
             .expect_err("seal remains closed after drain completes"),
         CoreError::Cancelled
@@ -3007,12 +3119,12 @@ async fn virtual_files_terminal_observer_panic_disables_provider_without_leaking
         .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
         .expect("subscribe messages");
     let initial_version = harness.scope.config().version();
-    let blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await);
+    let blind = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await);
 
     let error = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         vf_version(&blind.0),
         "\"panic value\"",
     )
@@ -3029,7 +3141,7 @@ async fn virtual_files_terminal_observer_panic_disables_provider_without_leaking
     assert!(!rendered.contains("panic value"));
     assert!(!vf_overlay_has(&harness, &["demo", "value"]));
 
-    let read_error = vf_read(&provider, FileOperation::Read, "values/demo.value")
+    let read_error = vf_read(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect_err("later reads return the terminal panic latch");
     match read_error {
@@ -3042,14 +3154,14 @@ async fn virtual_files_terminal_observer_panic_disables_provider_without_leaking
         }
         other => panic!("expected latched ConfigObserverPanicked, got {other:?}"),
     }
-    let write_error = vf_read(&provider, FileOperation::Write, "values/demo.value")
+    let write_error = vf_read(&provider, FileOperation::Write, "global/values/demo.value")
         .await
         .expect_err("later write preimages return the terminal panic latch");
     assert!(matches!(write_error, CoreError::ConfigObserverPanicked { .. }));
     let commit_error = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         VirtualFileExpected::Missing,
         "\"later\"",
     )
@@ -3082,9 +3194,9 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         .require_service::<dyn ConfigReloader>()
         .expect("ConfigReloader service registered");
     let read_token =
-        vf_token(&vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await);
     let blind_token =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await);
 
     write_file(&path, "[demo\nvalue = \"broken\"\n");
     reloader
@@ -3092,14 +3204,14 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         .await
         .expect_err("malformed TOML reload is rejected");
     let after_failed_read =
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(after_failed_read.text, "\"file value\"");
     assert_eq!(
         after_failed_read.version, read_token,
         "rejected reload leaves epoch and tokens unchanged"
     );
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await),
         blind_token
     );
 
@@ -3112,7 +3224,7 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         .await
         .expect("valid file reload succeeds");
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    let reloaded_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let reloaded_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(reloaded_read.text, "\"reloaded\"");
     assert_ne!(
         reloaded_read.version, read_token,
@@ -3122,7 +3234,7 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&read_token.0),
             "\"stale\"",
         )
@@ -3134,7 +3246,7 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         vf_put(
             &provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&blind_token.0),
             "\"stale\"",
         )
@@ -3143,7 +3255,7 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         &["stale"],
     );
     let fresh_blind =
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await);
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await);
     assert_ne!(fresh_blind, blind_token);
     assert_ne!(fresh_blind, reloaded_read.version);
 }
@@ -3168,16 +3280,16 @@ async fn virtual_files_batch_multi_change_table_boundaries_and_save() {
     let initial_version = harness.scope.config().version();
 
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.defaulted")
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.defaulted")
             .await
             .text,
         "\"built default\""
     );
-    let preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let preimage = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_eq!(preimage.text, "");
     assert!(preimage.feedback.is_none());
     let token = vf_token(&preimage);
-    let repeated = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let repeated = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_eq!(
         repeated.version, token,
         "repeated batch preimages reuse one blind token"
@@ -3198,7 +3310,7 @@ defaulted = "batch defaulted"
     let committed = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&token.0),
         batch_document,
     )
@@ -3230,7 +3342,7 @@ defaulted = "batch defaulted"
             "batch result stays content-free: {rendered}"
         );
     }
-    let next_preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let next_preimage = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_eq!(
         next_preimage.version, returned,
         "post-acceptance blind batch token is the next preimage token"
@@ -3270,7 +3382,7 @@ defaulted = "batch defaulted"
         vf_read_ok(
             &provider,
             FileOperation::Read,
-            "values/config_loader.debounce_ms"
+            "global/values/config_loader.debounce_ms"
         )
         .await
         .text,
@@ -3280,7 +3392,7 @@ defaulted = "batch defaulted"
         vf_read_ok(
             &provider,
             FileOperation::Read,
-            "values/config_loader.watch_enabled"
+            "global/values/config_loader.watch_enabled"
         )
         .await
         .text,
@@ -3288,13 +3400,13 @@ defaulted = "batch defaulted"
         "batch preserves unrelated loader settings"
     );
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.defaulted")
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.defaulted")
             .await
             .text,
         "\"batch defaulted\""
     );
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.\"a.b\"")
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.\"a.b\"")
             .await
             .text,
         "\"batch dotted\""
@@ -3391,7 +3503,7 @@ defaulted = "batch defaulted"
     }
     let after_save = editor(harness).status().await.expect("status after save");
     assert_eq!(after_save.save.unsaved_entries, 0);
-    let after_save_preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let after_save_preimage = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_ne!(
         after_save_preimage.version, returned,
         "save publication advances the batch token epoch"
@@ -3400,7 +3512,7 @@ defaulted = "batch defaulted"
         vf_put(
             &provider,
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&returned.0),
             "[demo]\nvalue = \"stale batch\"\n",
         )
@@ -3409,7 +3521,7 @@ defaulted = "batch defaulted"
         &["stale batch"],
     );
     assert_eq!(
-        vf_read_ok(&provider, FileOperation::Read, "values/demo.value")
+        vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value")
             .await
             .text,
         "\"batch value\""
@@ -3435,9 +3547,9 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
     let config_path = directory.path().join("rcode.toml");
     let original_file = std::fs::read_to_string(&config_path).expect("read original config");
     let initial_version = harness.scope.config().version();
-    let token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await);
     let value_token = vf_token(
-        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+        &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await,
     );
 
     let rejected_documents: &[(&str, (&str, &str), &[&str])] = &[
@@ -3490,7 +3602,7 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
             vf_put(
                 &provider,
                 FileOperation::Write,
-                "batch",
+                "global/batch",
                 vf_version(&token.0),
                 document,
             )
@@ -3515,13 +3627,13 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
         assert!(!vf_overlay_has(harness, &["demo", "other"]));
         assert!(!vf_overlay_has(harness, &["config_loader", "debounce_ms"]));
         assert_eq!(
-            vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+            vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
             token,
             "rejected batch leaves the accepted epoch and tokens unchanged"
         );
         assert_eq!(
             vf_token(
-                &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await
+                &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await
             ),
             value_token
         );
@@ -3570,7 +3682,7 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
         vf_put(
             &provider,
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&token.0),
             rejection_document,
         )
@@ -3595,7 +3707,7 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
     assert!(!vf_overlay_has(harness, &["demo", "value"]));
     assert!(!vf_overlay_has(harness, &["demo", "other"]));
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
         token
     );
 
@@ -3604,7 +3716,7 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
     let committed = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&token.0),
         valid_document,
     )
@@ -3634,14 +3746,14 @@ async fn virtual_files_batch_rejects_invalid_documents_atomically() {
         vf_read_ok(
             &provider,
             FileOperation::Read,
-            "values/config_loader.debounce_ms"
+            "global/values/config_loader.debounce_ms"
         )
         .await
         .text,
         "300"
     );
     assert_ne!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
         token
     );
     assert_eq!(
@@ -3661,11 +3773,11 @@ async fn virtual_files_batch_registered_key_table_and_array_boundaries() {
     let original_file = std::fs::read_to_string(&config_path).expect("read original config");
     let initial_version = harness.scope.config().version();
 
-    let table_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let table_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await);
     let table_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&table_token.0),
         "[demo.value]\nnested = \"table-boundary-sentinel\"\n",
     )
@@ -3688,12 +3800,12 @@ async fn virtual_files_batch_registered_key_table_and_array_boundaries() {
     );
     assert_eq!(harness.scope.config().version(), initial_version + 1);
 
-    let array_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let array_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await);
     assert_ne!(array_token, table_token);
     let array_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&array_token.0),
         "[demo]\nother = [\"array-boundary-sentinel\"]\n",
     )
@@ -3710,11 +3822,11 @@ async fn virtual_files_batch_registered_key_table_and_array_boundaries() {
     assert!(!vf_overlay_has(harness, &["demo", "other", "0"]));
     assert_eq!(harness.scope.config().version(), initial_version + 2);
 
-    let group_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let group_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await);
     let group_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&group_token.0),
         "[demo.group]\nsecret = \"group-boundary-sentinel\"\n",
     )
@@ -3750,19 +3862,19 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
     let provider = vf_provider(&harness.scope);
     let initial_version = harness.scope.config().version();
 
-    let value_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let value_read = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     let value_read_token = vf_token(&value_read);
     let value_blind_token = vf_token(
-        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+        &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await,
     );
-    let batch_preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let batch_preimage = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_eq!(batch_preimage.text, "");
     assert!(batch_preimage.feedback.is_none());
     let batch_token = vf_token(&batch_preimage);
     assert_ne!(batch_token, value_read_token);
     assert_ne!(batch_token, value_blind_token);
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
         batch_token,
         "batch blind token is stable within one epoch"
     );
@@ -3771,35 +3883,35 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
     let conflicts: &[(FileOperation, &str, VirtualFileExpected, &str, &[&str])] = &[
         (
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&value_blind_token.0),
             cross_document,
             &["cross-route-sentinel"],
         ),
         (
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&value_read_token.0),
             cross_document,
             &["cross-route-sentinel"],
         ),
         (
             FileOperation::Write,
-            "batch",
+            "global/batch",
             VirtualFileExpected::Missing,
             cross_document,
             &["cross-route-sentinel"],
         ),
         (
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&batch_token.0),
             "\"batch-on-values-sentinel\"",
             &["batch-on-values-sentinel"],
         ),
         (
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&batch_token.0),
             "\"batch-on-edit-sentinel\"",
             &["batch-on-edit-sentinel"],
@@ -3819,12 +3931,12 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
     );
     assert!(!vf_overlay_has(harness, &["demo", "value"]));
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
         batch_token
     );
     assert_eq!(
         vf_token(
-            &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await
+            &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await
         ),
         value_blind_token
     );
@@ -3832,7 +3944,7 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
     let accepted = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&batch_token.0),
         "[demo]\nvalue = \"batch cas value\"\n",
     )
@@ -3852,10 +3964,10 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
         json!("batch cas value")
     );
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
         new_batch
     );
-    let value_after = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let value_after = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(value_after.text, "\"batch cas value\"");
     assert_ne!(value_after.version, value_read_token);
     assert_ne!(
@@ -3867,7 +3979,7 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
         vf_put(
             &provider,
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&batch_token.0),
             "[demo]\nvalue = \"stale-old-batch\"\n",
         )
@@ -3879,7 +3991,7 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
         vf_put(
             &provider,
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&value_blind_token.0),
             "[demo]\nvalue = \"stale-values-token\"\n",
         )
@@ -3891,7 +4003,7 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
         vf_put(
             &provider,
             FileOperation::Write,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&new_batch.0),
             "\"batch-token-on-values-after-batch\"",
         )
@@ -3901,12 +4013,12 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
     );
 
     let fresh_values_blind = vf_token(
-        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+        &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await,
     );
     let values_commit = vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         vf_version(&fresh_values_blind.0),
         "\"values after batch\"",
     )
@@ -3921,7 +4033,7 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
         vf_put(
             &provider,
             FileOperation::Write,
-            "batch",
+            "global/batch",
             vf_version(&new_batch.0),
             "[demo]\nvalue = \"stale-after-values\"\n",
         )
@@ -3929,7 +4041,7 @@ async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
         VF_DIAG_CONFLICT,
         &["stale-after-values"],
     );
-    let batch_after_values = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let batch_after_values = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_ne!(batch_after_values.version, new_batch);
     assert_ne!(batch_after_values.version, batch_token);
 }
@@ -3953,7 +4065,7 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
 
     for intent in [FileOperation::Read, FileOperation::Edit] {
         vf_error_pair(
-            vf_read(&provider, intent, "batch").await,
+            vf_read(&provider, intent, "global/batch").await,
             VF_DIAG_BATCH_WRITE_ONLY,
             &["file value"],
         );
@@ -3974,12 +4086,12 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
     }
     for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
         assert_eq!(
-            vf_default_action(&provider, intent, "batch").await,
+            vf_default_action(&provider, intent, "global/batch").await,
             FileAction::Ask,
             "batch default_action is independently Ask"
         );
     }
-    let preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    let preimage = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
     assert_eq!(preimage.text, "");
     assert!(preimage.feedback.is_none());
     let token = vf_token(&preimage);
@@ -3987,7 +4099,7 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
     let committed = vf_put(
         &provider,
         FileOperation::Write,
-        "batch",
+        "global/batch",
         vf_version(&token.0),
         "[demo]\nvalue = \"route-feedback-sentinel\"\n",
     )
@@ -4002,7 +4114,7 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
     let returned = committed.version.clone().expect("batch returns a blind version");
     assert_ne!(returned, token);
     assert_eq!(harness.scope.config().version(), version_before + 1);
-    let route_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let route_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await);
     assert_eq!(route_token, returned);
 
     let rejected_changes: &[(FileOperation, VirtualFileChange, &[&str])] = &[
@@ -4024,7 +4136,7 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
         (
             FileOperation::Write,
             VirtualFileChange::Move {
-                destination: "values/demo.value".to_string(),
+                destination: "global/values/demo.value".to_string(),
                 destination_expected: VirtualFileExpected::Missing,
                 text: "[demo]\nvalue = \"move-sentinel\"\n".to_string(),
             },
@@ -4036,7 +4148,7 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
             vf_commit(
                 &provider,
                 *intent,
-                "batch",
+                "global/batch",
                 vf_version(&route_token.0),
                 change.clone(),
             )
@@ -4051,7 +4163,7 @@ async fn virtual_files_batch_route_feedback_and_default_actions() {
         json!("route-feedback-sentinel")
     );
     assert_eq!(
-        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "global/batch").await),
         route_token
     );
     vf_assert_no_events(&mut activity, &mut messages);
@@ -4073,14 +4185,14 @@ async fn virtual_files_read_approval_preview_safe_projection_without_read_credit
     let harness = &vh.harness;
     let provider = vf_provider(&harness.scope);
 
-    let preview = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+    let preview = vf_preview(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect("ordinary values key has a reviewer preview");
     assert_eq!(preview.content.format, rcode_protocol::TextFormat::Plain);
     assert_eq!(preview.content.text, "\"file value\"");
     let preview_version = preview.version.clone().expect("preview carries a version");
     assert_eq!(
-        vf_default_action(&provider, FileOperation::Read, "values/demo.value").await,
+        vf_default_action(&provider, FileOperation::Read, "global/values/demo.value").await,
         FileAction::Ask
     );
 
@@ -4089,7 +4201,7 @@ async fn virtual_files_read_approval_preview_safe_projection_without_read_credit
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&preview_version.0),
             "\"preview-bypass\"",
         )
@@ -4099,18 +4211,18 @@ async fn virtual_files_read_approval_preview_safe_projection_without_read_credit
     );
     assert!(!vf_overlay_has(harness, &["demo", "value"]));
 
-    let repeated = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+    let repeated = vf_preview(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect("unchanged epoch repeats preview");
     assert_eq!(repeated.version.as_ref(), Some(&preview_version));
     assert_eq!(repeated.content.text, preview.content.text);
 
     // Without any epoch advance, ordinary Read binds the exact previewed version.
-    let ordinary = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let ordinary = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(vf_token(&ordinary), preview_version);
     assert_eq!(ordinary.text, preview.content.text);
 
-    let defaulted = vf_preview(&provider, FileOperation::Read, "values/demo.defaulted")
+    let defaulted = vf_preview(&provider, FileOperation::Read, "global/values/demo.defaulted")
         .await
         .expect("released owner default is previewable");
     assert_eq!(defaulted.content.text, "\"built default\"");
@@ -4118,32 +4230,32 @@ async fn virtual_files_read_approval_preview_safe_projection_without_read_credit
 
     for intent in [FileOperation::Write, FileOperation::Edit] {
         assert!(
-            vf_preview(&provider, intent, "values/demo.value")
+            vf_preview(&provider, intent, "global/values/demo.value")
                 .await
                 .is_none(),
             "non-Read intent {intent:?} never previews"
         );
     }
     for path in [
-        "batch",
+        "global/batch",
         "groups/",
         "definitions/demo.value",
         "guides/demo.value",
         "schemas/demo.value",
-        "values/config_loader.path",
-        "values/config_loader.env_prefix",
-        "values/config_loader",
-        "values/demo..value",
-        "values/ demo.value",
-        "values/demo.value ",
-        "values/demo.group.secret",
-        "values/demo.group.credential",
-        "values/demo.secret_restart",
-        "values/demo.group",
-        "values/demo.optional",
-        "values/demo.unknown",
-        "values/demo.hidden",
-        "values/Demo.value",
+        "global/values/config_loader.path",
+        "global/values/config_loader.env_prefix",
+        "global/values/config_loader",
+        "global/values/demo..value",
+        "global/values/ demo.value",
+        "global/values/demo.value ",
+        "global/values/demo.group.secret",
+        "global/values/demo.group.credential",
+        "global/values/demo.secret_restart",
+        "global/values/demo.group",
+        "global/values/demo.optional",
+        "global/values/demo.unknown",
+        "global/values/demo.hidden",
+        "global/values/Demo.value",
     ] {
         let preview = vf_preview(&provider, FileOperation::Read, path).await;
         assert!(preview.is_none(), "route {path} must not preview values");
@@ -4156,32 +4268,32 @@ async fn virtual_files_read_approval_preview_stale_after_safe_or_unsafe_change()
     let harness = &vh.harness;
     let provider = vf_provider(&harness.scope);
 
-    let preview = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+    let preview = vf_preview(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect("initial preview");
     let preview_version = preview.version.clone().expect("preview version");
     assert_eq!(preview.content.text, "\"file value\"");
     assert!(
-        vf_preview(&provider, FileOperation::Read, "values/demo.group.secret")
+        vf_preview(&provider, FileOperation::Read, "global/values/demo.group.secret")
             .await
             .is_none(),
         "write-only value never previews"
     );
 
     let write_token = vf_token(
-        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+        &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.value").await,
     );
     vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.value",
+        "global/values/demo.value",
         vf_version(&write_token.0),
         "\"changed after preview\"",
     )
     .await
     .expect("accepted ordinary write advances epoch");
 
-    let after = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let after = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_eq!(after.text, "\"changed after preview\"");
     assert_ne!(
         vf_token(&after),
@@ -4191,32 +4303,32 @@ async fn virtual_files_read_approval_preview_stale_after_safe_or_unsafe_change()
 
     // A subsequent write-only change also advances the shared epoch, invalidating any prior
     // preview token while the write-only target itself remains non-previewable.
-    let before_secret = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+    let before_secret = vf_preview(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect("current ordinary value previews");
     let before_secret_version = before_secret.version.clone().expect("preview version");
     let secret_blind = vf_token(
-        &vf_read_ok(&provider, FileOperation::Write, "values/demo.group.secret").await,
+        &vf_read_ok(&provider, FileOperation::Write, "global/values/demo.group.secret").await,
     );
     vf_put(
         &provider,
         FileOperation::Write,
-        "values/demo.group.secret",
+        "global/values/demo.group.secret",
         vf_version(&secret_blind.0),
         "\"post-preview-secret\"",
     )
     .await
     .expect("write-only secret write is accepted");
     assert!(
-        vf_preview(&provider, FileOperation::Read, "values/demo.group.secret")
+        vf_preview(&provider, FileOperation::Read, "global/values/demo.group.secret")
             .await
             .is_none()
     );
-    let after_secret = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let after_secret = vf_read_ok(&provider, FileOperation::Read, "global/values/demo.value").await;
     assert_ne!(vf_token(&after_secret), before_secret_version);
     assert_eq!(after_secret.text, before_secret.content.text);
     vf_error_pair(
-        vf_read(&provider, FileOperation::Read, "values/demo.group.secret").await,
+        vf_read(&provider, FileOperation::Read, "global/values/demo.group.secret").await,
         VF_DIAG_WRITE_ONLY,
         &["post-preview-secret"],
     );
@@ -4228,22 +4340,22 @@ async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_reje
     let harness = &vh.harness;
     let provider = vf_provider(&harness.scope);
 
-    let initial = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+    let initial = vf_preview(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect("initial preview");
     let v1 = initial.version.clone().expect("preview V1");
 
     // Unchanged-token `read_approved` delegates to the safe read path for the same token.
     let unchanged = provider
-        .read_approved(FileOperation::Read, "values/demo.other", &v1)
+        .read_approved(FileOperation::Read, "global/values/demo.other", &v1)
         .await;
     vf_error_pair(unchanged, VF_DIAG_CONFLICT, &["file value"]);
-    let current_other = vf_preview(&provider, FileOperation::Read, "values/demo.other")
+    let current_other = vf_preview(&provider, FileOperation::Read, "global/values/demo.other")
         .await
         .expect("other value preview");
     let other_v = current_other.version.expect("other version");
     let other_ok = provider
-        .read_approved(FileOperation::Read, "values/demo.other", &other_v)
+        .read_approved(FileOperation::Read, "global/values/demo.other", &other_v)
         .await
         .expect("matching read_approved succeeds")
         .expect("known value present");
@@ -4257,7 +4369,7 @@ async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_reje
         .expect("unrelated edit advances accepted epoch");
 
     // Obtain V2 via preview only: ordinary Read would authorize the token for Edit CAS.
-    let current = vf_preview(&provider, FileOperation::Read, "values/demo.value")
+    let current = vf_preview(&provider, FileOperation::Read, "global/values/demo.value")
         .await
         .expect("current preview");
     let v2 = current.version.clone().expect("current V2");
@@ -4269,7 +4381,7 @@ async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_reje
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&v2.0),
             "\"edit-before-stale-v2\"",
         )
@@ -4279,7 +4391,7 @@ async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_reje
     );
 
     let stale = provider
-        .read_approved(FileOperation::Read, "values/demo.value", &v1)
+        .read_approved(FileOperation::Read, "global/values/demo.value", &v1)
         .await;
     vf_error_pair(
         stale,
@@ -4293,7 +4405,7 @@ async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_reje
         vf_put(
             &provider,
             FileOperation::Edit,
-            "values/demo.value",
+            "global/values/demo.value",
             vf_version(&v2.0),
             "\"edit-after-stale-v2\"",
         )
@@ -4308,21 +4420,784 @@ async fn virtual_files_read_approved_mismatch_preserves_v2_unauthorized_and_reje
 
     // Matching `read_approved` for unchanged V2 succeeds and binds the same version.
     let approved_v2 = provider
-        .read_approved(FileOperation::Read, "values/demo.value", &v2)
+        .read_approved(FileOperation::Read, "global/values/demo.value", &v2)
         .await
         .expect("unchanged V2 read_approved succeeds")
         .expect("V2 value present");
     assert_eq!(approved_v2.version, v2);
     assert_eq!(approved_v2.text, "\"file value\"");
-    assert!(approved_v2.feedback.is_none());
+    vf_assert_global_read_feedback(&approved_v2.feedback);
 
     // Non-values / non-Read paths use default ordinary-read delegation semantics.
     let write_preimage = provider
-        .read_approved(FileOperation::Write, "values/demo.value", &v1)
+        .read_approved(FileOperation::Write, "global/values/demo.value", &v1)
         .await
         .expect("Write preimage delegation")
         .expect("blind preimage present");
     assert_eq!(write_preimage.text, "");
 }
 
+fn vf_session_scope(scope: &Scope, directory: Option<std::path::PathBuf>) -> Scope {
+    let session_scope = scope.fork();
+    session_scope.set_local(
+        &rcode_protocol::keys::SESSION_META,
+        rcode_protocol::SessionMeta {
+            session_id: SessionId::new("vf-session"),
+            title: None,
+            directory,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        },
+    );
+    session_scope
+}
+
+#[tokio::test]
+async fn project_route_grammar_legacy_cutover_and_default_actions() {
+    let (_directory, vh) = vf_default_harness().await;
+    let provider = vf_provider(&vh.harness.scope);
+
+    for path in ["values", "values/", "values/demo.value", "batch"] {
+        for intent in [
+            FileOperation::Read,
+            FileOperation::Write,
+            FileOperation::Edit,
+        ] {
+            vf_error_pair(
+                vf_read(&provider, intent, path).await,
+                VF_DIAG_UNKNOWN_ROUTE,
+                &["values/demo", "project/shared"],
+            );
+            assert_eq!(
+                vf_default_action(&provider, intent, path).await,
+                FileAction::Ask,
+                "legacy route {path} intent {intent:?} defaults to Ask"
+            );
+        }
+    }
+    for path in [
+        "project/shared/values",
+        "project/shared/values/",
+        "project/local/values",
+        "project/local/values/",
+    ] {
+        for intent in [
+            FileOperation::Read,
+            FileOperation::Write,
+            FileOperation::Edit,
+        ] {
+            vf_error_pair(
+                vf_read(&provider, intent, path).await,
+                VF_DIAG_MISSING_KEY,
+                &["values/demo", "project/shared/values/demo"],
+            );
+        }
+    }
+    for path in [
+        "project/shared/values/demo..value",
+        "project/local/values/demo.'a.b'",
+        "project/shared/values/demo. value",
+        "project/local/values/demo.%76alue",
+        "project/shared/values/demo.value=1",
+    ] {
+        for intent in [
+            FileOperation::Read,
+            FileOperation::Write,
+            FileOperation::Edit,
+        ] {
+            vf_error_pair(
+                vf_read(&provider, intent, path).await,
+                VF_DIAG_CANONICAL,
+                &[],
+            );
+        }
+    }
+    for path in [
+        "project/shared/batch/",
+        "project/shared/Batch",
+        "Project/local/batch",
+    ] {
+        for intent in [
+            FileOperation::Read,
+            FileOperation::Write,
+            FileOperation::Edit,
+        ] {
+            vf_error_pair(
+                vf_read(&provider, intent, path).await,
+                VF_DIAG_UNKNOWN_ROUTE,
+                &[],
+            );
+        }
+    }
+    for path in [
+        "project/shared/values/demo.value",
+        "project/local/values/demo.\"a.b\"",
+        "project/shared/batch",
+        "project/local/batch",
+        "global/values/demo.value",
+        "global/batch",
+    ] {
+        for intent in [
+            FileOperation::Read,
+            FileOperation::Write,
+            FileOperation::Edit,
+        ] {
+            assert_eq!(
+                vf_default_action(&provider, intent, path).await,
+                FileAction::Ask,
+                "route {path} intent {intent:?} defaults to Ask"
+            );
+        }
+    }
+    let batch_preimage = vf_read_ok(&provider, FileOperation::Write, "global/batch").await;
+    assert_eq!(batch_preimage.text, "");
+    assert!(batch_preimage.feedback.is_none());
+    let watch = vf_read_ok(
+        &provider,
+        FileOperation::Read,
+        "global/values/config_loader.watch_enabled",
+    )
+    .await;
+    assert_eq!(watch.text, "false");
+}
+
+#[tokio::test]
+async fn project_routes_fail_closed_with_project_target_diagnostics() {
+    let (directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    assert!(
+        harness
+            .scope
+            .get_inherited(&rcode_protocol::keys::SESSION_META)
+            .expect("root scope metadata read")
+            .is_none(),
+        "root harness scope has no bound Session"
+    );
+    let session_scope = vf_session_scope(&harness.scope, Some(directory.path().to_path_buf()));
+    let session_provider = Arc::new(provider.as_ref().with_scope(&session_scope));
+    let cwd_text = directory.path().to_string_lossy().to_string();
+    let value_routes = [
+        "project/shared/values/demo.value",
+        "project/local/values/demo.value",
+    ];
+    for (active, active_scope) in [
+        (&provider, &harness.scope),
+        (&session_provider, &session_scope),
+    ] {
+        for path in value_routes {
+            for intent in [
+                FileOperation::Read,
+                FileOperation::Write,
+                FileOperation::Edit,
+            ] {
+                vf_error_pair(
+                    vf_read(active, intent, path).await,
+                    VF_DIAG_PROJECT_TARGET,
+                    &["demo.value", cwd_text.as_str()],
+                );
+            }
+            assert!(
+                active
+                    .read_approval_preview(&vf_request(FileOperation::Read, path))
+                    .await
+                    .is_none(),
+                "project preview fails closed without an active workspace"
+            );
+            for intent in [FileOperation::Write, FileOperation::Edit] {
+                vf_error_pair(
+                    active
+                        .provider
+                        .route(active_scope, &vf_request(intent, path))
+                        .await,
+                    VF_DIAG_PROJECT_TARGET,
+                    &["demo.value", cwd_text.as_str()],
+                );
+            }
+        }
+        for path in ["project/shared/batch", "project/local/batch"] {
+            let preimage = vf_read(active, FileOperation::Write, path).await;
+            vf_error_pair(preimage, VF_DIAG_PROJECT_TARGET, &["batch-sentinel", cwd_text.as_str()]);
+            vf_error_pair(
+                active
+                    .read_approved(FileOperation::Read, path, &VirtualFileVersion("missing".into()))
+                    .await,
+                VF_DIAG_PROJECT_TARGET,
+                &[],
+            );
+        }
+    }
+    let fake = VirtualFileExpected::Version(VirtualFileVersion("config-1".to_string()));
+    for active in [&provider, &session_provider] {
+        for path in value_routes {
+            vf_error_pair(
+                vf_put(
+                    active,
+                    FileOperation::Write,
+                    path,
+                    fake.clone(),
+                    "\"project-sentinel\"",
+                )
+                .await,
+                VF_DIAG_PROJECT_TARGET,
+                &["project-sentinel", cwd_text.as_str()],
+            );
+        }
+        for path in ["project/shared/batch", "project/local/batch"] {
+            vf_error_pair(
+                vf_put(
+                    active,
+                    FileOperation::Write,
+                    path,
+                    fake.clone(),
+                    "[demo]\nvalue = \"project-batch-sentinel\"\n",
+                )
+                .await,
+                VF_DIAG_PROJECT_TARGET,
+                &["project-batch-sentinel", cwd_text.as_str()],
+            );
+        }
+    }
+    assert_eq!(
+        VF_DIAG_FIELD_GLOBAL,
+        (
+            "config field is global only",
+            "Check the field scope at config://definitions/<key>.",
+        )
+    );
+    assert_eq!(
+        VF_DIAG_PERMISSION_MISSING,
+        (
+            "config project permission is missing",
+            "Ask the user to manage workspace permissions with /trust.",
+        )
+    );
+}
+
+#[tokio::test]
+async fn workspace_bound_session_global_routes_stay_globaltemp_only() {
+    let (directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let session_scope = vf_session_scope(&harness.scope, Some(directory.path().to_path_buf()));
+    let scoped = Arc::new(provider.as_ref().with_scope(&session_scope));
+    let initial_version = harness.scope.config().version();
+
+    let value = vf_read_ok(&scoped, FileOperation::Read, "global/values/demo.value").await;
+    assert_eq!(value.text, "\"file value\"");
+    vf_assert_global_read_feedback(&value.feedback);
+    let blind = vf_token(
+        &vf_read_ok(&scoped, FileOperation::Write, "global/values/demo.value").await,
+    );
+    let committed = vf_put(
+        &scoped,
+        FileOperation::Write,
+        "global/values/demo.value",
+        vf_version(&blind.0),
+        "\"global-sentinel\"",
+    )
+    .await
+    .expect("global values write from a workspace-bound Session stays GlobalTemp");
+    assert_eq!(committed.actual_text.as_deref(), Some("\"global-sentinel\""));
+    assert!(!committed.content_withheld);
+    assert_eq!(harness.scope.config().version(), initial_version + 1);
+    assert!(vf_overlay_has(harness, &["demo", "value"]));
+    let post_token = committed.version.clone().expect("post-acceptance token");
+    let after = vf_read_ok(&scoped, FileOperation::Read, "global/values/demo.value").await;
+    assert_eq!(after.text, "\"global-sentinel\"");
+    assert_eq!(after.version, post_token);
+    assert_eq!(after.version, vf_token(&after));
+    let batch = vf_read_ok(&scoped, FileOperation::Write, "global/batch").await;
+    assert_eq!(batch.text, "");
+    assert_ne!(batch.version, post_token);
+}
+
+struct VfMutableTrustGate {
+    snapshot: std::sync::Mutex<WorkspaceTrustSnapshot>,
+}
+
+impl VfMutableTrustGate {
+    fn new(snapshot: WorkspaceTrustSnapshot) -> Self {
+        Self {
+            snapshot: std::sync::Mutex::new(snapshot),
+        }
+    }
+
+    fn set(&self, snapshot: WorkspaceTrustSnapshot) {
+        *self.snapshot.lock().expect("trust gate lock") = snapshot;
+    }
+}
+
+impl WorkspaceTrustGate for VfMutableTrustGate {
+    fn snapshot(&self, _workspace: &std::path::Path) -> WorkspaceTrustSnapshot {
+        self.snapshot.lock().expect("trust gate lock").clone()
+    }
+
+    fn load<'a>(
+        &'a self,
+        _workspace: &'a std::path::Path,
+    ) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
+        let snapshot = self.snapshot.lock().expect("trust gate lock").clone();
+        Box::pin(async move { Ok(snapshot) })
+    }
+}
+
+fn vf_trust_snapshot(generation: u64, permissions: &[&str]) -> WorkspaceTrustSnapshot {
+    WorkspaceTrustSnapshot {
+        generation,
+        permission_version: 0,
+        permissions: permissions.iter().map(|permission| (*permission).to_string()).collect(),
+        revocation_generations: std::collections::BTreeMap::new(),
+        revocations_known: true,
+    }
+}
+
+#[tokio::test]
+async fn workspace_project_vfs_cutoff_staging_feedback_and_gates() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let gate = Arc::new(VfMutableTrustGate::new(vf_trust_snapshot(
+        1,
+        &["config.shared", "config.local"],
+    )));
+    let trust_service: Arc<dyn WorkspaceTrustGate> = gate.clone();
+    harness
+        .scope
+        .register_service::<dyn WorkspaceTrustGate>(trust_service)
+        .expect("register trust gate");
+    let reader = harness
+        .scope
+        .require_service::<dyn rcode_config_contract::SourcedConfigReader>()
+        .expect("reader service");
+    let root_version = harness.scope.config().version();
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+
+    let workspace_a = TempDir::new().expect("workspace a directory");
+    let cwd_a = std::fs::canonicalize(workspace_a.path()).expect("canonical workspace a");
+    let _lease_a = reader
+        .acquire_workspace(&cwd_a)
+        .await
+        .expect("workspace a active lease");
+    let subscription_a = reader
+        .subscribe_workspace(&cwd_a)
+        .expect("workspace a subscription");
+    let revision_before = subscription_a.current_revision();
+    let session_a = vf_session_scope(&harness.scope, Some(cwd_a.clone()));
+    let scoped_a = Arc::new(provider.as_ref().with_scope(&session_a));
+
+    let shared_initial =
+        vf_read_ok(&scoped_a, FileOperation::Read, "project/shared/values/demo.value").await;
+    assert_eq!(shared_initial.text, "\"file value\"");
+    let shared_initial_feedback = shared_initial.feedback.as_ref().expect("project read feedback");
+    assert!(shared_initial_feedback.message.is_none());
+    assert!(shared_initial_feedback.warnings.is_empty());
+    assert!(shared_initial_feedback.suggestions.is_empty());
+    let shared_initial_data = shared_initial_feedback.data.as_ref().expect("read data");
+    assert_eq!(shared_initial_data["target"], json!("project_shared"));
+    assert_eq!(shared_initial_data["effective_origin"], json!("global"));
+
+    let blind_local = vf_token(
+        &vf_read_ok(&scoped_a, FileOperation::Write, "project/local/values/demo.value").await,
+    );
+    let committed_local = vf_put(
+        &scoped_a,
+        FileOperation::Write,
+        "project/local/values/demo.value",
+        vf_version(&blind_local.0),
+        "\"local-sentinel\"",
+    )
+    .await
+    .expect("project local VFS stage succeeds");
+    assert_eq!(committed_local.actual_text.as_deref(), Some("\"local-sentinel\""));
+    assert!(!committed_local.content_withheld);
+    let local_commit_feedback = committed_local.feedback.as_ref().expect("project commit feedback");
+    let local_commit_data = local_commit_feedback.data.as_ref().expect("commit data");
+    assert_eq!(local_commit_data["status"], json!("accepted"));
+    assert_eq!(local_commit_data["target"], json!("project_local"));
+    assert_eq!(local_commit_data["revision"], json!(revision_before + 1));
+    let first_revision = local_commit_data["revision"]
+        .as_u64()
+        .expect("committed workspace revision");
+    assert_eq!(local_commit_data["value"], json!("\"local-sentinel\""));
+    assert_eq!(local_commit_data["effective_origin"], json!("workspace"));
+    assert!(local_commit_data.get("pending").is_none());
+    assert_ne!(local_commit_data.get("shadowed_by_higher"), Some(&json!(true)));
+    assert_eq!(harness.scope.config().version(), root_version);
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+
+    let local_token = committed_local.version.clone().expect("project post token");
+    let local_read =
+        vf_read_ok(&scoped_a, FileOperation::Read, "project/local/values/demo.value").await;
+    assert_eq!(local_read.text, "\"local-sentinel\"");
+    assert_eq!(local_read.version, local_token);
+    let local_read_feedback = local_read.feedback.as_ref().expect("local read feedback");
+    assert!(local_read_feedback.message.is_none());
+    let local_read_data = local_read_feedback.data.as_ref().expect("local read data");
+    assert_eq!(local_read_data["target"], json!("project_local"));
+    assert_eq!(local_read_data["effective_origin"], json!("workspace"));
+    assert!(local_read_data.get("pending").is_none());
+
+    let shared_shadowed =
+        vf_read_ok(&scoped_a, FileOperation::Read, "project/shared/values/demo.value").await;
+    assert_eq!(shared_shadowed.text, "\"file value\"");
+    let shared_shadowed_data = shared_shadowed
+        .feedback
+        .as_ref()
+        .and_then(|feedback| feedback.data.as_ref())
+        .expect("shared read data");
+    assert_eq!(shared_shadowed_data["target"], json!("project_shared"));
+    assert_eq!(shared_shadowed_data["shadowed_by_higher"], json!(true));
+    assert_eq!(shared_shadowed_data["effective_origin"], json!("global"));
+
+    let edited_local = vf_put(
+        &scoped_a,
+        FileOperation::Edit,
+        "project/local/values/demo.value",
+        vf_version(&local_token.0),
+        "\"local-edited\"",
+    )
+    .await
+    .expect("project local readable Edit succeeds");
+    assert_eq!(edited_local.actual_text.as_deref(), Some("\"local-edited\""));
+    let edited_data = edited_local
+        .feedback
+        .as_ref()
+        .and_then(|feedback| feedback.data.as_ref())
+        .expect("edit data");
+    assert!(
+        edited_data["revision"]
+            .as_u64()
+            .is_some_and(|revision| revision > first_revision),
+        "accepted project Edit advances the workspace revision"
+    );
+    assert_eq!(harness.scope.config().version(), root_version);
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+
+    gate.set(vf_trust_snapshot(2, &["config.shared"]));
+    let workspace_b = TempDir::new().expect("workspace b directory");
+    let cwd_b = std::fs::canonicalize(workspace_b.path()).expect("canonical workspace b");
+    let _lease_b = reader
+        .acquire_workspace(&cwd_b)
+        .await
+        .expect("workspace b active lease");
+    let session_b = vf_session_scope(&harness.scope, Some(cwd_b.clone()));
+    let scoped_b = Arc::new(provider.as_ref().with_scope(&session_b));
+
+    let blind_b_local = vf_token(
+        &vf_read_ok(&scoped_b, FileOperation::Write, "project/local/values/demo.value").await,
+    );
+    vf_error_pair(
+        vf_put(
+            &scoped_b,
+            FileOperation::Write,
+            "project/local/values/demo.value",
+            vf_version(&blind_b_local.0),
+            "\"limited-local-sentinel\"",
+        )
+        .await,
+        VF_DIAG_PERMISSION_MISSING,
+        &["limited-local-sentinel"],
+    );
+    let blind_b_other = vf_token(
+        &vf_read_ok(&scoped_b, FileOperation::Write, "project/shared/values/demo.other").await,
+    );
+    vf_error_pair(
+        vf_put(
+            &scoped_b,
+            FileOperation::Write,
+            "project/shared/values/demo.other",
+            vf_version(&blind_b_other.0),
+            "\"global-scope-sentinel\"",
+        )
+        .await,
+        VF_DIAG_FIELD_GLOBAL,
+        &["global-scope-sentinel"],
+    );
+    let blind_b_shared = vf_token(
+        &vf_read_ok(&scoped_b, FileOperation::Write, "project/shared/values/demo.value").await,
+    );
+    let committed_b = vf_put(
+        &scoped_b,
+        FileOperation::Write,
+        "project/shared/values/demo.value",
+        vf_version(&blind_b_shared.0),
+        "\"limited-shared\"",
+    )
+    .await
+    .expect("project shared stage with config.shared grant succeeds");
+    assert_eq!(committed_b.actual_text.as_deref(), Some("\"limited-shared\""));
+    assert_eq!(harness.scope.config().version(), root_version);
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+
+    let workspace_c = TempDir::new().expect("workspace c directory");
+    let cwd_c = std::fs::canonicalize(workspace_c.path()).expect("canonical workspace c");
+    let _lease_c = reader
+        .acquire_workspace(&cwd_c)
+        .await
+        .expect("workspace c active lease");
+    let session_c = vf_session_scope(&harness.scope, Some(cwd_c.clone()));
+    let scoped_c = Arc::new(provider.as_ref().with_scope(&session_c));
+    let token_b = vf_token(
+        &vf_read_ok(&scoped_b, FileOperation::Write, "project/shared/values/demo.value").await,
+    );
+    let token_c = vf_token(
+        &vf_read_ok(&scoped_c, FileOperation::Write, "project/shared/values/demo.value").await,
+    );
+    assert_ne!(token_b, token_c, "project tokens are bound to the target workspace");
+    vf_error_pair(
+        vf_put(
+            &scoped_b,
+            FileOperation::Write,
+            "project/shared/values/demo.value",
+            vf_version(&token_c.0),
+            "\"cross-workspace-sentinel\"",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["cross-workspace-sentinel"],
+    );
+}
+
 // === END ===
+
+#[tokio::test]
+async fn gate3_project_vfs_rejects_closed_session_scope_despite_live_sibling_lease() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let gate = Arc::new(VfMutableTrustGate::new(vf_trust_snapshot(
+        1,
+        &["config.shared", "config.local"],
+    )));
+    let trust_service: Arc<dyn WorkspaceTrustGate> = gate;
+    harness
+        .scope
+        .register_service::<dyn WorkspaceTrustGate>(trust_service)
+        .expect("register trust gate");
+    let reader = harness
+        .scope
+        .require_service::<dyn rcode_config_contract::SourcedConfigReader>()
+        .expect("reader service");
+    let workspace = TempDir::new().expect("workspace directory");
+    let cwd = std::fs::canonicalize(workspace.path()).expect("canonical workspace");
+    let _lease_s1 = reader
+        .acquire_workspace(&cwd)
+        .await
+        .expect("first workspace lease");
+    let _lease_s2 = reader
+        .acquire_workspace(&cwd)
+        .await
+        .expect("second workspace lease for sibling session");
+
+    let session_s1 = vf_session_scope(&harness.scope, Some(cwd.clone()));
+    let session_s2 = vf_session_scope(&harness.scope, Some(cwd.clone()));
+    let scoped_s1 = Arc::new(provider.as_ref().with_scope(&session_s1));
+    let scoped_s2 = Arc::new(provider.as_ref().with_scope(&session_s2));
+
+    let s1_edit = vf_read_ok(
+        &scoped_s1,
+        FileOperation::Edit,
+        "project/local/values/demo.value",
+    )
+    .await;
+    let s1_edit_token = vf_token(&s1_edit);
+
+    // Session runtime close cancels the exact Session Scope while sibling leases and the
+    // retained Scope handle (still carrying SESSION_META.directory) survive.
+    session_s1.cancel();
+    let s2_live = vf_read_ok(
+        &scoped_s2,
+        FileOperation::Read,
+        "project/local/values/demo.value",
+    )
+    .await;
+    assert_eq!(s2_live.text, "\"file value\"");
+
+    let request = vf_request(FileOperation::Write, "project/local/values/demo.value");
+    vf_error_pair(
+        scoped_s1.provider.route(&session_s1, &request).await,
+        VF_DIAG_PROJECT_TARGET,
+        &["file value"],
+    );
+    for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
+        vf_error_pair(
+            vf_read(&scoped_s1, intent, "project/local/values/demo.value").await,
+            VF_DIAG_PROJECT_TARGET,
+            &["file value"],
+        );
+        vf_error_pair(
+            vf_read(&scoped_s1, intent, "project/local/batch").await,
+            VF_DIAG_PROJECT_TARGET,
+            &[],
+        );
+    }
+    vf_error_pair(
+        vf_put(
+            &scoped_s1,
+            FileOperation::Edit,
+            "project/local/values/demo.value",
+            vf_version(&s1_edit_token.0),
+            "\"closed-session-sentinel\"",
+        )
+        .await,
+        VF_DIAG_PROJECT_TARGET,
+        &["closed-session-sentinel"],
+    );
+    assert!(scoped_s1
+        .read_approval_preview(&vf_request(
+            FileOperation::Read,
+            "project/local/values/demo.value",
+        ))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn gate3_project_vfs_rejection_preserves_token_and_new_publication_invalidates() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let gate = Arc::new(VfMutableTrustGate::new(vf_trust_snapshot(
+        1,
+        &["config.shared", "config.local"],
+    )));
+    let trust_service: Arc<dyn WorkspaceTrustGate> = gate;
+    harness
+        .scope
+        .register_service::<dyn WorkspaceTrustGate>(trust_service)
+        .expect("register trust gate");
+    let reader = harness
+        .scope
+        .require_service::<dyn rcode_config_contract::SourcedConfigReader>()
+        .expect("reader service");
+    let workspace = TempDir::new().expect("workspace directory");
+    let cwd = std::fs::canonicalize(workspace.path()).expect("canonical workspace");
+    let _lease = reader
+        .acquire_workspace(&cwd)
+        .await
+        .expect("workspace lease");
+    let subscription = reader
+        .subscribe_workspace(&cwd)
+        .expect("workspace subscription");
+    let session = vf_session_scope(&harness.scope, Some(cwd.clone()));
+    let scoped = Arc::new(provider.as_ref().with_scope(&session));
+
+    harness
+        .scope
+        .hooks()
+        .register(
+            &HOOK_CONFIG_VALIDATE,
+            5,
+            |_scope, payload: &mut ConfigValidationPayload| {
+                let reject = payload
+                    .candidate
+                    .raw_section("demo")
+                    .and_then(|section| section.get("value"))
+                    .and_then(Value::as_str)
+                    == Some("gate3-rejected");
+                Box::pin(async move {
+                    if reject {
+                        payload.rejection_reason = Some(ConfigDiagnostic::new(
+                            "gate3_test",
+                            "value",
+                            "rejected",
+                            "choose another value",
+                        ));
+                        Ok(HookOutcome::ShortCircuit)
+                    } else {
+                        Ok(HookOutcome::Continue)
+                    }
+                })
+            },
+        )
+        .expect("register project validator");
+
+    let edit_before = vf_read_ok(
+        &scoped,
+        FileOperation::Edit,
+        "project/local/values/demo.value",
+    )
+    .await;
+    let token_before = vf_token(&edit_before);
+    let revision_before = subscription.current_revision();
+    vf_error_pair(
+        vf_put(
+            &scoped,
+            FileOperation::Edit,
+            "project/local/values/demo.value",
+            vf_version(&token_before.0),
+            "\"gate3-rejected\"",
+        )
+        .await,
+        VF_DIAG_REJECTED,
+        &["gate3-rejected", "choose another value"],
+    );
+    assert_eq!(
+        subscription.current_revision(),
+        revision_before,
+        "rejected VFS validation publishes no workspace revision"
+    );
+    // Prior valid Edit token still passes CAS and commits after validation rejection.
+    let accepted = vf_put(
+        &scoped,
+        FileOperation::Edit,
+        "project/local/values/demo.value",
+        vf_version(&token_before.0),
+        "\"gate3-accepted\"",
+    )
+    .await
+    .expect("prior Edit token survives rejected validation");
+    assert_eq!(accepted.actual_text.as_deref(), Some("\"gate3-accepted\""));
+    let accepted_token = accepted.version.expect("post-acceptance token");
+    let revision_after_accept = subscription.current_revision();
+    assert!(revision_after_accept > revision_before);
+
+    // A newer accepted publication on the same workspace invalidates the older Edit token.
+    let blind_other = vf_token(
+        &vf_read_ok(
+            &scoped,
+            FileOperation::Write,
+            "project/local/values/demo.value",
+        )
+        .await,
+    );
+    let newer = vf_put(
+        &scoped,
+        FileOperation::Write,
+        "project/local/values/demo.value",
+        vf_version(&blind_other.0),
+        "\"newer-publication\"",
+    )
+    .await
+    .expect("newer publication succeeds");
+    assert_eq!(newer.actual_text.as_deref(), Some("\"newer-publication\""));
+    let revision_after_newer = subscription.current_revision();
+    assert!(revision_after_newer > revision_after_accept);
+    vf_error_pair(
+        vf_put(
+            &scoped,
+            FileOperation::Edit,
+            "project/local/values/demo.value",
+            vf_version(&accepted_token.0),
+            "\"stale-edit-sentinel\"",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["stale-edit-sentinel"],
+    );
+    assert_eq!(
+        subscription.current_revision(),
+        revision_after_newer,
+        "stale token CAS failure performs zero publication"
+    );
+    let after = vf_read_ok(
+        &scoped,
+        FileOperation::Read,
+        "project/local/values/demo.value",
+    )
+    .await;
+    assert_eq!(after.text, "\"newer-publication\"");
+}

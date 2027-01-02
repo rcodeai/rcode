@@ -264,6 +264,13 @@ fn assert_selected_item_row(surface: &TuiSurface<TestBackend>, token: &str) {
     assert!(cell.modifier.contains(Modifier::BOLD));
 }
 
+fn merged_block_lines(surface: &TuiSurface<TestBackend>) -> Vec<TuiLine> {
+    surface
+        .model
+        .merged_display_lines()
+        .unwrap_or_else(|| surface.model.lines.clone())
+}
+
 fn notification_transcript_rows(surface: &TuiSurface<TestBackend>, width: usize) -> Vec<String> {
     surface
         .model
@@ -1538,8 +1545,10 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
     assert_eq!(
         surface
             .model
-            .lines
+            .global_notices
+            .entries
             .iter()
+            .flat_map(|entry| entry.lines.iter())
             .filter(|line| line.text == receipt)
             .count(),
         2
@@ -1641,22 +1650,25 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
     }
     let operation_lines = surface
         .model
-        .lines
+        .global_notices
+        .entries
         .iter()
+        .flat_map(|entry| entry.lines.iter())
         .filter(|line| line.text.contains("config reload"))
         .collect::<Vec<_>>();
     assert_eq!(operation_lines.len(), 3);
     assert!(operation_lines
         .iter()
         .all(|line| line.notification_kind == Some("config.reload")));
+    assert!(surface.model.lines.iter().all(|line| !line.text.contains("config reload")));
     assert_eq!(surface.model.reading, reading);
     assert_eq!(draw_rows(&mut surface), manually_read);
 
     surface.model.focus_session(Some(&parked));
     let parked_screen = rendered(&draw_rows(&mut surface));
-    assert!(!parked_screen.contains("[you · tui] config reloaded: v1 -> v2"));
-    assert!(!parked_screen.contains("[rpc #2] config reloaded: v2 -> v3"));
-    assert!(!parked_screen.contains("[file watcher] config reload failed"));
+    assert!(parked_screen.contains("[you · tui] config reloaded: v1 -> v2"));
+    assert!(parked_screen.contains("[rpc #2] config reloaded: v2 -> v3"));
+    assert!(parked_screen.contains("[file watcher] config reload failed"));
     surface.model.focus_session(Some(&focused));
     assert_eq!(surface.model.reading, reading);
     assert_eq!(draw_rows(&mut surface), manually_read);
@@ -1683,12 +1695,24 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
         "[rpc #2] config reloaded: v2 -> v3",
         "[file watcher] config reload failed",
     ] {
-        assert!(surface.model.lines.iter().any(|line| line.text == notice));
+        assert!(surface
+            .model
+            .global_notices
+            .entries
+            .iter()
+            .flat_map(|entry| entry.lines.iter())
+            .any(|line| line.text == notice));
     }
-    assert!(surface.model.lines.iter().any(|line| {
-        line.text == "[file watcher] config reload failed"
-            && line.kind.style().fg == Some(Color::Red)
-    }));
+    assert!(surface
+        .model
+        .global_notices
+        .entries
+        .iter()
+        .flat_map(|entry| entry.lines.iter())
+        .any(|line| {
+            line.text == "[file watcher] config reload failed"
+                && line.kind.style().fg == Some(Color::Red)
+        }));
 }
 
 fn click_event() -> Event {
@@ -2197,9 +2221,11 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
         vec!["BEFORE-NOTIFICATION", "AFTER-NOTIFICATION"],
         "filtering removes the notification and its generated spacer"
     );
-    assert!(surface.model.lines.iter().any(|line| {
-        line.text == "HIDDEN-TRANSCRIPT-NOTIFICATION"
-            && line.notification_kind == Some("config.reload")
+    assert!(surface.model.global_notices.entries.iter().any(|entry| {
+        entry.lines.iter().any(|line| {
+            line.text == "HIDDEN-TRANSCRIPT-NOTIFICATION"
+                && line.notification_kind == Some("config.reload")
+        })
     }));
 
     let transcript_screen = rendered(&draw_rows(&mut surface));
@@ -2419,9 +2445,7 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
     )
     .await;
 
-    let retained_before = surface
-        .model
-        .lines
+    let retained_before = merged_block_lines(&surface)
         .iter()
         .filter(|line| line.block.is_some())
         .map(|line| line.text.clone())
@@ -2518,18 +2542,14 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
             expected,
             "unexpected projection for {grouping:?}"
         );
-        let retained_after = surface
-            .model
-            .lines
+        let retained_after = merged_block_lines(&surface)
             .iter()
             .filter(|line| line.block.is_some())
             .map(|line| line.text.clone())
             .collect::<Vec<_>>();
         assert_eq!(retained_after, retained_before);
         assert!(
-            surface
-                .model
-                .lines
+            merged_block_lines(&surface)
                 .iter()
                 .any(|line| line.text == "H-HIDDEN-GLOBAL"),
             "filtering hides projection without deleting the retained notification"
@@ -2625,9 +2645,7 @@ async fn repeated_operation_notices_fold_with_gray_counts_and_preserve_styles() 
     assert_eq!(first_render, second_render, "receipt times are stable on redraw");
     assert!(rendered(&second_render).contains(&format!("{}[you · tui] MODEL-BODY (2x)", receipt_prefix(2))));
 
-    let retained = surface
-        .model
-        .lines
+    let retained = merged_block_lines(&surface)
         .iter()
         .filter(|line| line.block.is_some())
         .map(|line| line.text.clone())
@@ -2643,9 +2661,7 @@ async fn repeated_operation_notices_fold_with_gray_counts_and_preserve_styles() 
         ]
     );
     assert_eq!(
-        surface
-            .model
-            .lines
+        merged_block_lines(&surface)
             .iter()
             .filter(|line| line.operation.is_some())
             .count(),
@@ -2686,14 +2702,13 @@ async fn operation_folding_survives_hidden_members_with_grouping_none() {
     let filtered = notification_transcript_rows(&surface, 80);
     assert!(!rendered(&filtered).contains(&receipt_prefix(4)));
     assert!(!rendered(&filtered).contains(&receipt_prefix(1)));
+    let retained = merged_block_lines(&surface)
+        .iter()
+        .filter(|line| line.block.is_some())
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>();
     assert_eq!(
-        surface
-            .model
-            .lines
-            .iter()
-            .filter(|line| line.block.is_some())
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>(),
+        retained,
         vec![
             "[you · tui] REPEATED-FILTERED",
             "[you · tui] HIDDEN-MIDDLE",
@@ -2716,9 +2731,7 @@ async fn operation_folding_survives_hidden_members_with_grouping_none() {
         ]
     );
     assert_eq!(
-        surface
-            .model
-            .lines
+        merged_block_lines(&surface)
             .iter()
             .filter(|line| line.block.is_some())
             .count(),
@@ -2904,15 +2917,13 @@ async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
     assert!(texts.iter().all(|text| text.chars().count() <= 12));
     assert!(texts.iter().all(|text| !text.contains(&receipt_prefix(1))));
 
-    let retained = surface
-        .model
-        .lines
-        .iter()
+    let retained = merged_block_lines(&surface)
+        .into_iter()
         .filter(|line| line.operation.is_some())
         .collect::<Vec<_>>();
     assert_eq!(retained.len(), 2);
     let displayed_block = retained[0].block.expect("first folded member block");
-    let folded = retained[1];
+    let folded = &retained[1];
     surface.model.reading = transcript_reading::TranscriptReading::Manual(
         transcript_reading::TranscriptAnchor {
             block: folded.block.expect("folded member block"),
@@ -3054,12 +3065,10 @@ async fn intervening_normal_notices_and_errors_fold_at_first_position_with_lates
     assert!(rendered(&second_render)
         .contains(&format!("{}[you · tui] ALPHA (2x)", receipt_prefix(3))));
 
-    let retained = surface
-        .model
-        .lines
+    let retained = merged_block_lines(&surface)
         .iter()
         .filter(|line| line.block.is_some())
-        .map(|line| line.text.as_str())
+        .map(|line| line.text.clone())
         .collect::<Vec<_>>();
     assert_eq!(
         retained,
@@ -3136,9 +3145,7 @@ async fn hidden_members_do_not_split_or_donate_times_and_visible_content_splits_
         "visible non-notification content starts a fresh fold region"
     );
     assert_eq!(
-        surface
-            .model
-            .lines
+        merged_block_lines(&surface)
             .iter()
             .filter(|line| line.operation.is_some())
             .count(),
@@ -3238,18 +3245,14 @@ async fn merge_notifications_hot_toggles_expand_and_fold_independently_of_groupi
         "grouping toggles leave an already folded region unchanged"
     );
 
-    let retained = surface
-        .model
-        .lines
+    let retained = merged_block_lines(&surface)
         .iter()
         .filter(|line| line.block.is_some())
-        .map(|line| line.text.as_str())
+        .map(|line| line.text.clone())
         .collect::<Vec<_>>();
     assert_eq!(retained, vec!["[you · tui] REPEAT", "[you · tui] REPEAT"]);
     assert_eq!(
-        surface
-            .model
-            .lines
+        merged_block_lines(&surface)
             .iter()
             .filter(|line| line.operation.is_some())
             .count(),
@@ -3338,15 +3341,13 @@ async fn merge_notifications_hot_toggle_preserves_manual_transcript_anchor() {
         .set_config(&disabled, &SharedFrontendTemplates::default(), false);
     let _ = draw_rows(&mut surface);
     let (displayed_block, member_anchor) = {
-        let retained = surface
-            .model
-            .lines
-            .iter()
+        let retained = merged_block_lines(&surface)
+            .into_iter()
             .filter(|line| line.operation.is_some())
             .collect::<Vec<_>>();
         assert_eq!(retained.len(), 2);
         let displayed_block = retained[0].block.expect("first folded member block");
-        let folded = retained[1];
+        let folded = &retained[1];
         (
             displayed_block,
             transcript_reading::TranscriptAnchor {
@@ -3486,16 +3487,17 @@ async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
         .expect("writes transcript rows below notification");
     let _ = draw_rows(&mut surface);
 
-    let notice = surface
-        .model
-        .lines
-        .iter()
-        .find(|line| line.text == "TOP-ANCHOR-NOTIFICATION")
-        .expect("retains the top notification");
-    let requested = transcript_reading::TranscriptAnchor {
-        block: notice.block.expect("notification has a transcript block"),
-        source_line: notice.source_line,
-        visual_row: 0,
+    let requested = {
+        let merged = merged_block_lines(&surface);
+        let notice = merged
+            .iter()
+            .find(|line| line.text == "TOP-ANCHOR-NOTIFICATION")
+            .expect("retains the top notification");
+        transcript_reading::TranscriptAnchor {
+            block: notice.block.expect("notification has a transcript block"),
+            source_line: notice.source_line,
+            visual_row: 0,
+        }
     };
     let layout_80 = transcript_reading::TranscriptLayout::from_surface_width(80);
     let (_, _, _, target_index, _) = surface.model.transcript_visual_projection(

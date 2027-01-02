@@ -1888,17 +1888,17 @@ mod tests {
             json!({
                 "virtual_files": [
                     {
-                        "path": "config://values/tool_runtime.*",
+                        "path": "config://global/values/tool_runtime.*",
                         "operation": "write",
                         "action": "allow"
                     },
                     { "path": "config://*", "action": "deny" },
                     {
-                        "path": "config://values/tool_runtime.\\*",
+                        "path": "config://global/values/tool_runtime.\\*",
                         "operation": "edit",
                         "action": "ask"
                     },
-                    { "path": "config://values/*/key", "action": "allow" }
+                    { "path": "config://global/values/*/key", "action": "allow" }
                 ]
             }),
             None,
@@ -1907,7 +1907,7 @@ mod tests {
         assert_eq!(configuration.virtual_files.len(), 4);
         assert_eq!(
             configuration.virtual_files[0].path,
-            "config://values/tool_runtime.*"
+            "config://global/values/tool_runtime.*"
         );
         assert_eq!(
             configuration.virtual_files[0].operation,
@@ -1919,7 +1919,7 @@ mod tests {
         assert_eq!(configuration.virtual_files[1].action, FileAction::Deny);
         assert_eq!(
             configuration.virtual_files[2].path,
-            "config://values/tool_runtime.\\*"
+            "config://global/values/tool_runtime.\\*"
         );
         assert_eq!(
             configuration.virtual_files[2].operation,
@@ -1928,7 +1928,7 @@ mod tests {
         assert_eq!(configuration.virtual_files[2].action, FileAction::Ask);
         assert_eq!(
             configuration.virtual_files[3].path,
-            "config://values/*/key"
+            "config://global/values/*/key"
         );
         assert_eq!(configuration.virtual_files[3].operation, None);
         assert_eq!(configuration.virtual_files[3].action, FileAction::Allow);

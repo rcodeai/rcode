@@ -27,6 +27,7 @@ mod overrides;
 mod runtime;
 mod lower;
 mod virtual_files;
+pub(crate) mod workspace;
 
 #[cfg(test)]
 mod tests;
@@ -259,6 +260,19 @@ impl Environment for ProcessEnvironment {
 #[async_trait]
 trait CommandRunner: Send + Sync {
     async fn run(&self, command: &str) -> CoreResult<String>;
+
+    /// Runs `command` only if `cutoff` still permits the child-process handoff (`CFG-API-13`).
+    /// Real process spawners override this to evaluate `cutoff` immediately before `.spawn()`.
+    async fn run_with_cutoff(
+        &self,
+        command: &str,
+        cutoff: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CoreResult<String> {
+        if !cutoff() {
+            return Err(command_cache::command_cutoff_error());
+        }
+        self.run(command).await
+    }
 }
 
 struct ShellCommandRunner;
@@ -266,6 +280,14 @@ struct ShellCommandRunner;
 #[async_trait]
 impl CommandRunner for ShellCommandRunner {
     async fn run(&self, command: &str) -> CoreResult<String> {
+        self.run_with_cutoff(command, &|| true).await
+    }
+
+    async fn run_with_cutoff(
+        &self,
+        command: &str,
+        cutoff: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CoreResult<String> {
         if command.trim().is_empty() {
             return Err(CoreError::Config(
                 "shell command must not be empty; provide a non-empty shell command"
@@ -283,11 +305,17 @@ impl CommandRunner for ShellCommandRunner {
         #[cfg(not(windows))]
         process.arg("-c").arg(command);
 
-        let child = process
+        process
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+
+        if !cutoff() {
+            return Err(command_cache::command_cutoff_error());
+        }
+
+        let child = process
             .spawn()
             .map_err(|_| {
                 CoreError::Config(
@@ -405,6 +433,9 @@ struct LoaderState {
     virtual_files: virtual_files::VirtualFileTokenCache,
     /// Retained built-in configuration skill source token (`CFG-API-12`).
     config_skill: Option<config_skill::RegisteredSkillSource>,
+    /// Isolated per-workspace projections, leases, watchers, and project `Temp` buckets
+    /// (`CFG-API-13`, `CQC-API-05`).
+    workspace: workspace::WorkspaceManager,
 }
 
 #[cfg(test)]
@@ -874,6 +905,7 @@ impl LoaderCore {
                 debounce_deadline: None,
                 virtual_files: virtual_files::VirtualFileTokenCache::default(),
                 config_skill: None,
+                workspace: workspace::WorkspaceManager::default(),
             })),
             reload_idle: Arc::new(Notify::new()),
             ingress,
@@ -1007,15 +1039,19 @@ impl LoaderCore {
     /// Programmatic `ConfigReloader::reload_now()` admission stays open until
     /// [`Self::drain_observers`] seals it.
     fn stop_external_ingress(&self) {
-        {
+        let workspace = {
             let mut state = lock(&self.state);
             state.external_ingress_closed = true;
             state.debounce_deadline = None;
             let watcher = state.watcher.take();
+            let workspace = state.workspace.clone();
             drop(state);
             drop(watcher);
-        }
+            workspace
+        };
         self.mark_debounce_scheduled(false);
+        let handles = workspace.retire_all_and_seal();
+        workspace.push_retired_handles(handles);
         // Wake the run loop so it drops the signal receiver promptly even when it is otherwise
         // idle; the latch (not this notification) is what refuses external reloads.
         self.ingress.send_replace(true);
@@ -1027,7 +1063,19 @@ impl LoaderCore {
     /// The seal is linearized with [`Self::admit_programmatic_reload`] under the state lock,
     /// and the external latch already prevents new watcher/SIGHUP/debounce admissions.
     async fn drain_observers(&self) {
-        lock(&self.state).reload_gate_closed = true;
+        let workspace = {
+            let mut state = lock(&self.state);
+            state.reload_gate_closed = true;
+            state.workspace.clone()
+        };
+        let handles = workspace.retire_all_and_seal();
+        workspace.push_retired_handles(handles);
+        workspace.drain_retired_tasks().await;
+        // Wait for any in-flight workspace source transaction to settle before draining
+        // read-only observers; sealed rebuilds publish no partial state.
+        let transaction = Arc::clone(&self.transaction).lock_owned().await;
+        drop(transaction);
+        workspace.drain_retired_tasks().await;
         loop {
             let idle = self.reload_idle.notified();
             tokio::pin!(idle);
@@ -1591,6 +1639,7 @@ impl LoaderCore {
         if let Some(settings) = settings {
             state.settings = settings;
         }
+        state.workspace.mark_root_dirty();
     }
     async fn propose_resolved_candidate(
         &self,
@@ -1990,17 +2039,20 @@ impl LoaderCore {
     /// failed initialization, breaking service/scope reference cycles once reloads are no
     /// longer meaningful.
     fn shutdown_cleanup(&self) {
-        let (watcher, scope, config_skill) = {
+        let (watcher, scope, config_skill, workspace) = {
             let mut state = lock(&self.state);
             (
                 state.watcher.take(),
                 state.scope.take(),
                 state.config_skill.take(),
+                state.workspace.clone(),
             )
         };
         if let Some(config_skill) = config_skill {
             config_skill.unregister();
         }
+        let handles = workspace.retire_all_and_seal();
+        workspace.push_retired_handles(handles);
         drop(watcher);
         drop(scope);
     }
@@ -2410,6 +2462,18 @@ impl Extension for ConfigLoaderExtension {
                 core: Arc::clone(&self.core),
             });
         if let Err(error) = scope.register_service::<dyn OperationReloader>(operation_service) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+
+        // CQC-API-05, CFG-API-13: start the per-workspace manager runtime and register the
+        // single root `SourcedConfigReader` service (absent without Loader).
+        workspace::start_workspace_runtime(&self.core, scope);
+        let sourced_reader: Arc<dyn rcode_config_contract::SourcedConfigReader> =
+            Arc::new(workspace::WorkspaceReaderService::new(&self.core));
+        if let Err(error) =
+            scope.register_service::<dyn rcode_config_contract::SourcedConfigReader>(sourced_reader)
+        {
             self.core.shutdown_cleanup();
             return Err(error);
         }

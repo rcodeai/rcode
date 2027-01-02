@@ -39,6 +39,7 @@ mod status;
 mod tool_presentation;
 mod tools;
 mod virtual_files;
+mod workspace_scope;
 
 pub mod keys;
 
@@ -71,3 +72,4 @@ pub use status::*;
 pub use tool_presentation::*;
 pub use tools::*;
 pub use virtual_files::*;
+pub use workspace_scope::*;

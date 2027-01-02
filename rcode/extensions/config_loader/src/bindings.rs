@@ -71,7 +71,7 @@ This setting is restart-required. A reload may report a different selector path 
 running process keeps reading and watching the active file until restart. A selected TOML file must not \
 contain a `config_loader.path` key, and normal structured environment overrides or extension overrides \
 that target it are rejected. Configure it through the selectors or preset documents, not through the \
-TOML file or temporary overlay; `config://values/config_loader.path` is unavailable.
+TOML file or temporary overlay; `config://global/values/config_loader.path` is unavailable.
 
 Illustrative synthetic TOML value literal (not a default and not a real file):
 
@@ -93,7 +93,7 @@ The fixed `RCODE_CONFIG` file selector and the fixed `RCODE__CONFIG_LOADER__PATH
 remain active regardless of the prefix, including a custom or empty prefix. A custom-prefixed variable \
 that normalizes to `config_loader.path` is rejected rather than ignored or applied. The prefix itself \
 cannot be supplied by any environment override or extension override, and \
-`config://values/config_loader.env_prefix` is unavailable; set it in the TOML file or preset \
+`config://global/values/config_loader.env_prefix` is unavailable; set it in the TOML file or preset \
 configuration.
 
 A changed prefix applies on the next loader source build; already accepted environment overrides are \

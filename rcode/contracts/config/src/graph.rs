@@ -887,7 +887,7 @@ impl BindingRegistry {
         Ok(graph.persistence_sensitivity(path))
     }
 
-    /// Returns static declaration scope only for an exact declared field path (`CQC-API-01`).
+    /// Returns unverified static declaration scope for an exact declared field path; never an admission gate (`CQC-API-01`).
     pub fn field_scope(&self, path: &ConfigPath) -> Option<FieldScope> {
         let state = lock_recover(&self.inner.state);
         state
@@ -1171,6 +1171,33 @@ impl BindingGraph {
             .values()
             .filter(|presentation| self.presentation_is_public(presentation))
             .map(|presentation| &presentation.metadata)
+    }
+
+    /// Returns verified static declaration scope only for an exact declared field path (`CQC-API-01`).
+    pub fn field_scope(&self, path: &ConfigPath) -> Option<FieldScope> {
+        self.inner
+            .fields_by_path
+            .iter()
+            .find(|(field_path, _)| field_path.matches_core_path(path))
+            .map(|(_, field)| field.scope())
+    }
+
+    /// Returns verified static declaration scope for an exact or nearest enclosing declared field (`CQC-API-01`).
+    pub fn enclosing_field_scope(&self, path: &ConfigPath) -> Option<FieldScope> {
+        self.inner
+            .fields_by_path
+            .values()
+            .filter(|field| {
+                let field_segments = field.path.segments();
+                let path_segments = path.segments();
+                path_segments.len() >= field_segments.len()
+                    && field_segments
+                        .iter()
+                        .zip(path_segments)
+                        .all(|(field_segment, segment)| *field_segment == segment.as_str())
+            })
+            .max_by_key(|field| field.path.segments().len())
+            .map(FieldDeclaration::scope)
     }
 
     /// Returns only an exact registered leaf classification; unknown paths remain unowned.
@@ -2397,6 +2424,70 @@ mod tests {
         ] {
             assert_eq!(registry.field_scope(&ConfigPath::new(segments.iter().copied()).unwrap()), None);
         }
+    }
+
+    #[test]
+    fn project_field_scope_verified_graph_exact_and_enclosing() {
+        const GLOBAL_FACT: FactKey<usize> = FactKey::new("test.global_value");
+        const WORKSPACE_FACT: FactKey<usize> = FactKey::new("test.workspace_value");
+        let global = declared_field(
+            FieldKey::new("global_value"),
+            FieldPath::new(&["test", "global_value"]),
+            GLOBAL_FACT.id(),
+            DisclosurePolicy::OwnerSafeProjection,
+        );
+        let workspace = declared_field(
+            FieldKey::new("workspace_value"),
+            FieldPath::new(&["test", "workspace", "value"]),
+            WORKSPACE_FACT.id(),
+            DisclosurePolicy::OwnerSafeProjection,
+        )
+        .with_scope(FieldScope::Workspace);
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner("first", "test", vec![global, workspace]));
+        registration
+            .register_fact(FactDeclaration::new(
+                GLOBAL_FACT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                never_compute,
+            ))
+            .unwrap();
+        registration
+            .register_fact(FactDeclaration::new(
+                WORKSPACE_FACT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                never_compute,
+            ))
+            .unwrap();
+        let graph = registry.verify().expect("verified graph");
+
+        let workspace_exact = ConfigPath::new(["test", "workspace", "value"]).unwrap();
+        let workspace_child = ConfigPath::new(["test", "workspace", "value", "child"]).unwrap();
+        let workspace_ancestor = ConfigPath::new(["test", "workspace"]).unwrap();
+        assert_eq!(graph.field_scope(&workspace_exact), Some(FieldScope::Workspace));
+        assert_eq!(graph.field_scope(&workspace_child), None);
+        assert_eq!(graph.field_scope(&workspace_ancestor), None);
+        assert_eq!(graph.enclosing_field_scope(&workspace_exact), Some(FieldScope::Workspace));
+        assert_eq!(graph.enclosing_field_scope(&workspace_child), Some(FieldScope::Workspace));
+        assert_eq!(graph.enclosing_field_scope(&workspace_ancestor), None);
+
+        let global_exact = ConfigPath::new(["test", "global_value"]).unwrap();
+        let global_child = ConfigPath::new(["test", "global_value", "child"]).unwrap();
+        assert_eq!(graph.field_scope(&global_exact), Some(FieldScope::Global));
+        assert_eq!(graph.field_scope(&global_child), None);
+        assert_eq!(graph.enclosing_field_scope(&global_child), Some(FieldScope::Global));
+        assert_eq!(
+            graph.enclosing_field_scope(&ConfigPath::new(["test", "unregistered"]).unwrap()),
+            None
+        );
+        assert_eq!(
+            graph.field_scope(&ConfigPath::new(["unrelated"]).unwrap()),
+            None
+        );
     }
 
     fn never_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {

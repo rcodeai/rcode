@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigPath, CoreError};
 use serde_json::Value;
 
+use super::provenance::SourceLayer;
 use super::{loader_diagnostic, strip_escaped_command_literal, CommandRunner};
 
 /// Value-free classification of an executable `!command` resolution failure.
 pub(super) enum CommandResolutionFailure {
     Empty { path: String },
     Failed { path: String },
+    Cutoff { path: String },
 }
 
 impl std::fmt::Debug for CommandResolutionFailure {
@@ -16,6 +18,7 @@ impl std::fmt::Debug for CommandResolutionFailure {
         match self {
             Self::Empty { .. } => formatter.write_str("CommandResolutionFailure::Empty"),
             Self::Failed { .. } => formatter.write_str("CommandResolutionFailure::Failed"),
+            Self::Cutoff { .. } => formatter.write_str("CommandResolutionFailure::Cutoff"),
         }
     }
 }
@@ -23,7 +26,7 @@ impl std::fmt::Debug for CommandResolutionFailure {
 impl CommandResolutionFailure {
     fn path(&self) -> &str {
         match self {
-            Self::Empty { path } | Self::Failed { path } => path,
+            Self::Empty { path } | Self::Failed { path } | Self::Cutoff { path } => path,
         }
     }
 
@@ -39,6 +42,11 @@ impl CommandResolutionFailure {
                 "failed",
                 "fix or remove the failing executable command value; commands must exit successfully and emit UTF-8 output",
             ),
+            Self::Cutoff { .. } => loader_diagnostic(
+                "command",
+                "cutoff",
+                "project command authorization changed before spawn; recheck workspace trust grants and retry",
+            ),
         }
     }
 
@@ -51,8 +59,18 @@ impl CommandResolutionFailure {
             Self::Failed { .. } => CoreError::Config(format!(
                 "shell command failed at configuration path '{path}'; fix or remove the failing executable command value"
             )),
+            Self::Cutoff { .. } => CoreError::Config(format!(
+                "workspace command authorization cutoff rejected execution at configuration path '{path}'"
+            )),
         }
     }
+}
+
+/// Value-free failure when a per-spawn authorization cutoff rejects a command handoff.
+pub(super) fn command_cutoff_error() -> CoreError {
+    CoreError::Config(
+        "workspace command authorization cutoff rejected execution before handoff".to_string(),
+    )
 }
 
 /// Process-local evidence for command results already accepted at their original paths.
@@ -63,6 +81,9 @@ impl CommandResolutionFailure {
 #[derive(Default)]
 pub(super) struct CommandResolutionCache {
     entries: HashMap<CommandPath, CachedCommandEvidence>,
+    /// Source-layer-scoped command outputs for one candidate assembly; never reused across
+    /// different source layers at the same path.
+    scoped_entries: BTreeMap<SourceLayer, HashMap<CommandPath, CachedCommand>>,
 }
 
 #[derive(Clone)]
@@ -158,7 +179,10 @@ impl CommandResolutionCache {
             }
         }
 
-        Self { entries }
+        Self {
+            entries,
+            scoped_entries: BTreeMap::new(),
+        }
     }
 }
 
@@ -209,6 +233,16 @@ impl CommandPath {
                 .collect(),
         )
     }
+
+    fn key_segments(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::Object(key) => key.clone(),
+                PathSegment::Array(index) => index.to_string(),
+            })
+            .collect()
+    }
 }
 
 /// Resolves executable string leaves and returns evidence for the candidate's active results.
@@ -222,6 +256,22 @@ pub(super) async fn resolve_command_values(
     runner: &dyn CommandRunner,
     reusable: Option<&CommandResolutionCache>,
 ) -> Result<CommandResolutionCache, CommandResolutionFailure> {
+    resolve_command_values_with_cutoff(document, runner, reusable, |_| true).await
+}
+
+/// Resolves `!command` leaves with a synchronous authorization check immediately before each
+/// child-process handoff (`CFG-API-13` command-spawn cutoff). A `false` cutoff prevents that
+/// process (and any later command in the batch) from spawning and aborts resolution; cutoff is
+/// also checked before any cached output is reused so revoked grants never serve old results.
+pub(super) async fn resolve_command_values_with_cutoff<F>(
+    document: &mut ConfigDocument,
+    runner: &dyn CommandRunner,
+    reusable: Option<&CommandResolutionCache>,
+    mut cutoff: F,
+) -> Result<CommandResolutionCache, CommandResolutionFailure>
+where
+    F: FnMut(&[String]) -> bool,
+{
     let mut commands = Vec::new();
     let mut path = Vec::new();
     let mut display_path = String::new();
@@ -235,6 +285,9 @@ pub(super) async fn resolve_command_values(
 
     let mut resolved = CommandResolutionCache::default();
     for (value, display_path, path) in commands {
+        if !cutoff(&path.key_segments()) {
+            return Err(CommandResolutionFailure::Cutoff { path: display_path });
+        }
         let expression = value.as_str().to_owned();
         let command = expression
             .strip_prefix('!')
@@ -262,6 +315,86 @@ pub(super) async fn resolve_command_values(
     }
 
     Ok(resolved)
+}
+
+/// Single-pass, source-scoped `!command` resolution for detached workspace candidate views.
+///
+/// Commands are identified from `document` exactly once before any output is written back, so
+/// escaped literals unescaped during collection and outputs beginning with `!` are never
+/// re-executed. Cached results are keyed by `(source layer, path, original expression)` via
+/// `source_for` and are never substituted across sources. `cutoff` runs both before cache reuse
+/// and at the spawn handoff inside `CommandRunner::run_with_cutoff`.
+pub(super) async fn resolve_scoped_command_values<F, S>(
+    document: &mut ConfigDocument,
+    runner: &dyn CommandRunner,
+    cache: &mut CommandResolutionCache,
+    source_for: &S,
+    cutoff: &F,
+) -> Result<(), CommandResolutionFailure>
+where
+    F: Fn(&[String]) -> bool + Sync,
+    S: Fn(&[String]) -> Option<SourceLayer> + Sync,
+{
+    let mut commands = Vec::new();
+    let mut path = Vec::new();
+    let mut display_path = String::new();
+    for (key, value) in document.iter_mut() {
+        path.clear();
+        path.push(PathSegmentRef::Object(key));
+        display_path.clear();
+        display_path.push_str(key);
+        collect_command_values(value, &mut path, &mut display_path, &mut commands);
+    }
+
+    for (value, display_path, path) in commands {
+        let key_segments = path.key_segments();
+        if !cutoff(&key_segments) {
+            return Err(CommandResolutionFailure::Cutoff { path: display_path });
+        }
+        let expression = value.as_str().to_owned();
+        let command = expression
+            .strip_prefix('!')
+            .expect("only executable command values are collected");
+        if command.trim().is_empty() {
+            return Err(CommandResolutionFailure::Empty { path: display_path });
+        }
+
+        let source = source_for(&key_segments);
+        let cached_output = source
+            .and_then(|layer| cache.scoped_entries.get(&layer))
+            .and_then(|entries| entries.get(&path))
+            .filter(|cached| cached.expression == expression)
+            .map(|cached| cached.output.clone());
+
+        let output = match cached_output {
+            Some(output) => output,
+            None => {
+                let handoff = || cutoff(&key_segments);
+                match runner.run_with_cutoff(command, &handoff).await {
+                    Ok(output) => output,
+                    Err(_) => {
+                        if !cutoff(&key_segments) {
+                            return Err(CommandResolutionFailure::Cutoff { path: display_path });
+                        }
+                        return Err(CommandResolutionFailure::Failed { path: display_path });
+                    }
+                }
+            }
+        };
+
+        if let Some(layer) = source {
+            cache.scoped_entries.entry(layer).or_default().insert(
+                path,
+                CachedCommand {
+                    expression,
+                    output: output.clone(),
+                },
+            );
+        }
+        *value = output;
+    }
+
+    Ok(())
 }
 
 fn collect_command_values<'a>(
@@ -802,5 +935,115 @@ mod tests {
         assert_eq!(candidate.get("not_escape").unwrap(), "\\n");
         assert_eq!(candidate.get("executable").unwrap(), "!command-output");
         assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn gate3_scoped_cache_separates_sources_and_expressions() {
+        let runner = RecordingRunner::new("same-output");
+        let mut cache = CommandResolutionCache::default();
+        let shared_source = |_: &[String]| Some(SourceLayer::ProjectSharedFile);
+        let local_source = |_: &[String]| Some(SourceLayer::ProjectLocalFile);
+
+        let mut shared = document(json!({"ws": {"v": "!shared-expr"}}));
+        resolve_scoped_command_values(
+            &mut shared,
+            &runner,
+            &mut cache,
+            &shared_source,
+            &|_: &[String]| true,
+        )
+        .await
+        .unwrap();
+        let mut local = document(json!({"ws": {"v": "!local-expr"}}));
+        resolve_scoped_command_values(
+            &mut local,
+            &runner,
+            &mut cache,
+            &local_source,
+            &|_: &[String]| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(local["ws"]["v"], "same-output");
+        assert_eq!(runner.calls(), vec!["shared-expr", "local-expr"]);
+
+        // Identical source + path + expression reuses cached output with zero runner calls.
+        let mut repeated = document(json!({"ws": {"v": "!local-expr"}}));
+        resolve_scoped_command_values(
+            &mut repeated,
+            &runner,
+            &mut cache,
+            &local_source,
+            &|_: &[String]| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(repeated["ws"]["v"], "same-output");
+        assert_eq!(runner.calls().len(), 2);
+
+        // Output starting with `!` and escaped literals are never re-scanned as commands.
+        let bang_runner = RecordingRunner::new("!looks-like-command");
+        let mut bang_doc = document(json!({"ws": {"v": "!bang-cmd"}, "lit": "\\!literal-cmd"}));
+        resolve_scoped_command_values(
+            &mut bang_doc,
+            &bang_runner,
+            &mut CommandResolutionCache::default(),
+            &shared_source,
+            &|_: &[String]| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bang_doc["ws"]["v"], "!looks-like-command");
+        assert_eq!(bang_doc["lit"], "!literal-cmd");
+        assert_eq!(bang_runner.calls(), vec!["bang-cmd"]);
+    }
+
+    #[tokio::test]
+    async fn gate3_handoff_cutoff_blocks_spawn_immediately() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let allowed = std::sync::Arc::new(AtomicBool::new(true));
+        struct RevokeOnFirstRunner {
+            allowed: std::sync::Arc<AtomicBool>,
+            spawned: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl CommandRunner for RevokeOnFirstRunner {
+            async fn run(&self, command: &str) -> rcode_core::CoreResult<String> {
+                self.spawned.lock().unwrap().push(command.to_owned());
+                if command == "first" {
+                    self.allowed.store(false, Ordering::SeqCst);
+                }
+                Ok("done".to_owned())
+            }
+        }
+        let runner = RevokeOnFirstRunner {
+            allowed: allowed.clone(),
+            spawned: Mutex::new(Vec::new()),
+        };
+        let mut doc = document(json!({"a": "!first", "b": "!second"}));
+        let cutoff = |_: &[String]| allowed.load(Ordering::SeqCst);
+        let result = resolve_scoped_command_values(
+            &mut doc,
+            &runner,
+            &mut CommandResolutionCache::default(),
+            &|_: &[String]| Some(SourceLayer::ProjectSharedFile),
+            &cutoff,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(*runner.spawned.lock().unwrap(), vec!["first".to_string()]);
+
+        let shell = crate::ShellCommandRunner;
+        let rejected = shell
+            .run_with_cutoff("printf should-not-spawn", &|| false)
+            .await
+            .expect_err("cutoff false rejects shell spawn");
+        assert!(rejected.to_string().contains("cutoff rejected"));
+        let allowed_out = shell
+            .run_with_cutoff("printf ok", &|| true)
+            .await
+            .expect("cutoff true permits shell spawn");
+        assert_eq!(allowed_out, "ok");
     }
 }

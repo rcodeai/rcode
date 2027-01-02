@@ -295,26 +295,26 @@ Use TOML literal strings (single quotes) so `\*` stays one backslash and `*`:
 
 | Rule `path` | Matches |
 | --- | --- |
-| `config://values/tool_runtime.*` | Any suffix beginning `values/tool_runtime.` |
+| `config://global/values/tool_runtime.*` | Any suffix beginning `global/values/tool_runtime.` |
 | `config://*` | Any `config` suffix |
-| `config://values/tool_runtime.\*` | Only the exact suffix `values/tool_runtime.*` |
-| `config://values/*/key` | Only the exact suffix `values/*/key`; the internal `*` is literal |
+| `config://global/values/tool_runtime.\*` | Only the exact suffix `global/values/tool_runtime.*` |
+| `config://global/values/*/key` | Only the exact suffix `global/values/*/key`; the internal `*` is literal |
 
 An existing exact rule whose suffix ended in `*` must now use terminal `\*`; otherwise it becomes a prefix rule.
 
 ```toml
 [[tool_runtime.virtual_files]]
-path = 'config://values/tool_runtime.*'
+path = 'config://global/values/tool_runtime.*'
 operation = 'read'
 action = 'allow'
 
 [[tool_runtime.virtual_files]]
-path = 'config://values/tool_runtime.\*'
+path = 'config://global/values/tool_runtime.\*'
 operation = 'write'
 action = 'ask'
 
 [[tool_runtime.virtual_files]]
-path = 'config://values/*/key'
+path = 'config://global/values/*/key'
 action = 'deny'
 ```
 

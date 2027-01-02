@@ -17,18 +17,26 @@ use lineage::{LayerMode, LayerRecord};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SourceLayer {
+pub(crate) enum SourceLayer {
     BuiltInDefault,
     PresetDefault,
     File,
     PresetOverride,
     Environment,
     ExtensionOverride,
+    ProjectSharedFile,
+    ProjectSharedExtension,
+    ProjectSharedTemporaryOverlay,
+    ProjectLocalFile,
+    ProjectLocalExtension,
+    ProjectLocalTemporaryOverlay,
+    /// Process-root Global Temp (`temporary_overlay`), highest layer overall (`CFG-API-02`).
     TemporaryOverlay,
 }
 
 impl SourceLayer {
-    pub(super) fn rank(self) -> u8 {
+    /// Strictly increasing low-to-high precedence rank (`CFG-API-02`, `CFG-API-13`).
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Self::BuiltInDefault => 0,
             Self::PresetDefault => 1,
@@ -36,11 +44,17 @@ impl SourceLayer {
             Self::PresetOverride => 3,
             Self::Environment => 4,
             Self::ExtensionOverride => 5,
-            Self::TemporaryOverlay => 6,
+            Self::ProjectSharedFile => 6,
+            Self::ProjectSharedExtension => 7,
+            Self::ProjectSharedTemporaryOverlay => 8,
+            Self::ProjectLocalFile => 9,
+            Self::ProjectLocalExtension => 10,
+            Self::ProjectLocalTemporaryOverlay => 11,
+            Self::TemporaryOverlay => 12,
         }
     }
 
-    fn flags(self) -> SourceFlags {
+    pub(crate) fn flags(self) -> SourceFlags {
         let mut flags = SourceFlags::default();
         match self {
             Self::BuiltInDefault => flags.built_in_default = true,
@@ -49,9 +63,39 @@ impl SourceLayer {
             Self::PresetOverride => flags.preset_override = true,
             Self::Environment => flags.environment_override = true,
             Self::ExtensionOverride => flags.extension_override = true,
+            Self::ProjectSharedFile => flags.project_shared_file = true,
+            Self::ProjectSharedExtension => flags.project_shared_extension = true,
+            Self::ProjectSharedTemporaryOverlay => {
+                flags.project_shared_temporary_overlay = true;
+            }
+            Self::ProjectLocalFile => flags.project_local_file = true,
+            Self::ProjectLocalExtension => flags.project_local_extension = true,
+            Self::ProjectLocalTemporaryOverlay => {
+                flags.project_local_temporary_overlay = true;
+            }
             Self::TemporaryOverlay => flags.temporary_overlay = true,
         }
         flags
+    }
+
+    /// Recovers one exact layer from a single-layer flag set (`SourceNode` leaf flags).
+    pub(crate) fn from_single_flags(flags: SourceFlags) -> Option<Self> {
+        const ALL: [SourceLayer; 13] = [
+            SourceLayer::BuiltInDefault,
+            SourceLayer::PresetDefault,
+            SourceLayer::File,
+            SourceLayer::PresetOverride,
+            SourceLayer::Environment,
+            SourceLayer::ExtensionOverride,
+            SourceLayer::ProjectSharedFile,
+            SourceLayer::ProjectSharedExtension,
+            SourceLayer::ProjectSharedTemporaryOverlay,
+            SourceLayer::ProjectLocalFile,
+            SourceLayer::ProjectLocalExtension,
+            SourceLayer::ProjectLocalTemporaryOverlay,
+            SourceLayer::TemporaryOverlay,
+        ];
+        ALL.into_iter().find(|layer| layer.flags() == flags)
     }
 }
 
@@ -169,7 +213,7 @@ impl SourceNode {
 
 /// Value-free source precedence and executable-taint evidence for one unresolved candidate.
 #[derive(Clone)]
-pub(super) struct CandidateProvenance {
+pub(crate) struct CandidateProvenance {
     root: BTreeMap<String, SourceNode>,
     tainted: BTreeSet<Vec<String>>,
     withheld: BTreeSet<Vec<String>>,
@@ -197,14 +241,14 @@ impl Default for CandidateProvenance {
 
 impl CandidateProvenance {
     /// Deep-merges one object layer using `merge::merge_document` precedence (`CFG-API-02`).
-    pub(super) fn merge_layer(&mut self, document: &ConfigDocument, layer: SourceLayer) {
+    pub(crate) fn merge_layer(&mut self, document: &ConfigDocument, layer: SourceLayer) {
         self.layers
             .push(LayerRecord::deep_merge(layer, document));
         merge_object(&mut self.root, document, layer);
     }
 
     /// Records conflicted public extension override paths so presentation fails closed on them.
-    pub(super) fn record_extension_conflicts(&mut self, conflicts: &[String]) {
+    pub(crate) fn record_extension_conflicts(&mut self, conflicts: &[String]) {
         for rendered in conflicts {
             match parse_conflict_path(rendered) {
                 Some(path) => {
@@ -217,12 +261,12 @@ impl CandidateProvenance {
         }
     }
 
-    pub(super) fn mark_extension_override_present(&mut self) {
+    pub(crate) fn mark_extension_override_present(&mut self) {
         self.extension_override_present = true;
     }
 
     /// Labels environment assignments on the exact already-merged document shape.
-    pub(super) fn apply_environment(
+    pub(crate) fn apply_environment(
         &mut self,
         variables: &[(String, String)],
         prefix: &str,
@@ -246,7 +290,7 @@ impl CandidateProvenance {
     }
 
     /// Mirrors `write_selected_path` after the write without retaining the selected path text.
-    pub(super) fn set_selected_path_source(
+    pub(crate) fn set_selected_path_source(
         &mut self,
         document: &ConfigDocument,
         layer: SourceLayer,
@@ -291,7 +335,7 @@ impl CandidateProvenance {
     }
 
     /// Marks the strings the existing resolver executes before substitution (`CFG-ACC-16`).
-    pub(super) fn mark_commands(&mut self, document: &ConfigDocument) {
+    pub(crate) fn mark_commands(&mut self, document: &ConfigDocument) {
         let mut path = Vec::new();
         for (key, value) in document {
             path.push(key.clone());
@@ -300,7 +344,7 @@ impl CandidateProvenance {
         }
     }
 
-    pub(super) fn withhold_pending_paths(&mut self, paths: &[ConfigPath]) {
+    pub(crate) fn withhold_pending_paths(&mut self, paths: &[ConfigPath]) {
         self.withheld
             .extend(paths.iter().map(|path| path.segments().to_vec()));
     }
@@ -377,7 +421,7 @@ impl CandidateProvenance {
 
 
 
-    pub(super) fn matches_document(&mut self, document: &ConfigDocument) {
+    pub(crate) fn matches_document(&mut self, document: &ConfigDocument) {
         self.complete = self.root.len() == document.len()
             && self.root.iter().all(|(key, node)| {
                 document
@@ -386,7 +430,7 @@ impl CandidateProvenance {
             });
     }
 
-    fn source_for_segments(&self, path: &[String]) -> Option<SourceFlags> {
+    pub(crate) fn source_for_segments(&self, path: &[String]) -> Option<SourceFlags> {
         if !self.complete || self.path_is_unsafe(path) {
             return None;
         }
@@ -398,6 +442,69 @@ impl CandidateProvenance {
             Lookup::Missing => Some(SourceLayer::BuiltInDefault.flags()),
             Lookup::Blocked => None,
         }
+    }
+
+    /// Proven winning closure source flags at `path` (`CQC-API-05`).
+    pub(crate) fn flags_for_segments(&self, path: &[String]) -> Option<SourceFlags> {
+        self.source_for_segments(path)
+    }
+
+    /// Provenance source flags for one field of `metadata`, honoring member selection.
+    pub(crate) fn source_flags_for_field(
+        &self,
+        metadata: &PresentationMetadata,
+        field: &FieldPath,
+    ) -> Option<SourceFlags> {
+        field_source_for(self, metadata, field)
+    }
+
+    /// Aggregate non-selector source flags when the whole provenance tree is proven complete.
+    pub(crate) fn aggregate_source_flags(&self) -> Option<SourceFlags> {
+        if self.complete && self.conflicts_complete {
+            Some(self.aggregate_hint_flags())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_proven_complete(&self) -> bool {
+        self.complete && self.conflicts_complete
+    }
+
+    pub(crate) fn path_has_taint(&self, path: &[String]) -> bool {
+        self.tainted.iter().any(|tainted| paths_intersect(tainted, path))
+    }
+
+    /// Single winning `SourceLayer` recorded at an exact leaf path (for command source cutoff).
+    pub(crate) fn layer_for_value_segments(&self, path: &[String]) -> Option<SourceLayer> {
+        let (first, rest) = path.split_first()?;
+        let mut node = self.root.get(first)?;
+        for segment in rest {
+            node = match &node.kind {
+                SourceKind::Object(children) => children.get(segment)?,
+                SourceKind::Array(items) => {
+                    let index = segment.parse::<usize>().ok()?;
+                    items.get(index)?
+                }
+                SourceKind::Scalar => return None,
+            };
+        }
+        SourceLayer::from_single_flags(node.flags)
+            .or_else(|| highest_layer(node.aggregate_flags()).ok().flatten())
+    }
+
+    /// Flat source evidence entries for a set of closure field paths; unsafe/unproven omitted.
+    pub(crate) fn field_evidence_for_paths(
+        &self,
+        paths: &BTreeSet<FieldPath>,
+    ) -> Vec<FieldSourceEvidence> {
+        let mut evidence = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(source) = self.source_for_segments(&field_segments(path)) {
+                evidence.push(FieldSourceEvidence { path: *path, source });
+            }
+        }
+        evidence
     }
 
     /// Selection-scoped source proof: only selected member paths/ancestors participate.
@@ -611,6 +718,14 @@ impl SnapshotProof {
             reverted_paths: Vec::new(),
             retained: Vec::new(),
         }
+    }
+
+    pub(crate) fn provenance_for_snapshot(
+        &self,
+        snapshot: &Arc<ConfigSnapshot>,
+    ) -> Option<&CandidateProvenance> {
+        (Arc::ptr_eq(&self.snapshot, snapshot) && self.provenance.is_proven_complete())
+            .then_some(&self.provenance)
     }
 
     fn pending_matches(&self, admitted: &[ConfigPath]) -> bool {
@@ -1370,6 +1485,18 @@ fn parse_conflict_path(rendered: &str) -> Option<Vec<String>> {
 fn highest_layer(flags: SourceFlags) -> Result<Option<SourceLayer>, ()> {
     if flags.temporary_overlay {
         Ok(Some(SourceLayer::TemporaryOverlay))
+    } else if flags.project_local_temporary_overlay {
+        Ok(Some(SourceLayer::ProjectLocalTemporaryOverlay))
+    } else if flags.project_local_extension {
+        Ok(Some(SourceLayer::ProjectLocalExtension))
+    } else if flags.project_local_file {
+        Ok(Some(SourceLayer::ProjectLocalFile))
+    } else if flags.project_shared_temporary_overlay {
+        Ok(Some(SourceLayer::ProjectSharedTemporaryOverlay))
+    } else if flags.project_shared_extension {
+        Ok(Some(SourceLayer::ProjectSharedExtension))
+    } else if flags.project_shared_file {
+        Ok(Some(SourceLayer::ProjectSharedFile))
     } else if flags.extension_override {
         Ok(Some(SourceLayer::ExtensionOverride))
     } else if flags.environment_override {
@@ -1585,6 +1712,8 @@ fn has_any_flag(flags: SourceFlags) -> bool {
         || flags.project_shared_extension
         || flags.project_local_file
         || flags.project_local_extension
+        || flags.project_shared_temporary_overlay
+        || flags.project_local_temporary_overlay
 }
 
 fn apply_environment_source_tree(
@@ -4154,6 +4283,7 @@ mod tests {
         assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Unchanged);
         let state = super::super::lock(&core.state);
         assert!(!state.virtual_files.verify(
+            &crate::virtual_files::VirtualFileTargetKey::Global,
             &token,
             VirtualFileRouteKind::Values,
             "demo.value",

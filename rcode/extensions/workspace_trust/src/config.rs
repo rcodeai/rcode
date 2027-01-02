@@ -26,16 +26,18 @@ const ENABLED_PATH: FieldPath = FieldPath::new(&["workspace_trust", "enabled"]);
 static ENABLED_DEFAULT: FactKey<bool> = FactKey::new("workspace_trust.enabled.default");
 static ENABLED_VALUE: FactKey<bool> = FactKey::new("workspace_trust.enabled.value");
 
-/// Reads the live master switch from root `ConfigStore::current()` (never pinned/project views).
-pub(crate) fn master_enabled(root: &Scope) -> bool {
-    root.config_store()
-        .current()
-        .document()
+pub(crate) fn enabled_from_document(document: &rcode_core::ConfigDocument) -> bool {
+    document
         .get(SECTION)
         .and_then(Value::as_object)
         .and_then(|section| section.get("enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+/// Reads the live master switch from root `ConfigStore::current()` (never pinned/project views).
+pub(crate) fn master_enabled(root: &Scope) -> bool {
+    enabled_from_document(root.config_store().current().document())
 }
 
 pub(crate) fn register_enabled_config(scope: &Scope) -> CoreResult<()> {

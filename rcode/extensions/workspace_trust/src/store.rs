@@ -9,12 +9,12 @@ use rcode_protocol::{
 use rcode_workspace_trust_contract::{
     builtin_permission_catalog, migrate_permissions, topics, PermissionCatalog,
     WorkspaceTrustChangedEvent, WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustRecord,
-    WorkspaceTrustSnapshot,
+    WorkspaceTrustSnapshot, CURRENT_PERMISSIONS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -47,6 +47,7 @@ struct WsState {
     generation: u64,
     latches: BTreeSet<String>,
     cache: WorkspaceTrustSnapshot,
+    master_off: bool,
     op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -60,7 +61,10 @@ impl WsState {
                 generation: 0,
                 permission_version: cur,
                 permissions: BTreeSet::new(),
+                revocation_generations: BTreeMap::new(),
+                revocations_known: false,
             },
+            master_off: false,
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -83,27 +87,63 @@ fn publish_locked(
     mut committed: BTreeSet<String>,
     cur: u64,
     force_bump: bool,
+    stamp_lost: bool,
 ) -> Publish {
     for latched in &st.latches {
         committed.remove(latched);
+    }
+    if st.master_off {
+        committed.clear();
     }
     let changed = st.cache.permissions != committed;
     let bump = st.cache.generation == 0 || changed || force_bump;
     if bump {
         st.generation = st.generation.saturating_add(1).max(1);
-        st.cache = WorkspaceTrustSnapshot {
-            generation: st.generation,
-            permission_version: cur,
-            permissions: committed,
-        };
+    }
+    let lost: Vec<String> = if stamp_lost {
+        st.cache
+            .permissions
+            .difference(&committed)
+            .cloned()
+            .collect()
     } else {
-        st.cache.permission_version = cur;
+        Vec::new()
+    };
+    st.cache.generation = st.generation;
+    st.cache.permission_version = cur;
+    st.cache.permissions = committed;
+    let generation = st.generation;
+    for id in lost {
+        st.cache
+            .revocation_generations
+            .entry(id)
+            .and_modify(|stamp| *stamp = (*stamp).max(generation))
+            .or_insert(generation);
     }
     Publish {
         snapshot: st.cache.clone(),
         changed,
         generation_bumped: bump,
     }
+}
+
+/// Records the master-off denial epoch once per disabled period on `st`.
+fn apply_master_off_locked(st: &mut WsState, cur: u64) -> bool {
+    if st.master_off {
+        st.cache.permissions.clear();
+        return false;
+    }
+    st.master_off = true;
+    st.generation = st.generation.saturating_add(1).max(1);
+    let generation = st.generation;
+    st.cache.generation = generation;
+    st.cache.permission_version = cur;
+    st.cache.permissions.clear();
+    for id in CURRENT_PERMISSIONS {
+        st.cache.revocation_generations.insert(id.to_string(), generation);
+    }
+    st.cache.revocations_known = true;
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +190,8 @@ fn summary_of(perms: &BTreeSet<String>, pv: u64) -> String {
         generation: 0,
         permission_version: pv,
         permissions: perms.clone(),
+        revocation_generations: BTreeMap::new(),
+        revocations_known: false,
     }
     .summary()
 }
@@ -281,19 +323,42 @@ impl TrustStore {
         Ok(())
     }
 
-    /// Advances every cached workspace generation synchronously when the live master switch flips.
+    /// Advances cached generations and stamps master-off denials when the live switch flips.
     fn sync_master_locked(&self, mem: &mut StoreMemory) {
         let m = self.master_on();
+        self.sync_master_value_locked(mem, m);
+    }
+
+    fn sync_master_value_locked(&self, mem: &mut StoreMemory, m: bool) {
         if mem.observed_master != Some(m) {
             let had_observation = mem.observed_master.is_some();
             mem.observed_master = Some(m);
-            if had_observation {
-                for st in mem.states.values_mut() {
+            let cur = self.cur();
+            for st in mem.states.values_mut() {
+                if !m {
+                    apply_master_off_locked(st, cur);
+                } else if st.master_off {
+                    st.master_off = false;
+                    st.generation = st.generation.saturating_add(1).max(1);
+                    st.cache.generation = st.generation;
+                } else if had_observation {
                     st.generation = st.generation.saturating_add(1).max(1);
                     st.cache.generation = st.generation;
                 }
             }
+        } else if !m {
+            let cur = self.cur();
+            for st in mem.states.values_mut() {
+                apply_master_off_locked(st, cur);
+            }
         }
+    }
+
+    /// Synchronous post-commit config observer entry point: stamps master off before reload hints.
+    pub(crate) fn observe_master_snapshot(&self, effective: &rcode_core::ConfigSnapshot) {
+        let m = crate::config::enabled_from_document(effective.document());
+        let mut mem = lock_memory(&self.memory);
+        self.sync_master_value_locked(&mut mem, m);
     }
 
     fn op_lock_for(&self, canonical: &Path) -> (Arc<tokio::sync::Mutex<()>>, u64) {
@@ -321,29 +386,55 @@ impl TrustStore {
                 generation: 0,
                 permission_version: cur,
                 permissions: BTreeSet::new(),
+                revocation_generations: BTreeMap::new(),
+                revocations_known: false,
             };
         }
+        let m = self.master_on();
         let mut mem = lock_memory(&self.memory);
-        self.sync_master_locked(&mut mem);
+        self.sync_master_value_locked(&mut mem, m);
+        if !m {
+            let st = mem
+                .states
+                .entry(w.to_path_buf())
+                .or_insert_with(|| WsState::new(cur));
+            apply_master_off_locked(st, cur);
+            return st.cache.clone();
+        }
         match mem.states.get(w) {
-            Some(st) if self.master_on() => st.cache.clone(),
-            Some(st) => WorkspaceTrustSnapshot {
-                generation: st.cache.generation,
-                permission_version: cur,
-                permissions: BTreeSet::new(),
-            },
+            Some(st) => st.cache.clone(),
             None => WorkspaceTrustSnapshot {
                 generation: 0,
                 permission_version: cur,
                 permissions: BTreeSet::new(),
+                revocation_generations: BTreeMap::new(),
+                revocations_known: false,
             },
         }
     }
 
-    fn empty_cached_generation(&self, canonical: &Path) -> WorkspaceTrustSnapshot {
-        let mut snap = self.snapshot_cached(canonical);
-        snap.permissions.clear();
-        snap
+    async fn master_off_snapshot(
+        &self,
+        canonical: &Path,
+        canonical_str: &str,
+    ) -> WorkspaceTrustSnapshot {
+        let cur = self.cur();
+        let p = {
+            let mut mem = lock_memory(&self.memory);
+            self.sync_master_value_locked(&mut mem, false);
+            let st = mem
+                .states
+                .entry(canonical.to_path_buf())
+                .or_insert_with(|| WsState::new(cur));
+            let bumped = apply_master_off_locked(st, cur);
+            Publish {
+                snapshot: st.cache.clone(),
+                changed: false,
+                generation_bumped: bumped,
+            }
+        };
+        self.emit_if_bumped(canonical_str, &p).await;
+        p.snapshot
     }
 
     async fn emit_hint(&self, canonical_str: &str, snap: &WorkspaceTrustSnapshot) {
@@ -474,7 +565,8 @@ impl TrustStore {
         }
         st.latches
             .retain(|id| committed.contains(id) && !clear_granted.contains(id));
-        publish_locked(st, committed.clone(), self.cur(), force_bump)
+        st.cache.revocations_known = true;
+        publish_locked(st, committed.clone(), self.cur(), force_bump, true)
     }
 
     fn apply_fail_closed(&self, canonical: &Path, stamp: u64) -> Publish {
@@ -491,7 +583,8 @@ impl TrustStore {
                 generation_bumped: false,
             };
         }
-        publish_locked(st, BTreeSet::new(), self.cur(), false)
+        st.cache.revocations_known = false;
+        publish_locked(st, BTreeSet::new(), self.cur(), false, false)
     }
 
     fn apply_loaded_set(
@@ -514,7 +607,8 @@ impl TrustStore {
                 generation_bumped: false,
             };
         }
-        publish_locked(st, set.clone(), self.cur(), force_bump)
+        st.cache.revocations_known = true;
+        publish_locked(st, set.clone(), self.cur(), force_bump, true)
     }
 
     async fn emit_if_bumped(&self, canonical_str: &str, p: &Publish) {
@@ -533,17 +627,7 @@ impl TrustStore {
     ) -> WorkspaceTrustSnapshot {
         // Re-check the live switch and trusted config version at publication/return.
         if !self.master_on() {
-            let p = {
-                let mut mem = lock_memory(&self.memory);
-                self.sync_master_locked(&mut mem);
-                let st = mem
-                    .states
-                    .entry(canonical.to_path_buf())
-                    .or_insert_with(|| WsState::new(self.cur()));
-                publish_locked(st, BTreeSet::new(), self.cur(), true)
-            };
-            self.emit_if_bumped(canonical_str, &p).await;
-            return p.snapshot;
+            return self.master_off_snapshot(canonical, canonical_str).await;
         }
         let force_bump = self.live_config_version() != start_cfg_version;
         let p = self.apply_loaded_set(canonical, stamp, set, force_bump);
@@ -612,7 +696,7 @@ impl TrustStore {
         let canonical = Self::canonicalize_dir(w)?;
         let canonical_str = utf8_path(&canonical)?.to_string();
         if !self.master_on() {
-            return Ok(self.empty_cached_generation(&canonical));
+            return Ok(self.master_off_snapshot(&canonical, &canonical_str).await);
         }
         if self.sealed.load(Ordering::Acquire) {
             return Err(CoreError::Cancelled);
@@ -624,7 +708,7 @@ impl TrustStore {
         let (op_lock, _) = self.op_lock_for(&canonical);
         let _op_guard = op_lock.lock().await;
         if !self.master_on() {
-            return Ok(self.empty_cached_generation(&canonical));
+            return Ok(self.master_off_snapshot(&canonical, &canonical_str).await);
         }
         let stamp = self.current_seq(&canonical);
         let start_cfg_version = self.live_config_version();
@@ -772,7 +856,8 @@ impl TrustStore {
                                 .entry(canonical.clone())
                                 .or_insert_with(|| WsState::new(self.cur()));
                             if st.seq == stamp {
-                                publish_locked(st, BTreeSet::new(), self.cur(), true)
+                                st.cache.revocations_known = false;
+                                publish_locked(st, BTreeSet::new(), self.cur(), true, false)
                             } else {
                                 Publish {
                                     snapshot: st.cache.clone(),
@@ -913,7 +998,16 @@ impl TrustStore {
             st.latches.extend(ids.iter().cloned());
             st.seq = st.seq.saturating_add(1);
             let base = st.cache.permissions.clone();
-            let p = publish_locked(st, base, self.cur(), true);
+            let mut p = publish_locked(st, base, self.cur(), true, true);
+            let generation = st.cache.generation;
+            for id in ids {
+                st.cache
+                    .revocation_generations
+                    .entry(id.clone())
+                    .and_modify(|stamp| *stamp = (*stamp).max(generation))
+                    .or_insert(generation);
+            }
+            p.snapshot = st.cache.clone();
             (st.seq, st.op_lock.clone(), p.changed, p)
         };
         self.emit_hint(&canonical_str, &latched_pub.snapshot).await;

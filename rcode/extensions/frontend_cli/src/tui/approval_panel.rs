@@ -309,7 +309,12 @@ fn preview_path(operation: &ApprovalOperation) -> Option<String> {
 }
 
 fn path_language_token(path: &str) -> Option<String> {
-    if path == "config://batch" {
+    if matches!(
+        path,
+        "config://global/batch"
+            | "config://project/shared/batch"
+            | "config://project/local/batch"
+    ) {
         return Some("toml".to_string());
     }
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -1800,7 +1805,7 @@ mod virtual_tests {
         );
         let request = preview_request(
             FileOperation::Write,
-            "config://batch",
+            "config://global/batch",
             Some(FileApprovalPreview::Write {
                 content: content.clone(),
             }),
@@ -1822,13 +1827,13 @@ mod virtual_tests {
                 .iter()
                 .flat_map(|line| &line.spans)
                 .any(|span| span.style.fg == Some(Color::Yellow)),
-            "config://batch TOML tokens are highlighted when enabled"
+            "config://global/batch TOML tokens are highlighted when enabled"
         );
 
         let mut unhighlighted = TuiApproval::new(
             preview_request(
                 FileOperation::Write,
-                "config://batch",
+                "config://global/batch",
                 Some(FileApprovalPreview::Write {
                     content: content.clone(),
                 }),
@@ -1886,6 +1891,60 @@ mod virtual_tests {
             wrapped.iter().map(|row| row.matches('x').count()).sum::<usize>(),
             200,
             "very long lines keep their entire content in scrollable details"
+        );
+    }
+
+    #[test]
+    fn project_batch_previews_highlight_toml_and_legacy_batch_stays_plain() {
+        let content = "[config_loader]\nwatch_enabled = true\ndebounce_ms = 200\n".to_string();
+        for path in [
+            "config://global/batch",
+            "config://project/shared/batch",
+            "config://project/local/batch",
+        ] {
+            assert_eq!(path_language_token(path), Some("toml".to_string()));
+            let approval = TuiApproval::new(
+                preview_request(
+                    FileOperation::Write,
+                    path,
+                    Some(FileApprovalPreview::Write {
+                        content: content.clone(),
+                    }),
+                ),
+                true,
+            );
+            assert!(
+                approval
+                    .preview
+                    .as_ref()
+                    .unwrap()
+                    .body
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.style.fg == Some(Color::Yellow)),
+                "{path} batch preview uses TOML token styling"
+            );
+        }
+
+        assert_eq!(path_language_token("config://batch"), None);
+        let legacy = TuiApproval::new(
+            preview_request(
+                FileOperation::Write,
+                "config://batch",
+                Some(FileApprovalPreview::Write { content }),
+            ),
+            true,
+        );
+        assert!(
+            legacy
+                .preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg.is_none()),
+            "retired legacy batch URI no longer selects TOML highlighting"
         );
     }
 

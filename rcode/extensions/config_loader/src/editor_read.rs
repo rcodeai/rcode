@@ -2,14 +2,57 @@ use super::{LoaderCore, Scope};
 use crate::provenance::AcceptedProof;
 pub(super) use rcode_config_contract::parse_editor_path;
 use rcode_config_contract::{
-    parse_editor_show_path, AuxiliaryRole, BindingRegistry, Disclosure, EditorError, EditorStatus,
-    EvidenceSet, InputSyntax, Inspection, InspectionUnavailable, MapKeyCompletion,
-    NestedMemberInspection, OverrideHint, PendingObservation, PresentationBatch,
-    PresentationEvidence, PresentationInput, PresentationMetadata, PresentationRequest,
-    PresentationView, SafePathCandidate, SaveStatus,
+    parse_editor_show_path, AuxiliaryRole, BindingRegistry, ConfigScope, Disclosure,
+    EffectiveOrigin, EditorError, EditorStatus, EvidenceSet, InputSyntax, Inspection,
+    InspectionUnavailable, MapKeyCompletion, NestedMemberInspection, OverrideHint,
+    PendingObservation, PresentationBatch, PresentationEvidence, PresentationInput,
+    PresentationMetadata, PresentationRequest, PresentationRow, PresentationView,
+    SafePathCandidate, SaveStatus, SourcedConfigRead,
 };
 use rcode_core::{ConfigPath, ConfigSnapshot, CoreError};
+use std::path::Path;
 use std::sync::Arc;
+
+/// Aggregates proven per-row effective origins without inventing provenance (`CQC-API-03`).
+pub(super) fn inspection_origin(rows: &[PresentationRow]) -> Disclosure<EffectiveOrigin> {
+    let mut origins = rows.iter().filter_map(|row| match row.effective_origin {
+        Disclosure::Known(origin) => Some(origin),
+        Disclosure::Withheld => None,
+    });
+    let Some(first) = origins.next() else {
+        return Disclosure::Withheld;
+    };
+    if origins.any(|origin| origin != first) {
+        Disclosure::Known(EffectiveOrigin::Mixed)
+    } else {
+        Disclosure::Known(first)
+    }
+}
+
+fn unavailable_workspace_inspection(graph: &rcode_config_contract::BindingGraph, selector: &[String]) -> Inspection {
+    Inspection {
+        rows: Vec::new(),
+        protected: graph.select_inventory_filtered(None, selector, |_| true),
+        unavailable: Some(InspectionUnavailable::Unregistered),
+        nested: None,
+        effective_origin: Disclosure::Withheld,
+    }
+}
+
+async fn canonical_workspace_cwd(raw: &Path) -> Option<std::path::PathBuf> {
+    tokio::fs::canonicalize(raw).await.ok()
+}
+
+fn workspace_presentation_input(
+    read: &SourcedConfigRead,
+    metadata: &PresentationMetadata,
+) -> PresentationInput {
+    PresentationInput::from_selected_view(
+        PresentationView::Effective,
+        Arc::clone(read.snapshot()),
+        read.evidence_for(metadata),
+    )
+}
 
 /// Verifies the shared binding graph, treating an absent registry as the empty graph.
 /// (`CQC-API-02`, `CFG-API-09`)
@@ -99,55 +142,99 @@ impl LoaderCore {
             .unwrap_or_default();
         let graph = verified_graph(scope)?;
         if !selector.is_empty() && graph.select_presentation_metadata(&selector).is_empty() {
-            let ancestor = graph.select_presentation_metadata(&[])
-                .into_iter()
-                .filter(|metadata| {
-                    let path = metadata.key().path().segments();
-                    path.len() < selector.len()
-                        && path.iter().zip(&selector).all(|(left, right)| *left == right.as_str())
-                })
-                .max_by_key(|metadata| metadata.key().path().segments().len());
-            if let Some(ancestor) = ancestor {
+            if let Some(ancestor) = nearest_ancestor(&graph, &selector) {
                 let key = *ancestor.key();
                 let depth = key.path().segments().len();
                 let ancestor_path = key.path().segments().iter().map(|segment| (*segment).to_owned()).collect();
                 let inspection = self.inspect_editor_selected(scope, ancestor_path, true).await?;
-                let Some(row) = inspection.rows.into_iter().find(|row| row.key == key) else {
-                    return Ok(Inspection {
-                        rows: Vec::new(),
-                        protected: Vec::new(),
-                        unavailable: Some(InspectionUnavailable::Withheld),
-                        nested: None,
-                    });
-                };
-                let Disclosure::Known(value) = row.effective else {
-                    return Ok(Inspection {
-                        rows: Vec::new(),
-                        protected: Vec::new(),
-                        unavailable: Some(InspectionUnavailable::Withheld),
-                        nested: None,
-                    });
-                };
-                let mut member = Some(&value);
-                for segment in &selector[depth..] {
-                    member = member.and_then(|value| value.table_entries())
-                        .and_then(|entries| entries.iter().find(|(name, _)| name == segment))
-                        .map(|(_, value)| value);
-                }
-                let nested = member.map(|value| NestedMemberInspection {
-                    path: ConfigPath::new(selector.clone()).expect("parsed show path"),
-                    ancestor: key,
-                    value: value.clone(),
-                });
-                return Ok(Inspection {
-                    rows: Vec::new(),
-                    protected: Vec::new(),
-                    unavailable: if nested.is_some() { None } else { Some(InspectionUnavailable::Unregistered) },
-                    nested,
-                });
+                return Ok(nested_inspection_from_ancestor(&selector, depth, key, inspection));
             }
         }
         self.inspect_editor_selected(scope, selector, false).await
+    }
+
+    /// Scoped inspection: `ConfigScope::Global` matches legacy root inspect; Workspace binds
+    /// evidence to the published detached `SourcedConfigRead` (`CQC-API-03`, `CFG-API-09`).
+    pub(super) async fn inspect_editor_scoped(
+        &self,
+        scope: &Scope,
+        path: Option<String>,
+        target_scope: ConfigScope,
+    ) -> Result<Inspection, EditorError> {
+        if matches!(target_scope, ConfigScope::Global) {
+            return self.inspect_editor(scope, path).await;
+        }
+        let ConfigScope::Workspace { canonical_cwd } = target_scope else {
+            return self.inspect_editor(scope, path).await;
+        };
+        let selector = path
+            .map(|raw| parse_editor_show_path(&raw).map(|path| path.segments().to_vec()))
+            .transpose()?
+            .unwrap_or_default();
+        let graph = verified_graph(scope)?;
+        let Some(canonical) = canonical_workspace_cwd(&canonical_cwd).await else {
+            return Ok(unavailable_workspace_inspection(&graph, &selector));
+        };
+        let Some(read) = crate::workspace::editor::active_workspace_read(self, &canonical) else {
+            return Ok(unavailable_workspace_inspection(&graph, &selector));
+        };
+        if !selector.is_empty() && graph.select_presentation_metadata(&selector).is_empty() {
+            if let Some(ancestor) = nearest_ancestor(&graph, &selector) {
+                let key = *ancestor.key();
+                let depth = key.path().segments().len();
+                let ancestor_path = key.path().segments().iter().map(|segment| (*segment).to_owned()).collect();
+                let inspection = self.inspect_workspace_read_selected(scope, &read, ancestor_path, true).await?;
+                return Ok(nested_inspection_from_ancestor(&selector, depth, key, inspection));
+            }
+        }
+        self.inspect_workspace_read_selected(scope, &read, selector, false).await
+    }
+
+    async fn inspect_workspace_read_selected(
+        &self,
+        scope: &Scope,
+        read: &SourcedConfigRead,
+        selector: Vec<String>,
+        exact: bool,
+    ) -> Result<Inspection, EditorError> {
+        let graph = verified_graph(scope)?;
+        let mut metadata = graph.select_presentation_metadata(&selector);
+        if exact {
+            metadata.retain(|entry| entry.key().path().segments() == selector.as_slice());
+        }
+        let protected = if exact {
+            Vec::new()
+        } else {
+            graph.select_inventory_filtered(Some(read.snapshot().document()), &selector, |_| true)
+        };
+        let selected_count = metadata.len();
+        let view = PresentationView::Effective;
+        let entries = metadata
+            .iter()
+            .map(|metadata| {
+                (
+                    PresentationRequest { view, metadata: metadata.clone() },
+                    workspace_presentation_input(read, metadata),
+                )
+            })
+            .collect();
+        let batch = PresentationBatch::new(entries, graph).map_err(map_read_error)?;
+        let rows = batch.dispatch(scope).await.map_err(map_read_error)?;
+        let effective_origin = inspection_origin(&rows);
+        let unavailable = match (selected_count, rows.len()) {
+            (0, _) => Some(InspectionUnavailable::Unregistered),
+            (selected, rendered) if rendered < selected => {
+                Some(InspectionUnavailable::Withheld)
+            }
+            _ => None,
+        };
+        Ok(Inspection {
+            rows,
+            protected,
+            nested: None,
+            unavailable,
+            effective_origin,
+        })
     }
 
     async fn inspect_editor_selected(
@@ -210,6 +297,7 @@ impl LoaderCore {
         }
         let batch = PresentationBatch::new(entries, graph).map_err(map_read_error)?;
         let rows = batch.dispatch(scope).await.map_err(map_read_error)?;
+        let effective_origin = inspection_origin(&rows);
         let unavailable = match (selected_count, rows.len()) {
             (0, _) => Some(InspectionUnavailable::Unregistered),
             (selected, rendered) if rendered < selected => {
@@ -222,6 +310,7 @@ impl LoaderCore {
             protected,
             nested: None,
             unavailable,
+            effective_origin,
         })
     }
 
@@ -249,16 +338,39 @@ impl LoaderCore {
             .filter(|path| graph.is_authorized_public_path(path))
             .collect();
         let mut save: SaveStatus = self.save_status();
-        save.unsaved_paths
-            .retain(|path| graph.is_authorized_public_path(path));
-        save.saved_but_masked_paths
-            .retain(|path| graph.is_authorized_public_path(path));
-        save.unsaved_entries = save.unsaved_paths.len();
-        save.saved_but_masked_entries = save.saved_but_masked_paths.len();
+        filter_save_status(&mut save, &graph);
         Ok(EditorStatus {
             effective_version,
             pending_paths,
             override_hint,
+            save,
+        })
+    }
+
+    pub(super) async fn status_editor_scoped(
+        &self,
+        scope: &Scope,
+        target_scope: ConfigScope,
+    ) -> Result<EditorStatus, EditorError> {
+        if matches!(target_scope, ConfigScope::Global) {
+            return self.status_editor(scope);
+        }
+        let ConfigScope::Workspace { canonical_cwd } = target_scope else {
+            return self.status_editor(scope);
+        };
+        let canonical = canonical_workspace_cwd(&canonical_cwd)
+            .await
+            .ok_or(EditorError::SourceUnavailable)?;
+        let read = crate::workspace::editor::active_workspace_read(self, &canonical)
+            .ok_or(EditorError::SourceUnavailable)?;
+        let mut save = crate::workspace::editor::project_status_save(self, &canonical)
+            .ok_or(EditorError::SourceUnavailable)?;
+        let graph = verified_graph(scope)?;
+        filter_save_status(&mut save, &graph);
+        Ok(EditorStatus {
+            effective_version: read.snapshot().version(),
+            pending_paths: Vec::new(),
+            override_hint: OverrideHint::Unknown,
             save,
         })
     }
@@ -269,21 +381,7 @@ impl LoaderCore {
         prefix: &[String],
     ) -> Result<Vec<SafePathCandidate>, EditorError> {
         let graph = verified_graph(scope)?;
-        let metadata = graph.select_presentation_metadata(prefix);
-        let mut candidates = Vec::with_capacity(metadata.len());
-        for metadata in metadata {
-            let key = *metadata.key();
-            let Ok(path) = key.path().to_core_path() else {
-                continue;
-            };
-            candidates.push(SafePathCandidate {
-                path,
-                key,
-                syntax: metadata.syntax(),
-                description: metadata.description(),
-                configured_keys: Vec::new(),
-            });
-        }
+        let mut candidates = static_path_candidates(&graph, prefix);
         for candidate in &mut candidates {
             if candidate.path.segments() != prefix
                 || !matches!(candidate.syntax, Some(InputSyntax::Map(map))
@@ -292,21 +390,142 @@ impl LoaderCore {
                 continue;
             }
             if let Ok(inspection) = self.inspect_editor_selected(scope, prefix.to_vec(), true).await {
-                if let Some(Disclosure::Known(value)) = inspection.rows.into_iter()
-                    .find(|row| row.key == candidate.key)
-                    .map(|row| row.effective)
+                enrich_configured_keys(candidate, inspection);
+            }
+        }
+        Ok(candidates)
+    }
+
+    pub(super) async fn complete_editor_path_scoped(
+        &self,
+        scope: &Scope,
+        prefix: &[String],
+        target_scope: ConfigScope,
+    ) -> Result<Vec<SafePathCandidate>, EditorError> {
+        if matches!(target_scope, ConfigScope::Global) {
+            return self.complete_editor_path(scope, prefix).await;
+        }
+        let ConfigScope::Workspace { canonical_cwd } = target_scope else {
+            return self.complete_editor_path(scope, prefix).await;
+        };
+        let graph = verified_graph(scope)?;
+        let mut candidates = static_path_candidates(&graph, prefix);
+        let read = match canonical_workspace_cwd(&canonical_cwd).await {
+            Some(canonical) => crate::workspace::editor::active_workspace_read(self, &canonical),
+            None => None,
+        };
+        if let Some(read) = read {
+            for candidate in &mut candidates {
+                if candidate.path.segments() != prefix
+                    || !matches!(candidate.syntax, Some(InputSyntax::Map(map))
+                        if map.key_completion == MapKeyCompletion::ConfiguredIds)
                 {
-                    if let Some(entries) = value.table_entries() {
-                        candidate.configured_keys = entries.iter()
-                            .map(|(key, _)| key.to_string())
-                            .collect();
-                        candidate.configured_keys.sort_unstable();
-                        candidate.configured_keys.dedup();
-                    }
+                    continue;
+                }
+                if let Ok(inspection) = self.inspect_workspace_read_selected(scope, &read, prefix.to_vec(), true).await {
+                    enrich_configured_keys(candidate, inspection);
                 }
             }
         }
         Ok(candidates)
+    }
+}
+
+fn filter_save_status(save: &mut SaveStatus, graph: &rcode_config_contract::BindingGraph) {
+    save.unsaved_paths
+        .retain(|path| graph.is_authorized_public_path(path));
+    save.saved_but_masked_paths
+        .retain(|path| graph.is_authorized_public_path(path));
+    save.unsaved_entries = save.unsaved_paths.len();
+    save.saved_but_masked_entries = save.saved_but_masked_paths.len();
+}
+
+fn static_path_candidates(
+    graph: &rcode_config_contract::BindingGraph,
+    prefix: &[String],
+) -> Vec<SafePathCandidate> {
+    let mut candidates = Vec::new();
+    for metadata in graph.select_presentation_metadata(prefix) {
+        let key = *metadata.key();
+        let Ok(path) = key.path().to_core_path() else {
+            continue;
+        };
+        candidates.push(SafePathCandidate {
+            path,
+            key,
+            syntax: metadata.syntax(),
+            description: metadata.description(),
+            configured_keys: Vec::new(),
+        });
+    }
+    candidates
+}
+
+fn enrich_configured_keys(candidate: &mut SafePathCandidate, inspection: Inspection) {
+    if let Some(Disclosure::Known(value)) = inspection.rows.into_iter()
+        .find(|row| row.key == candidate.key)
+        .map(|row| row.effective)
+    {
+        if let Some(entries) = value.table_entries() {
+            candidate.configured_keys = entries.iter()
+                .map(|(key, _)| key.to_string())
+                .collect();
+            candidate.configured_keys.sort_unstable();
+            candidate.configured_keys.dedup();
+        }
+    }
+}
+
+fn nearest_ancestor(
+    graph: &rcode_config_contract::BindingGraph,
+    selector: &[String],
+) -> Option<PresentationMetadata> {
+    graph.select_presentation_metadata(&[])
+        .into_iter()
+        .filter(|metadata| {
+            let path = metadata.key().path().segments();
+            path.len() < selector.len()
+                && path.iter().zip(selector).all(|(left, right)| *left == right.as_str())
+        })
+        .max_by_key(|metadata| metadata.key().path().segments().len())
+}
+
+fn nested_inspection_from_ancestor(
+    selector: &[String],
+    depth: usize,
+    key: rcode_config_contract::PresentationKey,
+    inspection: Inspection,
+) -> Inspection {
+    let withheld = |unavailable| Inspection {
+        rows: Vec::new(),
+        protected: Vec::new(),
+        unavailable: Some(unavailable),
+        nested: None,
+        effective_origin: Disclosure::Withheld,
+    };
+    let Some(row) = inspection.rows.into_iter().find(|row| row.key == key) else {
+        return withheld(InspectionUnavailable::Withheld);
+    };
+    let Disclosure::Known(value) = row.effective else {
+        return withheld(InspectionUnavailable::Withheld);
+    };
+    let mut member = Some(&value);
+    for segment in &selector[depth..] {
+        member = member.and_then(|value| value.table_entries())
+            .and_then(|entries| entries.iter().find(|(name, _)| name == segment))
+            .map(|(_, value)| value);
+    }
+    let nested = member.map(|value| NestedMemberInspection {
+        path: ConfigPath::new(selector.to_vec()).expect("parsed show path"),
+        ancestor: key,
+        value: value.clone(),
+    });
+    Inspection {
+        rows: Vec::new(),
+        protected: Vec::new(),
+        unavailable: if nested.is_some() { None } else { Some(InspectionUnavailable::Unregistered) },
+        nested,
+        effective_origin: Disclosure::Withheld,
     }
 }
 
@@ -337,6 +556,50 @@ mod tests {
     use crate::provenance::{
         CandidateProvenance, SnapshotParticipation, SnapshotProof, SourceLayer,
     };
+
+    #[test]
+    fn workspace_inspection_origin_aggregates_only_proven_rows() {
+        let mut workspace_flags = rcode_config_contract::SourceFlags::default();
+        workspace_flags.project_local_temporary_overlay = true;
+        let mut global_flags = rcode_config_contract::SourceFlags::default();
+        global_flags.temporary_overlay = true;
+        let key = PresentationRow::new(
+            rcode_config_contract::PresentationKey::new(
+                "demo.key",
+                rcode_config_contract::FieldPath::new(&["demo"]),
+            ),
+            Disclosure::Withheld,
+            Disclosure::Withheld,
+            Disclosure::Withheld,
+            Disclosure::Known(workspace_flags),
+        );
+        let row = |flags: rcode_config_contract::SourceFlags| {
+            PresentationRow::new(
+                key.key,
+                Disclosure::Withheld,
+                Disclosure::Withheld,
+                Disclosure::Withheld,
+                Disclosure::Known(flags),
+            )
+        };
+        let global_row = row(global_flags);
+        assert_eq!(
+            super::inspection_origin(std::slice::from_ref(&key)),
+            Disclosure::Known(EffectiveOrigin::Workspace)
+        );
+        assert_eq!(
+            super::inspection_origin(&[key.clone(), global_row.clone()]),
+            Disclosure::Known(EffectiveOrigin::Mixed)
+        );
+        assert_eq!(
+            super::inspection_origin(&[global_row]),
+            Disclosure::Known(EffectiveOrigin::Global)
+        );
+        assert_eq!(
+            super::inspection_origin(&[]),
+            Disclosure::Withheld
+        );
+    }
 
     #[test]
     fn parses_equivalent_quoted_key_spellings() {

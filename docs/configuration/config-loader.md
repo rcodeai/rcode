@@ -179,13 +179,13 @@ Save protections are unchanged: only explicitly submitted raw overlay literals a
 
 ## Configuration virtual files
 
-When `config_loader` is composed, it registers one `config://` provider on the canonical root `VirtualFileRegistry` during `init` (`CFG-API-11`, `PROTO-API-04`). It recognizes only five lowercase, case-sensitive routes: `batch`, `values/<canonical TOML dotted key>`, `groups/` or `groups/<canonical dotted prefix>`, `definitions/<canonical key>`, and `guides/<canonical key>`.
+When `config_loader` is composed, it registers one `config://` provider on the canonical root `VirtualFileRegistry` during `init` (`CFG-API-11`, `PROTO-API-04`). It recognizes the lowercase, case-sensitive routes `global/batch`, `global/values/<canonical TOML dotted key>`, `project/shared/values/<canonical TOML dotted key>`, `project/local/values/<canonical TOML dotted key>`, `project/shared/batch`, `project/local/batch`, `groups/` or `groups/<canonical dotted prefix>`, `definitions/<canonical key>`, and `guides/<canonical key>`. The retired unscoped value and batch routes are unrecognized.
 
 Dotted keys and prefixes use exact canonical TOML dotted-key syntax. A segment is bare only when every byte is ASCII alphanumeric, `_`, or `-`; other segments use one TOML basic-quoted key, such as `providers."a.b"`. Input must match that canonical rendering exactly, with no whitespace, quote aliases, trailing dots, percent or URI decoding, normalization, query, or fragment.
 
-`config://values/<key>` reads one declared safely readable setting as a single canonical TOML literal with a stable opaque version. Declared keys remain readable from released owner defaults even when unset. Unknown, withheld, unproven, or command-derived values fail closed and are unavailable to `Read` and `Edit`.
+`config://global/values/<key>` reads one declared safely readable setting as a single canonical TOML literal with a stable opaque version. Declared keys remain readable from released owner defaults even when unset. Unknown, withheld, unproven, or command-derived values fail closed and are unavailable to `Read` and `Edit`.
 
-On a `values/<key>` `Read` `Ask` approval only, the provider's reviewer-only `read_approval_preview` returns canonical TOML literal text with `format: Plain` (`"plain"`) for the exact released ordinary CQC safe projection under the loader transaction gate. Other routes, non-`Read` intents, sensitive, credential, write-only, unknown, unproven, or command-derived values return `None`. It never calls `read`/`read_values`, resolves commands, or exposes feedback or partial values.
+On a `global/values/<key>` `Read` `Ask` approval only, the provider's reviewer-only `read_approval_preview` returns canonical TOML literal text with `format: Plain` (`"plain"`) for the exact released ordinary CQC safe projection under the loader transaction gate. Other routes, non-`Read` intents, sensitive, credential, write-only, unknown, unproven, or command-derived values return `None`. It never calls `read`/`read_values`, resolves commands, or exposes feedback or partial values.
 
 The preview sets no `readable_authorized` proof and grants no read credit or write authority. Its epoch token stays runtime-internal and never enters preview JSON. If the accepted configuration epoch advances after approval, the post-approval `read` token mismatch denies the stale read without exposing changed content; an unchanged epoch proceeds through the normal authorized read.
 
@@ -193,13 +193,13 @@ The preview sets no `readable_authorized` proof and grants no read credit or wri
 
 `values` `write` and `edit` accept one nonexecutable TOML value expression, apply replacement `set` semantics to the shared temporary overlay, and reject `Delete`, `Move`, executable `!command` values, and overrides of `config_loader.path`, `config_loader.env_prefix`, or their ancestors. Escaped `\\!` remains literal. Replacement is not a deep merge: writing an aggregate, table, or array replaces its whole value and subtree, so target exact leaves when changing one setting.
 
-`config://batch` is write-only and accepts one nonempty TOML document of exact registered public settings discoverable via `config://groups/`. Tables group keys; each registered key is stopped at and its whole value, including arrays or tables, is replaced as one entry. Unknown branches, unregistered leaves, empty grouping tables, selector targets, and recursively executable strings are rejected.
+`config://global/batch` is write-only and accepts one nonempty TOML document of exact registered public settings discoverable via `config://groups/`. Tables group keys; each registered key is stopped at and its whole value, including arrays or tables, is replaced as one entry. Unknown branches, unregistered leaves, empty grouping tables, selector targets, and recursively executable strings are rejected.
 
 Batch accepts `Put` only; `Read`, `Edit`, `Delete`, and `Move` are rejected. It uses the same path, selector, literal, CAS, and validation rules as `values`. It stages all entries on one overlay copy, preserving unrelated entries, and proposes the final candidate once. Rejection accepts nothing; success is blind, with no submitted content or per-key feedback, and returns only the post-acceptance batch token.
 
-Use `config://values/<key>` for one setting and `config://batch` to apply several registered settings atomically in one write. Batch cannot read or edit.
+Use `config://global/values/<key>` for one setting and `config://global/batch` to apply several registered settings atomically in one write. Batch cannot read or edit.
 
-`config://batch` is authorized independently as a cross-field Write, defaulting to Ask; individual `values` rules are not evaluated for it, explicit user rules still take precedence, and approval never bypasses provider restrictions.
+`config://global/batch` is authorized independently as a cross-field Write, defaulting to Ask; individual `values` rules are not evaluated for it, explicit user rules still take precedence, and approval never bypasses provider restrictions.
 
 The `groups`, `definitions`, and `guides` routes are read-only public metadata. `groups/` returns a sorted JSON array of public `key`, `path`, and `description` objects; `groups/<prefix>` limits it to keys whose decoded path segments start with that prefix.
 

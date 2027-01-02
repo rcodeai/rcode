@@ -335,8 +335,10 @@ pub struct SourceFlags {
     pub temporary_overlay: bool,
     pub project_shared_file: bool,
     pub project_shared_extension: bool,
+    pub project_shared_temporary_overlay: bool,
     pub project_local_file: bool,
     pub project_local_extension: bool,
+    pub project_local_temporary_overlay: bool,
 }
 
 impl SourceFlags {
@@ -344,8 +346,10 @@ impl SourceFlags {
     pub fn effective_origin(self) -> EffectiveOrigin {
         let workspace = self.project_shared_file
             || self.project_shared_extension
+            || self.project_shared_temporary_overlay
             || self.project_local_file
-            || self.project_local_extension;
+            || self.project_local_extension
+            || self.project_local_temporary_overlay;
         let global = self.preset_default
             || self.file
             || self.preset_override
@@ -371,9 +375,27 @@ impl SourceFlags {
             temporary_overlay: self.temporary_overlay || other.temporary_overlay,
             project_shared_file: self.project_shared_file || other.project_shared_file,
             project_shared_extension: self.project_shared_extension || other.project_shared_extension,
+            project_shared_temporary_overlay: self.project_shared_temporary_overlay
+                || other.project_shared_temporary_overlay,
             project_local_file: self.project_local_file || other.project_local_file,
             project_local_extension: self.project_local_extension || other.project_local_extension,
+            project_local_temporary_overlay: self.project_local_temporary_overlay
+                || other.project_local_temporary_overlay,
         }
+    }
+
+    /// Three-flag `project-shared` `--source` predicate over effective flags only (`CQC-API-02`).
+    pub fn matches_project_shared_filter(self) -> bool {
+        self.project_shared_file
+            || self.project_shared_extension
+            || self.project_shared_temporary_overlay
+    }
+
+    /// Three-flag `project-local` `--source` predicate over effective flags only (`CQC-API-02`).
+    pub fn matches_project_local_filter(self) -> bool {
+        self.project_local_file
+            || self.project_local_extension
+            || self.project_local_temporary_overlay
     }
 }
 
@@ -1752,6 +1774,92 @@ mod tests {
     }
 
     #[test]
+    fn project_temporary_overlay_flags_union_origin_and_filters() {
+        let shared_temp = SourceFlags {
+            project_shared_temporary_overlay: true,
+            ..SourceFlags::default()
+        };
+        let local_temp = SourceFlags {
+            project_local_temporary_overlay: true,
+            ..SourceFlags::default()
+        };
+        assert_eq!(shared_temp.effective_origin(), EffectiveOrigin::Workspace);
+        assert_eq!(local_temp.effective_origin(), EffectiveOrigin::Workspace);
+        assert!(shared_temp.matches_project_shared_filter());
+        assert!(!shared_temp.matches_project_local_filter());
+        assert!(local_temp.matches_project_local_filter());
+        assert!(!local_temp.matches_project_shared_filter());
+
+        let root_temp = SourceFlags {
+            temporary_overlay: true,
+            ..SourceFlags::default()
+        };
+        assert_eq!(root_temp.effective_origin(), EffectiveOrigin::Global);
+        assert!(!root_temp.matches_project_shared_filter());
+        assert!(!root_temp.matches_project_local_filter());
+        assert_eq!(
+            root_temp.union(shared_temp).effective_origin(),
+            EffectiveOrigin::Mixed
+        );
+
+        let shared_layers = [
+            SourceFlags { project_shared_file: true, ..SourceFlags::default() },
+            SourceFlags { project_shared_extension: true, ..SourceFlags::default() },
+            shared_temp,
+        ];
+        let local_layers = [
+            SourceFlags { project_local_file: true, ..SourceFlags::default() },
+            SourceFlags { project_local_extension: true, ..SourceFlags::default() },
+            local_temp,
+        ];
+        for flags in shared_layers {
+            assert!(flags.matches_project_shared_filter());
+            assert!(!flags.matches_project_local_filter());
+        }
+        for flags in local_layers {
+            assert!(flags.matches_project_local_filter());
+            assert!(!flags.matches_project_shared_filter());
+        }
+
+        let all_thirteen = [
+            SourceFlags { built_in_default: true, ..SourceFlags::default() },
+            SourceFlags { preset_default: true, ..SourceFlags::default() },
+            SourceFlags { file: true, ..SourceFlags::default() },
+            SourceFlags { preset_override: true, ..SourceFlags::default() },
+            SourceFlags { environment_override: true, ..SourceFlags::default() },
+            SourceFlags { extension_override: true, ..SourceFlags::default() },
+            root_temp,
+            shared_layers[0],
+            shared_layers[1],
+            shared_temp,
+            local_layers[0],
+            local_layers[1],
+            local_temp,
+        ]
+        .into_iter()
+        .fold(SourceFlags::default(), SourceFlags::union);
+        assert_eq!(
+            all_thirteen,
+            SourceFlags {
+                built_in_default: true,
+                preset_default: true,
+                file: true,
+                preset_override: true,
+                environment_override: true,
+                extension_override: true,
+                temporary_overlay: true,
+                project_shared_file: true,
+                project_shared_extension: true,
+                project_shared_temporary_overlay: true,
+                project_local_file: true,
+                project_local_extension: true,
+                project_local_temporary_overlay: true,
+            }
+        );
+        assert_eq!(all_thirteen.effective_origin(), EffectiveOrigin::Mixed);
+    }
+
+    #[test]
     fn sourced_effective_origin_uses_only_proven_effective_flags() {
         let key = PresentationKey::new("sourced_test.value", FieldPath::new(&["test", "value"]));
         let project = SourceFlags { project_shared_file: true, ..SourceFlags::default() };
@@ -1805,8 +1913,10 @@ mod tests {
             extension_override: true,
             temporary_overlay: true,
             project_shared_extension: true,
+            project_shared_temporary_overlay: true,
             project_local_file: true,
             project_local_extension: true,
+            project_local_temporary_overlay: true,
             preset_override: true,
             environment_override: true,
             ..SourceFlags::default()
@@ -1823,8 +1933,10 @@ mod tests {
                 temporary_overlay: true,
                 project_shared_file: true,
                 project_shared_extension: true,
+                project_shared_temporary_overlay: true,
                 project_local_file: true,
                 project_local_extension: true,
+                project_local_temporary_overlay: true,
             }
         );
         assert_eq!(union.effective_origin(), EffectiveOrigin::Mixed);

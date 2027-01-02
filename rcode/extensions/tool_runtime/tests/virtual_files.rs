@@ -2642,7 +2642,7 @@ async fn approval_preview_virtual_config_write() {
         .subscribe_session(SessionId::new("session-1"))
         .unwrap();
     let scope = caller(&root);
-    let path = "config://values/tool_runtime.default_timeout_ms";
+    let path = "config://global/values/tool_runtime.default_timeout_ms";
     let content = "[tool_runtime]\ndefault_timeout_ms = \"30s\"\n# unicode ✓\n";
     let config_for_check = config.clone();
     let (results, approvals) = execute_with_approval(
@@ -2688,7 +2688,7 @@ async fn approval_preview_virtual_config_write() {
         format!("wrote {} bytes to {path}", content.len())
     );
     let state = config.0.lock().unwrap();
-    assert_eq!(state.files["values/tool_runtime.default_timeout_ms"].0, content);
+    assert_eq!(state.files["global/values/tool_runtime.default_timeout_ms"].0, content);
     assert_eq!(state.commits.len(), 1);
     assert!(state.requests.iter().any(|request| request.intent == FileOperation::Write));
 }

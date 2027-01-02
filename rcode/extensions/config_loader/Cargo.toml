@@ -14,6 +14,7 @@ rcode-config-contract = { path = "../../contracts/config", features = ["editor"]
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }
 rcode-skills-contract = { path = "../../contracts/skills" }
+rcode-workspace-trust-contract = { path = "../../contracts/workspace_trust" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

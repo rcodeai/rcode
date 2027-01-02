@@ -811,6 +811,7 @@ mod tests {
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
             dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
             workspace_lease: Mutex::new(None),
+            workspace_membership: Mutex::new(None),
         });
         WakeFixture {
             runtime,

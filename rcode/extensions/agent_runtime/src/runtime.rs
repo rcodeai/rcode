@@ -546,6 +546,9 @@ pub(crate) struct SessionHandle {
     pub(crate) dispatch_traces: crate::dispatch_trace::DispatchTraces,
     /// Workspace projection lease held for this live incarnation and released once on close.
     pub(crate) workspace_lease: Mutex<Option<WorkspaceProjectionLease>>,
+    /// Shared Workspace Scope membership token held for this live incarnation (`PROTO-API-06`).
+    pub(crate) workspace_membership:
+        Mutex<Option<crate::workspace_scopes::WorkspaceMembership>>,
 }
 
 impl SessionHandle {
@@ -1573,6 +1576,7 @@ fn resolve_metadata_patch(
 /// Shared runtime state behind weak root-service bindings.
 pub(crate) struct RuntimeCore {
     pub(crate) root: Scope,
+    pub(crate) workspace_scopes: Arc<crate::workspace_scopes::WorkspaceScopeRegistry>,
     pub(crate) fallback_store: Arc<InMemorySessionStore>,
     /// Composition-local CQC registration retained for effective and pinned snapshot reads.
     pub(crate) config_bindings: Arc<AgentRuntimeBindings>,
@@ -1639,8 +1643,10 @@ impl RuntimeCore {
         let (producer_wakeup, _) = watch::channel(0u64);
         let (run_alive, _) = watch::channel(false);
         let (deletion_wakeup, _) = watch::channel(0u64);
+        let workspace_scopes = crate::workspace_scopes::WorkspaceScopeRegistry::new(root.clone());
         let runtime = Arc::new(Self {
             root,
+            workspace_scopes,
             config_bindings,
             main_roles_cache: Mutex::new(None),
             activated: AtomicBool::new(false),
@@ -1851,6 +1857,9 @@ impl RuntimeCore {
     pub(crate) fn register(&self, scope: &Scope) -> CoreResult<()> {
         let runtime = self.this();
 
+        let workspace_scopes: Arc<dyn rcode_protocol::WorkspaceScopes> =
+            self.workspace_scopes.clone();
+        scope.register_service::<dyn rcode_protocol::WorkspaceScopes>(workspace_scopes)?;
         let service = Arc::new(RuntimeServiceBinding::new(&runtime));
         scope.register_service::<RuntimeServiceBinding>(Arc::clone(&service))?;
         let controller: Arc<dyn SessionController> = service.clone();
@@ -2975,6 +2984,7 @@ impl RuntimeCore {
         }
         self.close_session_approvals(session_id);
         lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
+        Self::release_workspace_membership(&handle);
         Some(handle)
     }
 
@@ -3010,6 +3020,7 @@ impl RuntimeCore {
             balance.session_closed(&handle.session_id, handle.scope.id());
         }
         self.close_session_approvals(&handle.session_id);
+        Self::release_workspace_membership(handle);
         Self::release_workspace_lease(handle);
         self.publish_live_session_count_updated().await;
         true
@@ -3861,6 +3872,7 @@ impl RuntimeCore {
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
             dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
             workspace_lease: Mutex::new(None),
+            workspace_membership: Mutex::new(None),
         });
 
         (handle, queue_rx)
@@ -3975,6 +3987,7 @@ impl RuntimeCore {
                 return Err(deleting_session_error());
             }
             let mut sessions = lock_or_recover(&self.sessions);
+            self.bind_workspace_membership(&handle);
             self.spawn_worker(&handle, queue_rx);
             sessions.insert(session_id.clone(), Arc::clone(&handle));
             self.register_agent_mailbox(&session_id, &handle.agent_id, &handle.root_mailbox);
@@ -3999,6 +4012,7 @@ impl RuntimeCore {
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
                 handle.scope.cancel();
                 Self::release_workspace_lease(&handle);
+                Self::release_workspace_membership(&handle);
                 if removed {
                     if let Some(balance) = self.root.service::<dyn rcode_protocol::BalanceService>() {
                         balance.session_closed(&session_id, handle.scope.id());
@@ -4055,6 +4069,25 @@ impl RuntimeCore {
     fn release_workspace_lease(handle: &SessionHandle) {
         if let Some(lease) = lock_or_recover(&handle.workspace_lease).take() {
             lease.release();
+        }
+    }
+
+    /// Acquires and attaches this handle's shared Workspace Scope membership before live
+    /// admission (`AGT-API-03`, `PROTO-API-06`). Independent of `WorkspaceProjectionLease`.
+    fn bind_workspace_membership(&self, handle: &Arc<SessionHandle>) {
+        let meta = handle.meta();
+        let membership = self.workspace_scopes.bind(
+            &handle.session_id,
+            handle.scope.id(),
+            meta.directory.as_deref(),
+        );
+        *lock_or_recover(&handle.workspace_membership) = membership;
+    }
+
+    /// Releases the handle's Workspace Scope membership at most once; never fails or blocks close.
+    fn release_workspace_membership(handle: &SessionHandle) {
+        if let Some(mut membership) = lock_or_recover(&handle.workspace_membership).take() {
+            membership.release();
         }
     }
 
@@ -4171,6 +4204,7 @@ impl RuntimeCore {
                 return Ok((Arc::clone(existing), false));
             }
             *lock_or_recover(&handle.workspace_lease) = workspace_lease;
+            self.bind_workspace_membership(&handle);
             self.spawn_worker(&handle, queue_rx);
             sessions.insert(session_id.clone(), Arc::clone(&handle));
             self.register_agent_mailbox(session_id, &handle.agent_id, &handle.root_mailbox);
@@ -4584,6 +4618,7 @@ impl RuntimeCore {
             )
             .await;
         }
+        self.workspace_scopes.retire_all();
         if !failures.is_empty() {
             return Err(CoreError::External {
                 extension: SOURCE.to_string(),

@@ -10,10 +10,11 @@ use super::{VirtualFileRouteKind, VirtualFileTokenKind};
 use crate::provenance::AcceptedProof;
 use crate::{LoaderCore, Scope};
 use rcode_config_contract::{
-    parse_editor_path, BindingGraph, BindingRegistry, DisplayRole, Disclosure, GuideSource,
-    InputSyntax, MapKeyCompletion, PersistenceSensitivity, PresentationBatch, PresentationMetadata,
-    PresentationRequest, PresentationView, ProtectedPath, ProtectedPathSegment, SafeDisplayValue,
-    UnknownFields,
+    parse_editor_path, BindingGraph, BindingRegistry, Disclosure, DisplayRole, EffectiveOrigin,
+    FieldScope, FieldSourceEvidence, GuideSource, InputSyntax, MapKeyCompletion,
+    PersistenceSensitivity, PresentationBatch, PresentationEvidence, PresentationInput,
+    PresentationMetadata, PresentationRequest, PresentationView, ProtectedPath,
+    ProtectedPathSegment, SafeDisplayValue, UnknownFields,
 };
 use rcode_core::ConfigPath;
 use rcode_protocol::{StatusValueDemand, StatusValueKind, StatusVariableDeclaration};
@@ -55,6 +56,8 @@ pub(super) struct RenderedValue {
     /// Released pending activation disclosure: `Some(true)` for a disclosed pending value,
     /// `Some(false)` for a released absence of pending difference, `None` when withheld.
     pub(super) pending: Option<bool>,
+    /// Released effective-origin provenance from `row.effective_origin` (`CQC-ACC-48`).
+    pub(super) effective_origin: Disclosure<EffectiveOrigin>,
     /// Final persistence-sensitivity classification (never exposes a value).
     pub(super) sensitivity: SensitivityClass,
 }
@@ -166,7 +169,7 @@ fn exact_metadata_at(
         })
 }
 
-fn metadata_at(graph: &BindingGraph, path: &ConfigPath) -> Option<PresentationMetadata> {
+pub(super) fn metadata_at(graph: &BindingGraph, path: &ConfigPath) -> Option<PresentationMetadata> {
     exact_metadata_at(graph, path.segments())
 }
 
@@ -220,11 +223,16 @@ pub(super) fn definition_json(graph: &BindingGraph, path: &ConfigPath) -> Option
         Some(uri) => format!(",\"guide_uri\":{}", json_value(&uri)),
         None => String::new(),
     };
+    let scope_name = match graph.field_scope(path) {
+        Some(FieldScope::Workspace) => "workspace",
+        Some(FieldScope::Global) | None => "global",
+    };
     Some(format!(
-        "{{\"key\":{},\"path\":{},\"description\":{},\"syntax\":{}{}}}",
+        "{{\"key\":{},\"path\":{},\"description\":{},\"scope\":{},\"syntax\":{}{}}}",
         json_value(metadata.key().name()),
         json_value(&canonical_dotted(path.segments())),
         json_value(metadata.description()),
+        json_value(scope_name),
         syntax,
         guide_field,
     ))
@@ -765,6 +773,7 @@ impl CapturedValue {
         else {
             return RenderedValue::unavailable(target_class);
         };
+        let effective_origin = row.effective_origin;
         let pending = match row.pending {
             Disclosure::Known(Some(_)) => Some(true),
             Disclosure::Known(None) => Some(false),
@@ -779,40 +788,134 @@ impl CapturedValue {
             }
             _ => None,
         };
-        let released = chosen.filter(|value| !has_display_marker(value));
-        let (value, sensitivity) = match released {
-            Some(value) => {
-                if target_class == SensitivityClass::WriteOnly {
-                    (None, SensitivityClass::WriteOnly)
-                } else {
-                    let shape = classify_selected_shape(registry, &path, &value);
-                    if shape.sensitive {
-                        (None, SensitivityClass::WriteOnly)
-                    } else if target_class == SensitivityClass::Ordinary
-                        && shape.ordinary
-                        && valid_toml_literal(value.as_str())
-                    {
-                        (Some(value), SensitivityClass::Ordinary)
-                    } else {
-                        (None, SensitivityClass::Unknown)
-                    }
-                }
-            }
-            None => (
-                None,
-                if target_class == SensitivityClass::WriteOnly {
-                    SensitivityClass::WriteOnly
-                } else {
-                    SensitivityClass::Unknown
-                },
-            ),
-        };
+        let ReleasedValueParts {
+            value,
+            sensitivity,
+        } = classify_released_value(registry, &path, target_class, chosen);
         RenderedValue {
             value,
             pending,
+            effective_origin,
             sensitivity,
         }
     }
+}
+
+/// Renders the through-project-`Temp` cutoff projection from one detached cutoff snapshot and
+/// exact `Arc`-bound cutoff `field_sources` (`CFG-API-11`, `CQC-ACC-16`). Pending is never
+/// consulted (`pending` evidence is `None`) and only `row.effective` supplies value content.
+pub(super) struct ProjectCutoffView {
+    pub(super) metadata: PresentationMetadata,
+    pub(super) snapshot: Arc<rcode_core::ConfigSnapshot>,
+    pub(super) field_sources: Option<Vec<FieldSourceEvidence>>,
+}
+
+impl ProjectCutoffView {
+    pub(super) async fn render(
+        &self,
+        scope: &Scope,
+        graph: BindingGraph,
+        registry: Option<&BindingRegistry>,
+    ) -> RenderedValue {
+        let Ok(path) = self.metadata.key().path().to_core_path() else {
+            return RenderedValue::unavailable(SensitivityClass::Unknown);
+        };
+        let target_class = classify_target(
+            &graph,
+            &mut SensitivityLookup::new(registry),
+            &path,
+        );
+        let Some(fields) = self.field_sources.clone() else {
+            return RenderedValue::unavailable(target_class);
+        };
+        let evidence = PresentationEvidence::from_member_selection(
+            Arc::clone(&self.snapshot),
+            &self.metadata,
+            PresentationView::Effective,
+            fields,
+            None,
+        );
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            Arc::clone(&self.snapshot),
+            evidence,
+        );
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata: self.metadata.clone(),
+        };
+        let batch = match PresentationBatch::new(vec![(request, input)], graph.clone()) {
+            Ok(batch) => batch,
+            Err(_) => return RenderedValue::unavailable(target_class),
+        };
+        let rows = match batch.dispatch(scope).await {
+            Ok(rows) => rows,
+            Err(_) => return RenderedValue::unavailable(target_class),
+        };
+        let Some(row) = rows
+            .into_iter()
+            .find(|row| row.key == *self.metadata.key())
+        else {
+            return RenderedValue::unavailable(target_class);
+        };
+        let effective_origin = row.effective_origin;
+        let chosen = match &row.effective {
+            Disclosure::Known(value) => Some(value.clone()),
+            Disclosure::Withheld => None,
+        };
+        let ReleasedValueParts {
+            value,
+            sensitivity,
+        } = classify_released_value(registry, &path, target_class, chosen);
+        RenderedValue {
+            value,
+            pending: None,
+            effective_origin,
+            sensitivity,
+        }
+    }
+}
+
+fn classify_released_value(
+    registry: Option<&BindingRegistry>,
+    path: &ConfigPath,
+    target_class: SensitivityClass,
+    chosen: Option<SafeDisplayValue>,
+) -> ReleasedValueParts {
+    let released = chosen.filter(|value| !has_display_marker(value));
+    let (value, sensitivity) = match released {
+        Some(value) => {
+            if target_class == SensitivityClass::WriteOnly {
+                (None, SensitivityClass::WriteOnly)
+            } else {
+                let shape = classify_selected_shape(registry, path, &value);
+                if shape.sensitive {
+                    (None, SensitivityClass::WriteOnly)
+                } else if target_class == SensitivityClass::Ordinary
+                    && shape.ordinary
+                    && valid_toml_literal(value.as_str())
+                {
+                    (Some(value), SensitivityClass::Ordinary)
+                } else {
+                    (None, SensitivityClass::Unknown)
+                }
+            }
+        }
+        None => (
+            None,
+            if target_class == SensitivityClass::WriteOnly {
+                SensitivityClass::WriteOnly
+            } else {
+                SensitivityClass::Unknown
+            },
+        ),
+    };
+    ReleasedValueParts { value, sensitivity }
+}
+
+struct ReleasedValueParts {
+    value: Option<SafeDisplayValue>,
+    sensitivity: SensitivityClass,
 }
 
 impl RenderedValue {
@@ -820,6 +923,7 @@ impl RenderedValue {
         Self {
             value: None,
             pending: None,
+            effective_origin: Disclosure::Withheld,
             sensitivity: if target_class == SensitivityClass::WriteOnly {
                 SensitivityClass::WriteOnly
             } else {
@@ -1035,7 +1139,8 @@ mod tests {
                     FieldPath::new(&["catalog_fixture", "plain"]),
                     &PLAIN_FACT,
                     PersistenceSensitivity::Ordinary,
-                ),
+                )
+                .with_scope(FieldScope::Workspace),
                 field(
                     SECRET_FIELD,
                     FieldPath::new(&["catalog_fixture", "secret"]),
@@ -1298,12 +1403,19 @@ mod tests {
                 ]),
                 _ => return Ok(()),
             };
+            let mut source = rcode_config_contract::SourceFlags::default();
+            for field in payload.request().metadata.field_closure() {
+                let Disclosure::Known(flags) = payload.evidence().source(field) else {
+                    return Ok(());
+                };
+                source = source.union(flags);
+            }
             let row = PresentationRow::new(
                 key,
                 Disclosure::Withheld,
                 Disclosure::Known(value),
                 Disclosure::Known(ApplyTiming::Immediate),
-                Disclosure::Withheld,
+                Disclosure::Known(source),
             );
             payload.push(owner, row)
         })?;
@@ -1404,18 +1516,28 @@ mod tests {
         assert_eq!(filtered[0]["path"], "catalog_fixture.group");
         assert_eq!(filtered[1]["path"], "catalog_fixture.group.child");
 
-        let plain = definition_json(&fixture.graph, &path(&["catalog_fixture", "plain"]))
+        let plain_raw = definition_json(&fixture.graph, &path(&["catalog_fixture", "plain"]))
             .expect("plain definition");
-        let plain: serde_json::Value = serde_json::from_str(&plain).expect("definition JSON");
+        assert!(plain_raw.starts_with(
+            "{\"key\":\"catalog_fixture.plain\",\"path\":\"catalog_fixture.plain\",\"description\":\"plain fixture setting\",\"scope\":\"workspace\",\"syntax\":"
+        ));
+        let plain: serde_json::Value = serde_json::from_str(&plain_raw).expect("definition JSON");
         assert_eq!(
             plain,
             serde_json::json!({
                 "key": "catalog_fixture.plain",
                 "path": "catalog_fixture.plain",
                 "description": "plain fixture setting",
+                "scope": "workspace",
                 "syntax": {"kind": "string"},
             })
         );
+        let secret_value: serde_json::Value = serde_json::from_str(
+            &definition_json(&fixture.graph, &path(&["catalog_fixture", "secret"]))
+                .expect("secret definition"),
+        )
+        .expect("secret JSON");
+        assert_eq!(secret_value["scope"], serde_json::json!("global"));
         let array = definition_json(&fixture.graph, &path(&["catalog_fixture", "array"]))
             .expect("array definition");
         let array: serde_json::Value = serde_json::from_str(&array).expect("array JSON");
@@ -1777,5 +1899,80 @@ mod tests {
         assert!(core
             .capture_value(&scope, &graph, &path(&["config_loader"]))
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn project_cutoff_view_renders_effective_only_and_withholds_unavailable_origin() {
+        let fixture = fixture();
+        let metadata = metadata_at(&fixture.graph, &path(&["catalog_fixture", "plain"]))
+            .expect("plain metadata");
+        let initial = serde_json::json!({
+            "catalog_fixture": {
+                "plain": "raw",
+                "secret": "raw",
+                "credential": "raw",
+                "group": {"child": "raw"},
+                "aggregate": {"secret": "raw"},
+                "array": [],
+                "nested_array": [],
+                "overflow": "raw",
+                "duplicate_table": {"child": "raw"}
+            }
+        })
+        .as_object()
+        .expect("initial object")
+        .clone();
+        let scope = Scope::new_root(initial.clone());
+        let presentation_owner = fixture.owner.clone();
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_scope, payload| {
+                let owner = presentation_owner.clone();
+                Box::pin(async move {
+                    fixture_present(&owner, payload)?;
+                    Ok::<HookOutcome, CoreError>(HookOutcome::Continue)
+                })
+            })
+            .expect("register presentation hook");
+        let field_sources: Vec<FieldSourceEvidence> = metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence {
+                path: *field.path(),
+                source: rcode_config_contract::SourceFlags::default(),
+            })
+            .collect();
+        let snapshot = rcode_core::ConfigSnapshot::detached(initial.clone(), 4, 0);
+        let view = ProjectCutoffView {
+            metadata: metadata.clone(),
+            snapshot,
+            field_sources: Some(field_sources),
+        };
+        let rendered = view
+            .render(&scope, fixture.graph.clone(), Some(&fixture.registry))
+            .await;
+        assert_eq!(rendered.sensitivity, SensitivityClass::Ordinary);
+        assert_eq!(rendered.pending, None);
+        assert_eq!(
+            rendered.effective_origin,
+            Disclosure::Known(EffectiveOrigin::Global)
+        );
+        assert_eq!(
+            rendered.value.expect("effective value released").as_str(),
+            "\"plain-value\""
+        );
+
+        let unavailable = ProjectCutoffView {
+            metadata,
+            snapshot: rcode_core::ConfigSnapshot::detached(serde_json::Map::new(), 4, 0),
+            field_sources: None,
+        };
+        let rendered = unavailable
+            .render(&scope, fixture.graph.clone(), Some(&fixture.registry))
+            .await;
+        assert_eq!(rendered.sensitivity, SensitivityClass::Unknown);
+        assert!(rendered.value.is_none());
+        assert_eq!(rendered.pending, None);
+        assert_eq!(rendered.effective_origin, Disclosure::Withheld);
     }
 }

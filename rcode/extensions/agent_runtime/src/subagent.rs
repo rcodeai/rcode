@@ -3918,6 +3918,7 @@ mod report_continuation_quota_tests {
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
             dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
             workspace_lease: StdMutex::new(None),
+            workspace_membership: StdMutex::new(None),
         });
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
 

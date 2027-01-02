@@ -96,6 +96,8 @@ impl TrustCommand {
                             generation: 0,
                             permission_version: row.permission_version,
                             permissions: row.permissions.clone(),
+                            revocation_generations: Default::default(),
+                            revocations_known: false,
                         }
                         .summary();
                         let ids = join_ids(&row.permissions);

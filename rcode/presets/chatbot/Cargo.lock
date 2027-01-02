@@ -2989,6 +2989,7 @@ dependencies = [
  "rcode-core",
  "rcode-protocol",
  "rcode-skills-contract",
+ "rcode-workspace-trust-contract",
  "rustix",
  "serde",
  "serde_json",

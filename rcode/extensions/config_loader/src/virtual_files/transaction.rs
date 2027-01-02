@@ -5,7 +5,7 @@
 //! calls these helpers directly; they never acquire that mutex a second time and never emit an
 //! operation identity, message, or activity completion.
 
-use super::{VirtualFileRouteKind, VirtualFileTokenKind};
+use super::{VirtualFileRouteKind, VirtualFileTargetKey, VirtualFileTokenKind};
 use crate::provenance::AcceptedProof;
 use crate::transaction::OverlayEdit;
 use crate::{lock, LoaderCore, Scope};
@@ -40,8 +40,34 @@ impl LoaderCore {
         canonical: &str,
         kind: VirtualFileTokenKind,
     ) -> VirtualFileVersion {
+        self.virtual_file_token_for(&VirtualFileTargetKey::Global, route, canonical, kind)
+    }
+
+    /// Target-bound token issuance distinguishing Global from exact `(canonical_cwd, ProjectFile)`
+    /// so project tokens can never replay across workspaces or project targets (`CFG-API-11`).
+    pub(crate) fn virtual_file_token_for(
+        &self,
+        target: &VirtualFileTargetKey,
+        route: VirtualFileRouteKind,
+        canonical: &str,
+        kind: VirtualFileTokenKind,
+    ) -> VirtualFileVersion {
+        self.virtual_file_token_with_binding(target, route, canonical, kind, None)
+    }
+
+    /// Issues a token additionally bound to one accepted project publication binding.
+    pub(crate) fn virtual_file_token_with_binding(
+        &self,
+        target: &VirtualFileTargetKey,
+        route: VirtualFileRouteKind,
+        canonical: &str,
+        kind: VirtualFileTokenKind,
+        binding: Option<crate::workspace::editor::ProjectVfsBinding>,
+    ) -> VirtualFileVersion {
         let mut state = lock(&self.state);
-        state.virtual_files.issue(route, canonical, kind)
+        state
+            .virtual_files
+            .issue_with_binding(target, route, canonical, kind, binding)
     }
 
     /// Issues or reuses the stable opaque `guides` read token bound to the exact composed public
@@ -134,7 +160,13 @@ impl LoaderCore {
             let state = lock(&self.state);
             if !state
                 .virtual_files
-                .verify_commit(&expected_version, route, canonical, expected_kind)
+                .verify_commit(
+                    &VirtualFileTargetKey::Global,
+                    &expected_version,
+                    route,
+                    canonical,
+                    expected_kind,
+                )
             {
                 return Err(EditorError::Conflict);
             }
@@ -171,6 +203,7 @@ impl LoaderCore {
         {
             let state = lock(&self.state);
             if !state.virtual_files.verify_commit(
+                &VirtualFileTargetKey::Global,
                 &expected_version,
                 VirtualFileRouteKind::Batch,
                 canonical,
@@ -209,7 +242,7 @@ fn map_capture_error(error: CoreError) -> EditorError {
 
 #[cfg(test)]
 mod tests {
-    use super::{VirtualFileRouteKind, VirtualFileTokenKind};
+    use super::{VirtualFileRouteKind, VirtualFileTargetKey, VirtualFileTokenKind};
     use crate::{lock, LoaderCore};
     use rcode_config_contract::EditorError;
     use rcode_core::{ConfigDocument, ConfigPath, Scope};
@@ -357,8 +390,12 @@ mod tests {
         assert!(matches!(wrong_kind, Err(EditorError::Conflict)));
 
         let state = lock(&core.state);
-        assert!(state
-            .virtual_files
-            .verify(&blind, VirtualFileRouteKind::Values, "demo.value", VirtualFileTokenKind::BlindWrite));
+        assert!(state.virtual_files.verify(
+            &VirtualFileTargetKey::Global,
+            &blind,
+            VirtualFileRouteKind::Values,
+            "demo.value",
+            VirtualFileTokenKind::BlindWrite
+        ));
     }
 }

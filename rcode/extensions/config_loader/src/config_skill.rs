@@ -21,7 +21,7 @@ pub(crate) const SKILL_ID: &str = "config";
 /// Stable trusted extension skill source identifier (`CFG-API-12`).
 pub(crate) const SOURCE_ID: &str = "config_loader";
 /// Static declaration version; never derived from lazy guide bytes (`SKC-API-01`).
-const SKILL_VERSION: &str = "1";
+const SKILL_VERSION: &str = "2";
 /// Lazy embedded Markdown guide served only for `SkillResourceKind::Body`.
 pub(crate) const GUIDE: &str = include_str!("config_skill.md");
 

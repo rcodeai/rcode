@@ -133,16 +133,16 @@ fn parser_and_policy_preserve_exact_opaque_paths() {
 #[test]
 fn virtual_policy_ordered_explicit_matches_and_config_wildcard() {
     let policy = VirtualFilePolicy { rules: vec![
-        VirtualFileRule { path: "config://values/tool_runtime.*".into(), operation: Some(FileOperation::Read), action: FileAction::Ask },
-        VirtualFileRule { path: "config://values/tool_runtime.timeout".into(), operation: None, action: FileAction::Deny },
-        VirtualFileRule { path: "config://values/tool_runtime.*".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://global/values/tool_runtime.*".into(), operation: Some(FileOperation::Read), action: FileAction::Ask },
+        VirtualFileRule { path: "config://global/values/tool_runtime.timeout".into(), operation: None, action: FileAction::Deny },
+        VirtualFileRule { path: "config://global/values/tool_runtime.*".into(), operation: None, action: FileAction::Allow },
         VirtualFileRule { path: "config://*".into(), operation: None, action: FileAction::Deny },
     ] };
     policy.validate().unwrap();
-    assert_eq!(policy.action("config://values/tool_runtime.timeout", FileOperation::Read), Some(FileAction::Ask));
-    assert_eq!(policy.action("CONFIG://values/tool_runtime.timeout", FileOperation::Edit), Some(FileAction::Deny));
-    assert_eq!(policy.action("config://values/tool_runtime.debug", FileOperation::Write), Some(FileAction::Allow));
-    assert_eq!(policy.action("config://values/other", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://global/values/tool_runtime.timeout", FileOperation::Read), Some(FileAction::Ask));
+    assert_eq!(policy.action("CONFIG://global/values/tool_runtime.timeout", FileOperation::Edit), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://global/values/tool_runtime.debug", FileOperation::Write), Some(FileAction::Allow));
+    assert_eq!(policy.action("config://global/values/other", FileOperation::Read), Some(FileAction::Deny));
     assert_eq!(policy.action("config://anything", FileOperation::Read), Some(FileAction::Deny));
     assert_eq!(policy.action("notes://values/tool_runtime.timeout", FileOperation::Read), None);
     assert_eq!(policy.action("config://", FileOperation::Read), None);
@@ -151,14 +151,14 @@ fn virtual_policy_ordered_explicit_matches_and_config_wildcard() {
 #[test]
 fn virtual_policy_terminal_escape_matches_one_literal_star() {
     let policy = VirtualFilePolicy { rules: vec![
-        VirtualFileRule { path: "config://values/tool_runtime.\\*".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://global/values/tool_runtime.\\*".into(), operation: None, action: FileAction::Allow },
     ] };
     policy.validate().unwrap();
-    assert_eq!(policy.action("config://values/tool_runtime.*", FileOperation::Read), Some(FileAction::Allow));
-    assert_eq!(policy.action("config://values/tool_runtime.", FileOperation::Read), None);
-    assert_eq!(policy.action("config://values/tool_runtime.*suffix", FileOperation::Read), None);
-    assert_eq!(policy.action("config://values/tool_runtime.\\plain", FileOperation::Read), None);
-    assert_eq!(policy.action("config://values/tool_runtime.\\*", FileOperation::Read), None);
+    assert_eq!(policy.action("config://global/values/tool_runtime.*", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(policy.action("config://global/values/tool_runtime.", FileOperation::Read), None);
+    assert_eq!(policy.action("config://global/values/tool_runtime.*suffix", FileOperation::Read), None);
+    assert_eq!(policy.action("config://global/values/tool_runtime.\\plain", FileOperation::Read), None);
+    assert_eq!(policy.action("config://global/values/tool_runtime.\\*", FileOperation::Read), None);
     let exact_star = VirtualFilePolicy { rules: vec![
         VirtualFileRule { path: "config://\\*".into(), operation: None, action: FileAction::Allow },
     ] };
@@ -170,25 +170,25 @@ fn virtual_policy_terminal_escape_matches_one_literal_star() {
 #[test]
 fn virtual_policy_internal_star_and_trailing_slash_are_literal() {
     let policy = VirtualFilePolicy { rules: vec![
-        VirtualFileRule { path: "config://values/*/key".into(), operation: None, action: FileAction::Ask },
-        VirtualFileRule { path: "config://values/".into(), operation: None, action: FileAction::Allow },
-        VirtualFileRule { path: "config://values/*".into(), operation: None, action: FileAction::Deny },
+        VirtualFileRule { path: "config://global/values/*/key".into(), operation: None, action: FileAction::Ask },
+        VirtualFileRule { path: "config://global/values/".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://global/values/*".into(), operation: None, action: FileAction::Deny },
     ] };
     policy.validate().unwrap();
-    assert_eq!(policy.action("config://values/*/key", FileOperation::Read), Some(FileAction::Ask));
-    assert_eq!(policy.action("config://values/a/key", FileOperation::Read), Some(FileAction::Deny));
-    assert_eq!(policy.action("config://values/", FileOperation::Read), Some(FileAction::Allow));
-    assert_eq!(policy.action("config://values/other", FileOperation::Read), Some(FileAction::Deny));
-    assert_eq!(policy.action("config://values/*/key/extra", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://global/values/*/key", FileOperation::Read), Some(FileAction::Ask));
+    assert_eq!(policy.action("config://global/values/a/key", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://global/values/", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(policy.action("config://global/values/other", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://global/values/*/key/extra", FileOperation::Read), Some(FileAction::Deny));
 }
 
 #[test]
 fn virtual_rule_validation_accepts_match_text_and_rejects_reserved_schemes() {
     VirtualFilePolicy { rules: vec![
         VirtualFileRule { path: "config://*".into(), operation: None, action: FileAction::Allow },
-        VirtualFileRule { path: "config://values/tool_runtime.*".into(), operation: Some(FileOperation::Write), action: FileAction::Ask },
-        VirtualFileRule { path: "config://values/tool_runtime.\\*".into(), operation: None, action: FileAction::Deny },
-        VirtualFileRule { path: "config://values/*/key".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://global/values/tool_runtime.*".into(), operation: Some(FileOperation::Write), action: FileAction::Ask },
+        VirtualFileRule { path: "config://global/values/tool_runtime.\\*".into(), operation: None, action: FileAction::Deny },
+        VirtualFileRule { path: "config://global/values/*/key".into(), operation: None, action: FileAction::Allow },
     ] }.validate().unwrap();
     for path in ["https://*", "config://", "x://*", "config:/suffix", "bad_scheme://x"] {
         assert!(

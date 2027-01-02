@@ -9,6 +9,7 @@
 
 ## Tests
 - [x] Cover trait bounds, root registration/lookup, membership independence, uncached snapshots, and summary outputs (`WTC-ACC-01`).
+- [x] Add `revocation_generations: BTreeMap<String, u64>` and `revocations_known: bool` to `WorkspaceTrustSnapshot` (`contracts/workspace_trust/src/lib.rs`) without changing `is_granted`/`summary` behavior, migrate `WorkspaceTrustSnapshot` struct literals/test doubles in WTC, WTR, Loader, and consumer tests to supply stamp fields, and add `WTC-ACC-01` tests for uncached `revocations_known == false`, baseline absent-key = stamp `0` when `revocations_known`, unchanged `summary()`, and pure in-memory stamp DTO construction (`WTC-API-01`, `WTC-ACC-01`).
 - [x] Cover exact wildcard sets/counts (`*`, `config.*` = 8, `config.local.*` = 4, `instructions.*` = 2, `config.*.skills` = 2), invalid/zero-match tables (`*.skills`, `config.s*`, empty segments), and suggestion ordering/deduplication (`WTC-ACC-02`, `WTC-ACC-03`).
 - [x] Cover catalog validation, `active_ids` bounds, and pure migration matrices (quantifiers, groups, precedence, same-step `S_v` isolation, retirement, `None` non-grant, input immutability on `Ok`/`Err`, v0/future/bad-ID errors, non-replay of current revokes) (`WTC-ACC-04`, `WTC-ACC-05`).
 - [ ] Verify zero-runtime/FS/env tests and clean dependency manifest; run targeted `cargo test -p rcode-workspace-trust-contract` and `cargo clippy -p rcode-workspace-trust-contract --all-targets -- -D warnings` (`WTC-ACC-06`).

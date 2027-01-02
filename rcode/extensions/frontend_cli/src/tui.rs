@@ -11,8 +11,8 @@ use crate::config::{
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OutputKind,
-    SessionNoticeOrigin, SessionNoticeSource, Surface, UiView,
+    AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OperationNoticeDelivery,
+    OutputKind, SessionNoticeOrigin, SessionNoticeSource, Surface, UiView,
 };
 use async_trait::async_trait;
 use crossterm::event::{
@@ -64,6 +64,10 @@ mod prompt_tests;
 use self::approval_panel::{ApprovalAction, ApprovalMode, TuiApproval};
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
+/// Bounded retained Global and per-Workspace operation notice histories (`CLI-API-07`, `CLI-ACC-28`).
+const MAX_NOTICE_HISTORY_ENTRIES: usize = MAX_TRANSCRIPT_LINES;
+/// Notice blocks live outside session `next_block` numbering so merged anchors never collide.
+const NOTICE_BLOCK_BASE: u64 = 1 << 63;
 const TRIM_BATCH_LINES: usize = 512;
 const MAX_INPUT_LINES: usize = 6;
 const SUBAGENT_COMPLETION_KEY: &str = "subagent_id"; // CLI-API-06
@@ -80,6 +84,14 @@ fn next_transcript_generation() -> u64 {
             generation.checked_add(1)
         })
         .expect("TUI transcript generation exhausted")
+}
+
+static LOCAL_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_NOTICE_BLOCK: AtomicU64 = AtomicU64::new(NOTICE_BLOCK_BASE);
+fn next_local_receipt_seq() -> u64 {
+    LOCAL_RECEIPT_SEQ
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |seq| seq.checked_add(1))
+        .expect("TUI local receipt sequence exhausted")
 }
 
 fn char_display_width(ch: char) -> usize {
@@ -1957,6 +1969,7 @@ fn session_notice_projection(
     (format!("{label} {body}"), label.len())
 }
 
+#[derive(Clone)]
 struct TuiLine {
     // The original transcript line is retained independently of its display projection.
     text: String,
@@ -1977,9 +1990,10 @@ struct TuiLine {
     operation: Option<OperationMeta>,
     // Captured local `HH:mm:ss` receipt clock retained once per operation notice.
     receipt_time: Option<Arc<str>>,
+    // Monotonic local creation order used to merge retained notices with session blocks.
+    receipt_seq: u64,
     formatted: Option<Arc<StyledText>>,
     formatted_range: Option<Range<usize>>,
-
 }
 impl TuiLine {
     fn source(
@@ -2008,6 +2022,7 @@ impl TuiLine {
             notification_kind: None,
             operation: None,
             receipt_time: None,
+            receipt_seq: next_local_receipt_seq(),
             formatted: None,
             formatted_range: None,
         }
@@ -2031,6 +2046,7 @@ impl TuiLine {
             notification_kind: None,
             operation: None,
             receipt_time: None,
+            receipt_seq: next_local_receipt_seq(),
             formatted: None,
             formatted_range: None,
         }
@@ -4072,6 +4088,41 @@ struct SessionTranscript {
     reading: transcript_reading::TranscriptReading,
     history_seeded: bool,
 }
+
+/// One retained `operation.message` entry outside per-session transcripts (`CLI-ACC-28`).
+struct NoticeEntry {
+    event_id: Option<u64>,
+    receipt_seq: u64,
+    lines: Vec<TuiLine>,
+}
+
+/// Bounded, single-copy notice history with receipt-overlap dedup (`CLI-API-07`, `CLI-ACC-28`).
+#[derive(Default)]
+struct NoticeHistory {
+    entries: Vec<NoticeEntry>,
+    seen_event_ids: HashSet<u64>,
+}
+
+impl NoticeHistory {
+    fn push(&mut self, entry: NoticeEntry) -> bool {
+        if let Some(event_id) = entry.event_id {
+            if !self.seen_event_ids.insert(event_id) {
+                return false;
+            }
+        }
+        self.entries.push(entry);
+        if self.entries.len() > MAX_NOTICE_HISTORY_ENTRIES {
+            let excess = self.entries.len() - MAX_NOTICE_HISTORY_ENTRIES;
+            for evicted in self.entries.drain(..excess) {
+                if let Some(event_id) = evicted.event_id {
+                    self.seen_event_ids.remove(&event_id);
+                }
+            }
+        }
+        true
+    }
+}
+
 
 impl Default for SessionTranscript {
     fn default() -> Self {
@@ -6946,6 +6997,9 @@ struct TuiModel {
     focused_session_id: Option<String>,
     global_transcript: SessionTranscript,
     session_transcripts: HashMap<String, SessionTranscript>,
+    global_notices: NoticeHistory,
+    workspace_notices: HashMap<ScopeId, NoticeHistory>,
+    focused_workspace_scope: Option<ScopeId>,
     viewport_height: usize,
     viewport_width: usize,
     transcript_viewport_width: usize,
@@ -7045,6 +7099,9 @@ impl TuiModel {
             focused_session_id: None,
             global_transcript: SessionTranscript::default(),
             session_transcripts: HashMap::new(),
+            global_notices: NoticeHistory::default(),
+            workspace_notices: HashMap::new(),
+            focused_workspace_scope: None,
             viewport_height: 0,
             viewport_width: 0,
             transcript_viewport_width: 0,
@@ -8062,69 +8119,6 @@ impl TuiModel {
         jiff::Timestamp::now()
     }
 
-    fn push_operation(
-        &mut self,
-        kind: OutputKind,
-        content: &str,
-        stream_chunk: bool,
-        notification_kind: &'static str,
-        status: ActivityStatus,
-        prefix_len: usize,
-    ) -> bool {
-        if content.is_empty() {
-            return false;
-        }
-        let receipt: Arc<str> = Arc::from(format_receipt_hms(self.receipt_now()));
-        let line_kind = match kind {
-            OutputKind::Content => LineKind::Text,
-            OutputKind::Notice => LineKind::Notice,
-            OutputKind::Error => LineKind::Error,
-        };
-        let existing_block = stream_chunk
-            .then(|| self.streams.generic.as_ref())
-            .flatten()
-            .filter(|cursor| cursor.kind == line_kind)
-            .map(|cursor| cursor.block);
-        let first_block = existing_block.unwrap_or(self.streams.next_block + 1);
-        self.push_with_operation(
-            kind,
-            content,
-            stream_chunk,
-            Some(OperationMeta { status, prefix_len }),
-        );
-        let last_block = self.streams.next_block;
-        let scan_start = if existing_block.is_some() {
-            0
-        } else {
-            let mut start = self.lines.len();
-            while start > 0 {
-                let line = &self.lines[start - 1];
-                let recent = line.block.is_some_and(|block| block >= first_block)
-                    || (line.block.is_none()
-                        && line.display_order.1 == 2
-                        && line.display_order.0 >= first_block);
-                if !recent {
-                    break;
-                }
-                start -= 1;
-            }
-            start
-        };
-        for line in &mut self.lines[scan_start..] {
-            if line.block.is_some_and(|block| (first_block..=last_block).contains(&block))
-                || (line.block.is_none()
-                    && line.display_order.1 == 2
-                    && (first_block..=last_block).contains(&line.display_order.0))
-            {
-                line.notification_kind = Some(notification_kind);
-                if line.block.is_some() {
-                    line.receipt_time = Some(Arc::clone(&receipt));
-                }
-            }
-        }
-        true
-    }
-
     fn push_session_notice(
         &mut self,
         session_id: Option<&SessionId>,
@@ -8444,6 +8438,143 @@ impl TuiModel {
                 self.highlight,
             );
         }
+    }
+
+    /// Records one accepted `operation.message` once into its owning Global or Workspace history.
+    fn record_operation_notice(&mut self, notice: &OperationNoticeDelivery) -> bool {
+        let is_global = notice.origin_scope_id == notice.root_scope_id;
+        self.record_notice_entry(
+            &notice.content,
+            notice.kind,
+            notice.notification_kind,
+            notice.status,
+            notice.prefix_len,
+            Some(notice.event_id),
+            if is_global { None } else { Some(notice.origin_scope_id) },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_notice_entry(
+        &mut self,
+        content: &str,
+        kind: OutputKind,
+        notification_kind: &'static str,
+        status: ActivityStatus,
+        prefix_len: usize,
+        event_id: Option<u64>,
+        workspace_scope: Option<ScopeId>,
+    ) -> bool {
+        if content.is_empty() {
+            return false;
+        }
+        let receipt: Arc<str> = Arc::from(format_receipt_hms(self.receipt_now()));
+        let receipt_seq = next_local_receipt_seq();
+        let mut lines = Vec::new();
+        let mut stream_open = false;
+        let mut streams = TranscriptStreams::default();
+        push_transcript_with_answer(
+            &mut lines,
+            &mut stream_open,
+            &mut streams,
+            kind,
+            content,
+            false,
+            self.highlight,
+            false,
+            Some(OperationMeta {
+                status,
+                prefix_len,
+            }),
+        );
+        finish_generic_transcript(&mut lines, &mut streams, self.highlight);
+        lines.retain(|line| line.block.is_some());
+        let block = NEXT_NOTICE_BLOCK.fetch_add(1, Ordering::Relaxed);
+        for (source_line, line) in lines.iter_mut().enumerate() {
+            line.block = Some(block);
+            line.source_line = source_line;
+            line.display_order = (block, 0);
+            line.notification_kind = Some(notification_kind);
+            line.receipt_time = Some(Arc::clone(&receipt));
+            line.receipt_seq = receipt_seq;
+        }
+        let entry = NoticeEntry {
+            event_id,
+            receipt_seq,
+            lines,
+        };
+        let stored = match workspace_scope {
+            None => self.global_notices.push(entry),
+            Some(scope) => self
+                .workspace_notices
+                .entry(scope)
+                .or_default()
+                .push(entry),
+        };
+        if stored {
+            self.projection.invalidate();
+        }
+        stored
+    }
+
+    /// Applies live Workspace Scope lifetimes and focused Workspace association (`CLI-ACC-28`).
+    fn sync_workspace_notices(
+        &mut self,
+        live_workspaces: &[ScopeId],
+        focused_workspace: Option<ScopeId>,
+    ) {
+        let live: HashSet<ScopeId> = live_workspaces.iter().copied().collect();
+        let before = self.workspace_notices.len();
+        self.workspace_notices.retain(|scope, _| live.contains(scope));
+        let changed = self.workspace_notices.len() != before
+            || self.focused_workspace_scope != focused_workspace;
+        self.focused_workspace_scope = focused_workspace;
+        if changed {
+            self.projection.invalidate();
+        }
+    }
+
+    /// Display-only inline merge of session transcript and applicable notice histories (`CLI-ACC-28`).
+    fn merged_display_lines(&self) -> Option<Vec<TuiLine>> {
+        let workspace_entries = self
+            .focused_workspace_scope
+            .and_then(|scope| self.workspace_notices.get(&scope))
+            .map_or(&[][..], |history| history.entries.as_slice());
+        if self.global_notices.entries.is_empty() && workspace_entries.is_empty() {
+            return None;
+        }
+        let mut groups: Vec<(u64, &[TuiLine])> = Vec::new();
+        let mut start = 0;
+        while start < self.lines.len() {
+            let block = self.lines[start].block;
+            let mut end = start + 1;
+            while end < self.lines.len() && self.lines[end].block == block {
+                end += 1;
+            }
+            groups.push((self.lines[start].receipt_seq, &self.lines[start..end]));
+            start = end;
+        }
+        for entry in &self.global_notices.entries {
+            groups.push((entry.receipt_seq, entry.lines.as_slice()));
+        }
+        for entry in workspace_entries {
+            groups.push((entry.receipt_seq, entry.lines.as_slice()));
+        }
+        groups.sort_by_key(|&(seq, _)| seq);
+        let capacity = groups.iter().map(|(_, lines)| lines.len()).sum();
+        let mut merged = Vec::with_capacity(capacity);
+        for (ordinal, (_, lines)) in groups.into_iter().enumerate() {
+            let display_order_base = ordinal as u64 + 1;
+            for source in lines {
+                let mut line = source.clone();
+                line.display_order = (
+                    display_order_base,
+                    if line.block.is_some() { 0 } else { 2 },
+                );
+                merged.push(line);
+            }
+        }
+        Some(merged)
     }
 
     fn focus_session(&mut self, session_id: Option<&SessionId>) {
@@ -10471,15 +10602,15 @@ impl TuiModel {
         self.transcript_visual_lines_limited(width, None).1
     }
 
-    fn operation_folding(&self, ordered: &[usize]) -> OperationFolding {
+    fn operation_folding(&self, lines: &[TuiLine], ordered: &[usize]) -> OperationFolding {
         let mut folds = OperationFolding::default();
         let mut hinted_turns: HashSet<&str> = HashSet::new();
         let mut operation_lines: Option<HashMap<u64, Vec<usize>>> = None;
         let mut processed_blocks: HashSet<u64> = HashSet::new();
         let mut region_reps: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
-        for position in 0..self.lines.len() {
+        for position in 0..lines.len() {
             let index = ordered.get(position).copied().unwrap_or(position);
-            let line = &self.lines[index];
+            let line = &lines[index];
             if line.notification_kind.is_some_and(|kind| {
                 notification_is_hidden(&self.hidden_notifications, kind)
             }) {
@@ -10523,7 +10654,7 @@ impl TuiModel {
             let lines_by_block: &HashMap<u64, Vec<usize>> =
                 operation_lines.get_or_insert_with(|| {
                     let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
-                    for (line_index, line) in self.lines.iter().enumerate() {
+                    for (line_index, line) in lines.iter().enumerate() {
                         if line.operation.is_some() {
                             if let Some(block) = line.block {
                                 map.entry(block).or_default().push(line_index);
@@ -10532,11 +10663,11 @@ impl TuiModel {
                     }
                     map
                 });
-            let hash = operation_block_hash(&self.lines, lines_by_block, block);
+            let hash = operation_block_hash(lines, lines_by_block, block);
             let matching_rep = hash.and_then(|hash| {
                 region_reps.get(&hash).and_then(|candidates| {
                     candidates.iter().copied().find(|&(rep_block, _)| {
-                        operation_blocks_match(&self.lines, lines_by_block, rep_block, block)
+                        operation_blocks_match(lines, lines_by_block, rep_block, block)
                     })
                 })
             });
@@ -10615,16 +10746,24 @@ impl TuiModel {
             .values()
             .map(|state| (state.block, state))
             .collect::<HashMap<u64, &ToolExecutionState>>();
-        let order = self.streams.display_order.get_or_init(|| {
-            #[cfg(test)]
-            self.streams.display_order_builds.set(
-                self.streams
-                    .display_order_builds
-                    .get()
-                    .saturating_add(1),
-            );
-            build_transcript_display_order(&self.lines, &self.streams.tool_executions)
-        });
+        let merged = self.merged_display_lines();
+        let lines: &[TuiLine] = merged.as_deref().unwrap_or(&self.lines);
+        let local_order;
+        let order = if merged.is_some() {
+            local_order = build_transcript_display_order(lines, &self.streams.tool_executions);
+            &local_order
+        } else {
+            self.streams.display_order.get_or_init(|| {
+                #[cfg(test)]
+                self.streams.display_order_builds.set(
+                    self.streams
+                        .display_order_builds
+                        .get()
+                        .saturating_add(1),
+                );
+                build_transcript_display_order(lines, &self.streams.tool_executions)
+            })
+        };
         let mut footer_owners_by_tail: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
         for state in self.streams.tool_executions.values() {
             if state.footer.is_none() {
@@ -10640,11 +10779,11 @@ impl TuiModel {
             owners.sort_unstable_by_key(|&(depth, block)| (std::cmp::Reverse(depth), block));
         }
         let ordered = &order.indices;
-        let operation_folds = self.operation_folding(ordered);
+        let operation_folds = self.operation_folding(lines, ordered);
         let target = target.map(|anchor| operation_folds.target(anchor));
         let mut visual_lines = VisualBuffer::for_projection(limit, target, window_start);
-        for index in 0..self.lines.len() {
-            let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+        for index in 0..lines.len() {
+            let line = &lines[ordered.get(index).copied().unwrap_or(index)];
             if active_user.is_some_and(|(active_block, _)| line.block != Some(active_block)) {
                 close_user_visual_block(&mut visual_lines, &mut active_user, &mut last_is_layout);
             }
@@ -12486,20 +12625,39 @@ where
         &mut self,
         kind: OutputKind,
         content: &str,
-        stream_chunk: bool,
+        _stream_chunk: bool,
         notification_kind: &'static str,
         status: ActivityStatus,
         prefix_len: usize,
     ) -> CoreResult<()> {
-        let pushed = self.model.push_operation(
-            kind,
-            content,
-            stream_chunk,
-            notification_kind,
-            status,
-            prefix_len,
-        );
+        let pushed =
+            self.model
+                .record_notice_entry(content, kind, notification_kind, status, prefix_len, None, None);
         if pushed && self.model.transcript_overlay_clear() {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    async fn record_operation_notice(
+        &mut self,
+        notice: OperationNoticeDelivery,
+    ) -> CoreResult<()> {
+        let stored = self.model.record_operation_notice(&notice);
+        if stored && self.model.transcript_overlay_clear() {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    async fn sync_workspace_notices(
+        &mut self,
+        live_workspaces: &[ScopeId],
+        focused_workspace: Option<ScopeId>,
+    ) -> CoreResult<()> {
+        self.model
+            .sync_workspace_notices(live_workspaces, focused_workspace);
+        if self.model.transcript_overlay_clear() {
             self.draw()?;
         }
         Ok(())
@@ -13265,6 +13423,9 @@ mod private_view_tests;
 
 #[cfg(test)]
 mod wait_report_tests;
+
+#[cfg(test)]
+mod ws_notice_tests;
 
 #[cfg(test)]
 mod tests {
@@ -29910,7 +30071,7 @@ mod tests {
         let virtual_batch = approval_preview_request(
             "preview-virtual",
             "write batch settings",
-            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            approval_virtual_file_operation(FileOperation::Write, "config://global/batch"),
             Some(FileApprovalPreview::Write {
                 content: "[config_loader]\nwatch_enabled = true".into(),
             }),
@@ -29948,7 +30109,7 @@ mod tests {
         let virtual_compact = approval_panel_text(&surface);
         assert!(virtual_compact.contains("Write · Virtual target"), "{virtual_compact}");
         assert!(
-            virtual_compact.contains("Virtual Write config://batch"),
+            virtual_compact.contains("Virtual Write config://global/batch"),
             "{virtual_compact}"
         );
         assert!(virtual_compact.contains("Preview: Proposed write"), "{virtual_compact}");
@@ -30146,7 +30307,7 @@ mod tests {
         let short_virtual = approval_preview_request(
             "preview-short-cue",
             "write short config",
-            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            approval_virtual_file_operation(FileOperation::Write, "config://global/batch"),
             Some(FileApprovalPreview::Write {
                 content: "[short]".into(),
             }),
@@ -30165,7 +30326,7 @@ mod tests {
             short_frame.contains("Preview: Proposed write · F2 details"),
             "unbordered compact preview keeps the F2 cue even when it fits:\n{short_frame}"
         );
-        assert!(short_frame.contains("Virtual Write config://batch"), "{short_frame}");
+        assert!(short_frame.contains("Virtual Write config://global/batch"), "{short_frame}");
         assert!(short_frame.contains("[short]"), "{short_frame}");
         assert!(
             !short_frame.contains("… more"),
@@ -30952,7 +31113,7 @@ mod tests {
         let batch = approval_preview_request(
             "preview-highlight-batch",
             "write batch settings",
-            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            approval_virtual_file_operation(FileOperation::Write, "config://global/batch"),
             Some(FileApprovalPreview::Write {
                 content: "[config_loader]\nwatch_enabled = true\ndebounce_ms = 200".into(),
             }),
@@ -30994,7 +31155,7 @@ mod tests {
         );
         assert!(
             enabled.iter().any(|(fg, _, _)| *fg != Color::Cyan),
-            "config://batch TOML tokens differ from the plain base:\n{frame}\n{enabled:?}"
+            "config://global/batch TOML tokens differ from the plain base:\n{frame}\n{enabled:?}"
         );
         approval_set_highlight(&mut surface, false);
         let disabled_frame = approval_panel_text(&surface);
@@ -31071,7 +31232,7 @@ mod tests {
         let second = approval_preview_request(
             "preview-state-two",
             "write batch settings",
-            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            approval_virtual_file_operation(FileOperation::Write, "config://global/batch"),
             Some(FileApprovalPreview::Write {
                 content: "[config_loader]\nwatch_enabled = true".into(),
             }),

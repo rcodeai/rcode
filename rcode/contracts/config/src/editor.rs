@@ -1,5 +1,8 @@
 //! CQC-API-03: Optional local configuration editor contract.
-use crate::{InputSyntax, PresentationKey, PresentationRow, ProtectedEntry, SafeDisplayValue};
+use crate::{
+    ConfigScope, Disclosure, EffectiveOrigin, InputSyntax, PresentationKey, PresentationRow,
+    ProtectedEntry, SafeDisplayValue,
+};
 use rcode_core::{ConfigDiagnostic, ConfigPath, ConfigReloadOutcome};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -127,6 +130,7 @@ pub struct Inspection {
     pub protected: Vec<ProtectedEntry>,
     pub unavailable: Option<InspectionUnavailable>,
     pub nested: Option<NestedMemberInspection>,
+    pub effective_origin: Disclosure<EffectiveOrigin>,
 }
 
 /// CQC-API-03: A released effective member of a verified presentation.
@@ -173,6 +177,53 @@ pub struct EditOutcome {
     pub reload: ConfigReloadOutcome,
 }
 
+/// CQC-API-03: Project TOML target selected for project `Temp` staging and save (`CQC-API-03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectFile {
+    Shared,
+    Local,
+}
+
+/// CQC-API-03: Explicit project workspace and file target; `canonical_cwd` comes only from trusted Session metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectTarget {
+    pub canonical_cwd: std::path::PathBuf,
+    pub file: ProjectFile,
+}
+
+/// CQC-API-03: Typed project `Temp` mutation receipt carrying workspace publication `revision`, never a global reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectEditOutcome {
+    pub canonical_cwd: std::path::PathBuf,
+    pub file: ProjectFile,
+    pub revision: u64,
+}
+
+/// CQC-API-03: Typed project save outcome carrying workspace publication `revision` and never `ConfigReloadOutcome`.
+pub enum ProjectSaveOutcome {
+    Saved {
+        entry_count: usize,
+        saved_but_masked: usize,
+        revision: u64,
+    },
+    /// Durable atomic rename completed on disk, but this save committed no new post-save
+    /// workspace publication. Carries NO `revision` (never an older or placeholder revision);
+    /// the one-shot confirmation token remains consumed, the file is never rolled back, and
+    /// Loader performs no automatic re-save. Callers MUST NOT automatically retry without a
+    /// fresh read reconciliation (`CQC-API-03`, `CQC-ACC-22`).
+    SavedUnpublished {
+        entry_count: usize,
+        saved_but_masked: usize,
+    },
+    ConfirmationRequired {
+        token: SaveConfirmation,
+        warnings: Vec<SaveWarning>,
+        paths: Vec<ConfigPath>,
+        masked_paths: Vec<ConfigPath>,
+    },
+    NoEntries,
+}
+
 /// CQC-API-03: Optional local editor implemented by the configuration loader.
 pub trait ConfigEditor: Send + Sync + 'static {
     fn inspect<'a>(&'a self, path: Option<String>) -> EditorFuture<'a, Inspection>;
@@ -195,6 +246,19 @@ pub trait ConfigEditor: Send + Sync + 'static {
         confirmation: Option<SaveConfirmation>,
         source: rcode_protocol::OperationSource,
     ) -> EditorMutationFuture<'a, SaveOutcome>;
+
+    fn inspect_scoped<'a>(&'a self, path: Option<String>, scope: ConfigScope)
+        -> EditorFuture<'a, Inspection>;
+    fn status_scoped<'a>(&'a self, scope: ConfigScope) -> EditorFuture<'a, EditorStatus>;
+    fn complete_path_scoped<'a>(&'a self, prefix: &'a [String], scope: ConfigScope)
+        -> EditorFuture<'a, Vec<SafePathCandidate>>;
+
+    fn set_project<'a>(&'a self, path: String, raw_toml_value: String, target: ProjectTarget, source: rcode_protocol::OperationSource)
+        -> EditorMutationFuture<'a, ProjectEditOutcome>;
+    fn unset_project<'a>(&'a self, path: String, target: ProjectTarget, source: rcode_protocol::OperationSource)
+        -> EditorMutationFuture<'a, ProjectEditOutcome>;
+    fn save_project<'a>(&'a self, confirmation: Option<SaveConfirmation>, target: ProjectTarget, source: rcode_protocol::OperationSource)
+        -> EditorMutationFuture<'a, ProjectSaveOutcome>;
 }
 
 /// Private identity allocation retained by all keys for one confirmation.
@@ -305,6 +369,71 @@ mod tests {
                 Err(EditorError::InvalidPath),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn project_editor_outcomes_carry_workspace_revision_receipts() {
+        use super::{Inspection, ProjectEditOutcome, ProjectFile, ProjectSaveOutcome, ProjectTarget};
+        use crate::{Disclosure, EffectiveOrigin};
+        use std::path::PathBuf;
+
+        let shared_target = ProjectTarget {
+            canonical_cwd: PathBuf::from("/workspace/shared"),
+            file: ProjectFile::Shared,
+        };
+        let local_target = ProjectTarget {
+            canonical_cwd: PathBuf::from("/workspace/shared"),
+            file: ProjectFile::Local,
+        };
+        assert_ne!(shared_target, local_target);
+        let edit = ProjectEditOutcome {
+            canonical_cwd: shared_target.canonical_cwd.clone(),
+            file: shared_target.file,
+            revision: 42,
+        };
+        assert_eq!(edit.canonical_cwd, PathBuf::from("/workspace/shared"));
+        assert_eq!(edit.file, ProjectFile::Shared);
+        assert_eq!(edit.revision, 42);
+
+        match (ProjectSaveOutcome::Saved {
+            entry_count: 3,
+            saved_but_masked: 1,
+            revision: 43,
+        }) {
+            ProjectSaveOutcome::Saved { entry_count, saved_but_masked, revision } => {
+                assert_eq!((entry_count, saved_but_masked, revision), (3, 1, 43));
+            }
+            _ => unreachable!(),
+        }
+        assert!(matches!(ProjectSaveOutcome::NoEntries, ProjectSaveOutcome::NoEntries));
+
+        let inspection = Inspection {
+            rows: Vec::new(),
+            protected: Vec::new(),
+            unavailable: None,
+            nested: None,
+            effective_origin: Disclosure::Known(EffectiveOrigin::Workspace),
+        };
+        assert_eq!(inspection.effective_origin, Disclosure::Known(EffectiveOrigin::Workspace));
+    }
+
+    #[test]
+    fn gate3_saved_unpublished_has_write_counts_and_no_revision() {
+        use super::ProjectSaveOutcome;
+
+        let outcome = ProjectSaveOutcome::SavedUnpublished {
+            entry_count: 5,
+            saved_but_masked: 2,
+        };
+        match outcome {
+            ProjectSaveOutcome::SavedUnpublished {
+                entry_count,
+                saved_but_masked,
+            } => {
+                assert_eq!((entry_count, saved_but_masked), (5, 2));
+            }
+            _ => panic!("expected SavedUnpublished"),
         }
     }
 

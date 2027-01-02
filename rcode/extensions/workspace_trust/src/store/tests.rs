@@ -828,3 +828,167 @@ async fn hot_master_switch_bumps_generations_and_guards_inflight_load() {
     assert!(reloaded.is_granted(perm_a()));
     assert!(reloaded.generation > returned.generation);
 }
+
+#[tokio::test]
+async fn gate3_revoke_stamp_precedes_hint_and_survives_lost_hint_regrant() {
+    let (_dir, canonical) = ws_dir();
+    let mock = MockDataStore::new();
+    mock.seed(
+        &TrustStore::canonical_key(&canonical).unwrap(),
+        rec(&canonical, 1, &[perm_a(), perm_b()]),
+    );
+    let root = root_scope();
+    let mut rx = root
+        .event_bus()
+        .subscribe(&topics::WORKSPACE_TRUST_CHANGED, ScopeFilter::All)
+        .unwrap();
+    let store = TrustStore::new(Some(mock.clone()), root, Arc::new(|| true));
+    assert!(store.refresh_storage_availability());
+    let gate = store.gate();
+
+    let uncached = store.snapshot(&canonical);
+    assert_eq!(uncached.generation, 0);
+    assert!(!uncached.revocations_known);
+    let loaded = store.load(&canonical).await.unwrap();
+    assert!(loaded.revocations_known);
+    assert_eq!(loaded.revocation_generations.get(perm_a()).copied().unwrap_or(0), 0);
+    let admission_stamp = loaded.revocation_generations.get(perm_a()).copied().unwrap_or(0);
+    let _ = rx.recv().await; // drain load hint
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    mock.lock().get_gates.push_back(Gate {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let s2 = store.clone();
+    let ws2 = canonical.clone();
+    let a_ids = ids(&[perm_a()]);
+    let handle = tokio::spawn(async move { s2.revoke(&ws2, &a_ids).await });
+    entered.notified().await;
+
+    let env = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+        .await
+        .expect("latch hint emitted before CAS read completes")
+        .expect("broadcast channel open");
+    let at_hint = gate.snapshot(&canonical);
+    assert_eq!(at_hint.generation, env.payload.generation);
+    assert_eq!(env.payload.permission_version, at_hint.permission_version);
+    assert!(!at_hint.is_granted(perm_a()), "revoked permission absent at hint receipt");
+    assert_eq!(
+        at_hint.revocation_generations.get(perm_a()).copied(),
+        Some(at_hint.generation),
+        "revocation stamp published before hint and tied to bumped generation"
+    );
+    assert!(at_hint.generation > loaded.generation);
+
+    release.notify_one();
+    let out = handle.await.unwrap().unwrap();
+    assert!(!out.is_error);
+    let stamp_after_revoke = out.snapshot.revocation_generations[perm_a()];
+
+    // Simulate a lost Broadcast hint: re-grant commits, consumer only re-queries snapshot.
+    let regrant = store.grant(&canonical, &ids(&[perm_a()])).await.unwrap();
+    assert!(regrant.snapshot.is_granted(perm_a()));
+    assert!(regrant.snapshot.generation > stamp_after_revoke);
+    assert!(regrant.snapshot.revocations_known);
+    let now_stamp = regrant.snapshot.revocation_generations.get(perm_a()).copied().unwrap_or(0);
+    assert!(now_stamp >= stamp_after_revoke);
+    assert!(now_stamp > admission_stamp, "admission stamp before revoke is provably stale");
+
+    // Later load and latch-clearing never lower or clear the stamp.
+    let refreshed = store.load(&canonical).await.unwrap();
+    assert_eq!(refreshed.revocation_generations.get(perm_a()).copied(), Some(now_stamp));
+}
+
+#[tokio::test]
+async fn gate3_master_off_stamps_all_ten_once_per_epoch_and_retains_on_reenable() {
+    let (_dir, canonical) = ws_dir();
+    let mock = MockDataStore::new();
+    mock.seed(
+        &TrustStore::canonical_key(&canonical).unwrap(),
+        rec(&canonical, 1, &[perm_a()]),
+    );
+    let flag = Arc::new(AtomicBool::new(true));
+    let store = make_store(mock, flag.clone());
+
+    let loaded = store.load(&canonical).await.unwrap();
+    assert!(loaded.is_granted(perm_a()) && loaded.revocations_known);
+
+    flag.store(false, Ordering::Relaxed);
+    let off = store.snapshot(&canonical);
+    assert!(off.permissions.is_empty());
+    assert!(off.revocations_known);
+    assert!(off.generation > loaded.generation);
+    for id in rcode_workspace_trust_contract::CURRENT_PERMISSIONS {
+        assert_eq!(off.revocation_generations.get(id).copied(), Some(off.generation));
+    }
+
+    // load/snapshot in the same disabled epoch never re-advance generation or blank stamps.
+    let off_load = store.load(&canonical).await.unwrap();
+    assert_eq!(off_load.generation, off.generation);
+    assert!(off_load.permissions.is_empty());
+    assert_eq!(off_load.revocation_generations, off.revocation_generations);
+
+    // Rapid re-enable: stamps preserved, generation advances, load restores persisted grant.
+    flag.store(true, Ordering::Relaxed);
+    let on = store.snapshot(&canonical);
+    assert!(on.generation > off.generation);
+    for id in rcode_workspace_trust_contract::CURRENT_PERMISSIONS {
+        assert_eq!(on.revocation_generations.get(id).copied(), Some(off.generation));
+    }
+    let reloaded = store.load(&canonical).await.unwrap();
+    assert!(reloaded.is_granted(perm_a()));
+    for id in rcode_workspace_trust_contract::CURRENT_PERMISSIONS {
+        assert_eq!(reloaded.revocation_generations.get(id).copied(), Some(off.generation));
+    }
+}
+
+#[tokio::test]
+async fn gate3_failed_latch_and_ambiguous_err_keep_stamps_and_mark_unknown() {
+    let (_dir, canonical) = ws_dir();
+    let mock = MockDataStore::new();
+    mock.seed(
+        &TrustStore::canonical_key(&canonical).unwrap(),
+        rec(&canonical, 1, &[perm_a(), perm_b()]),
+    );
+    let store = make_store(mock.clone(), Arc::new(AtomicBool::new(true)));
+    store.load(&canonical).await.unwrap();
+
+    store.revoke(&canonical, &ids(&[perm_a()])).await.unwrap();
+    let stamp_a = store.snapshot(&canonical).revocation_generations[perm_a()];
+    store.grant(&canonical, &ids(&[perm_a()])).await.unwrap();
+    assert_eq!(store.snapshot(&canonical).revocation_generations[perm_a()], stamp_a);
+
+    // Failed revoke retains latch and its stamp; CDF or failed retention never clears it.
+    mock.lock().set_plans.push_back(SetPlan::Fail);
+    let failed = store.revoke(&canonical, &ids(&[perm_b()])).await.unwrap();
+    assert!(failed.is_error);
+    assert!(!failed.snapshot.is_granted(perm_b()));
+    let stamp_b = failed.snapshot.revocation_generations.get(perm_b()).copied().unwrap();
+    assert!(stamp_b > 0);
+
+    // CommittedDurabilityFailure on an unrelated commit retains all stamps.
+    mock.lock().set_plans.push_back(SetPlan::Cdf);
+    let cdf = store.grant(&canonical, &ids(&[perm_c()])).await.unwrap();
+    assert!(cdf.durability_failed);
+    assert_eq!(cdf.snapshot.revocation_generations.get(perm_a()), Some(&stamp_a));
+    assert_eq!(cdf.snapshot.revocation_generations.get(perm_b()), Some(&stamp_b));
+
+    // Explicit committed grant clears latch but not stamp.
+    store.grant(&canonical, &ids(&[perm_b()])).await.unwrap();
+    let after_grant = store.snapshot(&canonical);
+    assert!(after_grant.is_granted(perm_b()));
+    assert_eq!(after_grant.revocation_generations.get(perm_b()), Some(&stamp_b));
+
+    // Ambiguous set Err + failing read-back: empty permissions, revocations_known=false, prior stamps kept.
+    mock.lock().set_plans.push_back(SetPlan::FailAndGetFail);
+    let unknown = store.grant(&canonical, &ids(&["config.local.execute"])).await.unwrap();
+    assert!(unknown.is_error && unknown.durability_failed);
+    assert!(unknown.snapshot.permissions.is_empty());
+    assert!(!unknown.snapshot.revocations_known);
+    assert_eq!(unknown.snapshot.revocation_generations.get(perm_a()), Some(&stamp_a));
+    assert_eq!(unknown.snapshot.revocation_generations.get(perm_b()), Some(&stamp_b));
+    let cached = store.snapshot(&canonical);
+    assert!(!cached.revocations_known && cached.permissions.is_empty());
+}

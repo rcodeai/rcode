@@ -26,6 +26,7 @@ mod tool_presentation;
 mod turn;
 mod util;
 mod volatile;
+mod workspace_scopes;
 
 pub use config::{
     AgentKind, AgentRoleConfig, AgentRuntimeConfig, PromptCondition, RoleScope, SelectedRole,

@@ -23,8 +23,8 @@ use crate::status::{
     select_registered_status, selected_status_demand, StatusInputFacts,
 };
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OutputKind,
-    PrivateNoticeKind, SessionNoticeOrigin, Surface, UiView,
+    AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OperationNoticeDelivery,
+    OutputKind, PrivateNoticeKind, SessionNoticeOrigin, Surface, UiView,
 };
 use crate::FRONTEND_SOURCE;
 use rcode_core::{
@@ -54,7 +54,7 @@ use rcode_protocol::{
     SubagentSummary, SubagentView, TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
-use rcode_protocol::{ImageInput, TurnAdmissionObserver};
+use rcode_protocol::{ImageInput, TurnAdmissionObserver, WorkspaceScopes};
 use rcode_protocol::{CommandFeedback, OperationSource};
 use rcode_protocol::ApprovalOwner;
 use rcode_protocol::operation_message_kinds;
@@ -1398,6 +1398,8 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     settled_turn_footer_record_order: VecDeque<FooterRecordKey>,
     live_session_scopes: HashMap<SessionId, LiveSessionScope>,
+    session_workspaces: HashMap<SessionId, Scope>,
+    last_workspace_view: Option<(Vec<ScopeId>, Option<ScopeId>)>,
     /// Last focused session for which an injection snapshot was supplied to the surface.
     injection_view_session: Option<SessionId>,
     injection_view_dirty: bool,
@@ -1695,6 +1697,8 @@ impl Ui {
             #[cfg(feature = "tui")]
             settled_turn_footer_record_order: VecDeque::new(),
             live_session_scopes: HashMap::new(),
+            session_workspaces: HashMap::new(),
+            last_workspace_view: None,
             session_event_floor: HashMap::new(),
             injection_view_session: None,
             injection_view_dirty: false,
@@ -2450,6 +2454,7 @@ impl Ui {
             if preference_changed && !focus_changed {
                 self.sync()?;
             }
+            self.sync_workspace_associations().await?;
             self.try_deliver_focused_creation_trust_summary().await?;
             return Ok(());
         }
@@ -2464,6 +2469,7 @@ impl Ui {
         if (preference_changed || tool_summaries_changed) && !focus_changed {
             self.sync()?;
         }
+        self.sync_workspace_associations().await?;
         self.try_deliver_focused_creation_trust_summary().await?;
         Ok(())
     }
@@ -4905,7 +4911,63 @@ impl Ui {
             session_id.clone(),
             LiveSessionScope::new(scope_id, generation_fence),
         );
+        self.sync_workspace_associations().await?;
         Ok(())
+    }
+
+    /// Resolves live session-to-Workspace-Scope associations via Protocol `WorkspaceScopes` only (`CLI-ACC-28`).
+    async fn sync_workspace_associations(&mut self) -> CoreResult<()> {
+        let service = self.scope.service::<dyn WorkspaceScopes>();
+        let mut next: HashMap<SessionId, Scope> = HashMap::new();
+        if let Some(service) = service.as_ref() {
+            for (session_id, live) in &self.live_session_scopes {
+                if self.deleted_sessions.contains_key(session_id) {
+                    continue;
+                }
+                if let Some(ws) = service.workspace_for_session(session_id, live.scope_id) {
+                    next.insert(session_id.clone(), ws);
+                }
+            }
+        }
+        let mut distinct: HashMap<ScopeId, Scope> = HashMap::new();
+        for ws in next.values() {
+            distinct.entry(ws.id()).or_insert_with(|| ws.clone());
+        }
+        let workspaces: Vec<Scope> = distinct.into_values().collect();
+        let mut live_workspaces: Vec<ScopeId> = workspaces.iter().map(Scope::id).collect();
+        live_workspaces.sort_by_key(|id| id.raw());
+        live_workspaces.dedup();
+        let focused_workspace = lock(&self.state)
+            .focused
+            .as_ref()
+            .and_then(|session_id| next.get(session_id))
+            .map(Scope::id);
+        self.events.sync_workspace_subscriptions(&workspaces)?;
+        self.session_workspaces = next;
+        let view = (live_workspaces, focused_workspace);
+        if self.last_workspace_view.as_ref() != Some(&view) {
+            self.surface
+                .sync_workspace_notices(&view.0, view.1)
+                .await?;
+            self.last_workspace_view = Some(view);
+        }
+        Ok(())
+    }
+
+    /// Whether the currently focused live session is associated with `workspace_scope_id` right now.
+    fn focused_workspace_matches(&self, workspace_scope_id: ScopeId) -> bool {
+        let Some(focused) = lock(&self.state).focused.clone() else {
+            return false;
+        };
+        let Some(live) = self.live_session_scopes.get(&focused) else {
+            return false;
+        };
+        let Some(service) = self.scope.service::<dyn WorkspaceScopes>() else {
+            return false;
+        };
+        service
+            .workspace_for_session(&focused, live.scope_id)
+            .is_some_and(|ws| ws.id() == workspace_scope_id)
     }
 
     async fn refresh_live_session_scope_from_status(
@@ -7254,7 +7316,8 @@ impl Ui {
             BusEvent::FrontendPresentation(_) => Ok(false),
             BusEvent::ActivityCompleted(_) => Ok(false),
             BusEvent::OperationMessage(payload) => {
-                self.render_operation_message(payload.as_ref()).await
+                self.handle_operation_message(payload.as_ref(), scope_id, event_id)
+                    .await
             }
             BusEvent::ModelsUpdated(event) => {
                 self.refresh_model_catalog_projection(Some(&event.provider_id));
@@ -7276,6 +7339,13 @@ impl Ui {
         sequenced: SequencedBusEvent,
     ) -> CoreResult<()> {
         let activity_completed = matches!(&sequenced.event, BusEvent::ActivityCompleted(_));
+        let workspace_live_may_change = matches!(
+            sequenced.event,
+            BusEvent::SessionCreated(_)
+                | BusEvent::SessionClosed(_)
+                | BusEvent::SessionDeleted(_)
+                | BusEvent::SessionMetadataUpdated(_)
+        );
         #[cfg(feature = "tui")]
         let event = &sequenced.event;
         #[cfg(feature = "tui")]
@@ -7304,6 +7374,9 @@ impl Ui {
                     && payload.key.as_deref() == Some("live_session_count")
         );
         let wrote = self.handle_enveloped_event(sequenced).await?;
+        if workspace_live_may_change {
+            self.sync_workspace_associations().await?;
+        }
         #[cfg(feature = "tui")]
         {
             if config_may_change {
@@ -7340,9 +7413,57 @@ impl Ui {
     }
 
 
+    async fn handle_operation_message(
+        &mut self,
+        message: &rcode_protocol::OperationMessage,
+        scope_id: ScopeId,
+        event_id: u64,
+    ) -> CoreResult<bool> {
+        let root_scope_id = self
+            .scope
+            .lineage()
+            .first()
+            .copied()
+            .expect("scope lineage contains a root");
+        if scope_id == root_scope_id {
+            return self
+                .render_operation_message_at(message, root_scope_id, scope_id, event_id)
+                .await;
+        }
+        // Workspace origin: accepted only for a Workspace Scope currently associated with at
+        // least one verified live session incarnation; never downgraded to Global (`CLI-ACC-28`).
+        if !self.session_workspaces.values().any(|ws| ws.id() == scope_id) {
+            return Ok(false);
+        }
+        if !self.surface.isolates_session_transcripts()
+            && !self.focused_workspace_matches(scope_id)
+        {
+            return Ok(false);
+        }
+        self.render_operation_message_at(message, root_scope_id, scope_id, event_id)
+            .await
+    }
+
     async fn render_operation_message(
         &mut self,
         message: &rcode_protocol::OperationMessage,
+    ) -> CoreResult<bool> {
+        let root_scope_id = self
+            .scope
+            .lineage()
+            .first()
+            .copied()
+            .expect("scope lineage contains a root");
+        self.render_operation_message_at(message, root_scope_id, root_scope_id, 0)
+            .await
+    }
+
+    async fn render_operation_message_at(
+        &mut self,
+        message: &rcode_protocol::OperationMessage,
+        root_scope_id: ScopeId,
+        origin_scope_id: ScopeId,
+        event_id: u64,
     ) -> CoreResult<bool> {
         let label = self.operation_message_source_label(message.source);
         let prefix_len = label.len();
@@ -7355,14 +7476,16 @@ impl Ui {
         };
         self.finish_stream().await?;
         self.surface
-            .write_operation(
+            .record_operation_notice(OperationNoticeDelivery {
+                root_scope_id,
+                origin_scope_id,
+                event_id,
                 kind,
-                &content,
-                false,
-                message.kind,
-                message.status,
+                content,
                 prefix_len,
-            )
+                notification_kind: message.kind,
+                status: message.status,
+            })
             .await?;
 
         Ok(true)
@@ -8132,6 +8255,13 @@ impl Ui {
         sequenced: SequencedBusEvent,
     ) -> CoreResult<()> {
         let activity_completed = matches!(&sequenced.event, BusEvent::ActivityCompleted(_));
+        let workspace_live_may_change_private = matches!(
+            sequenced.event,
+            BusEvent::SessionCreated(_)
+                | BusEvent::SessionClosed(_)
+                | BusEvent::SessionDeleted(_)
+                | BusEvent::SessionMetadataUpdated(_)
+        );
         #[cfg(feature = "tui")]
         let event = &sequenced.event;
         #[cfg(feature = "tui")]
@@ -8163,6 +8293,9 @@ impl Ui {
                     && payload.key.as_deref() == Some("live_session_count")
         );
         let _wrote = self.handle_enveloped_event(sequenced).await?;
+        if workspace_live_may_change_private {
+            self.sync_workspace_associations().await?;
+        }
         #[cfg(feature = "tui")]
         {
             if config_may_change {
@@ -10686,6 +10819,7 @@ impl Ui {
             }
         }
         self.commit_focus(None)?;
+        self.sync_workspace_associations().await?;
         if !candidates.is_empty() {
             self.notice("unable to focus a remaining session").await?;
         }
@@ -17331,6 +17465,514 @@ mod operation_label_tests {
             assert_eq!(last.1, "[signal] Context operation cancelled");
             assert_eq!(last.2, "[signal]".len());
         }
+    }
+}
+
+#[cfg(test)]
+mod ws_notice_tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{
+        ActivityCompletedEvent, OperationMessage, WorkspaceScopes,
+    };
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    type WorkspaceBindings = HashMap<(SessionId, ScopeId), Scope>;
+
+    struct StubWorkspaceScopes {
+        bindings: Arc<StdMutex<WorkspaceBindings>>,
+    }
+
+    impl WorkspaceScopes for StubWorkspaceScopes {
+        fn workspace_for_session(
+            &self,
+            session_id: &SessionId,
+            session_scope: ScopeId,
+        ) -> Option<Scope> {
+            self.bindings
+                .lock()
+                .expect("bindings lock")
+                .get(&(session_id.clone(), session_scope))
+                .cloned()
+        }
+
+        fn workspace_for_directory(&self, _canonical_cwd: &str) -> Option<Scope> {
+            None
+        }
+    }
+
+    #[derive(Default)]
+    struct NoticeCapture {
+        notices: Vec<OperationNoticeDelivery>,
+        syncs: Vec<(Vec<ScopeId>, Option<ScopeId>)>,
+        writes: Vec<String>,
+    }
+
+    struct StubSurface {
+        tui_like: bool,
+        capture: Arc<StdMutex<NoticeCapture>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Surface for StubSurface {
+        fn accepts_input_while_busy(&self) -> bool {
+            true
+        }
+
+        fn isolates_session_transcripts(&self) -> bool {
+            self.tui_like
+        }
+
+        async fn write(
+            &mut self,
+            _kind: OutputKind,
+            content: &str,
+            _stream_chunk: bool,
+        ) -> CoreResult<()> {
+            self.capture
+                .lock()
+                .expect("capture lock")
+                .writes
+                .push(content.to_string());
+            Ok(())
+        }
+
+        async fn record_operation_notice(
+            &mut self,
+            notice: OperationNoticeDelivery,
+        ) -> CoreResult<()> {
+            self.capture
+                .lock()
+                .expect("capture lock")
+                .notices
+                .push(notice);
+            Ok(())
+        }
+
+        async fn sync_workspace_notices(
+            &mut self,
+            live_workspaces: &[ScopeId],
+            focused_workspace: Option<ScopeId>,
+        ) -> CoreResult<()> {
+            self.capture
+                .lock()
+                .expect("capture lock")
+                .syncs
+                .push((live_workspaces.to_vec(), focused_workspace));
+            Ok(())
+        }
+
+        async fn finish_stream(&mut self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+            std::future::pending().await
+        }
+
+        fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        root: Scope,
+        ui: Ui,
+        bindings: Arc<StdMutex<WorkspaceBindings>>,
+        capture: Arc<StdMutex<NoticeCapture>>,
+    }
+
+    fn harness(tui_like: bool, register_service: bool) -> Harness {
+        let root = Scope::new_root(ConfigDocument::new());
+        let bindings = Arc::new(StdMutex::new(WorkspaceBindings::new()));
+        if register_service {
+            let service: Arc<dyn WorkspaceScopes> = Arc::new(StubWorkspaceScopes {
+                bindings: Arc::clone(&bindings),
+            });
+            root.register_service::<dyn WorkspaceScopes>(service)
+                .expect("register WorkspaceScopes");
+        }
+        let events = EventStreams::subscribe(&root).expect("event subscriptions");
+        let capture = Arc::new(StdMutex::new(NoticeCapture::default()));
+        let surface = StubSurface {
+            tui_like,
+            capture: Arc::clone(&capture),
+        };
+        let ui = Ui::new(
+            root.clone(),
+            Arc::new(Mutex::new(CliState::default())),
+            Arc::new(DrainControl::new()),
+            Box::new(surface),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        Harness {
+            root,
+            ui,
+            bindings,
+            capture,
+        }
+    }
+
+    impl Harness {
+        fn add_live(&mut self, session: &SessionId, session_scope: ScopeId, ws: Option<&Scope>) {
+            self.ui.live_session_scopes.insert(
+                session.clone(),
+                LiveSessionScope::new(session_scope, 1),
+            );
+            if let Some(ws) = ws {
+                self.bindings
+                    .lock()
+                    .expect("bindings lock")
+                    .insert((session.clone(), session_scope), ws.clone());
+            }
+        }
+
+        fn remove_live(&mut self, session: &SessionId, session_scope: ScopeId) {
+            self.ui.live_session_scopes.remove(session);
+            self.bindings
+                .lock()
+                .expect("bindings lock")
+                .remove(&(session.clone(), session_scope));
+        }
+
+        fn set_focus(&self, session: Option<&SessionId>) {
+            lock(&self.ui.state).focused = session.cloned();
+        }
+
+        async fn next_envelope(&mut self) -> SequencedBusEvent {
+            tokio::time::timeout(Duration::from_secs(2), self.ui.events.next())
+                .await
+                .expect("event arrives before timeout")
+                .expect("stream open")
+                .expect("one event")
+        }
+
+        async fn deliver(&mut self, sequenced: SequencedBusEvent) -> bool {
+            self.ui
+                .handle_event_in_scope(
+                    sequenced.id,
+                    sequenced.event,
+                    sequenced.scope_id,
+                    sequenced.scope_lineage,
+                )
+                .await
+                .expect("event handled")
+        }
+
+        fn notice_count(&self) -> usize {
+            self.capture.lock().expect("capture lock").notices.len()
+        }
+
+        fn subscribed_workspaces(&self) -> Vec<ScopeId> {
+            let mut ids = self.ui.events.workspace_subscription_ids();
+            ids.sort_by_key(|id| id.raw());
+            ids
+        }
+    }
+
+    async fn publish_op(scope: &Scope, source: OperationSource, body: &str) -> u64 {
+        let message = OperationMessage::background(
+            source,
+            ActivityStatus::Succeeded,
+            rcode_protocol::operation_message_kinds::CONFIG_RELOAD,
+            body.to_string(),
+        );
+        scope
+            .event_bus()
+            .publish(&topics::OPERATION_MESSAGE, scope, "test", None, message)
+            .await
+            .expect("operation.message published")
+    }
+
+    // Spec: CLI-ACC-28(1), CLI-API-01, CLI-API-03, PROTO-API-06
+    #[tokio::test]
+    async fn ws_notice_shared_exact_subscription_and_root_exact_isolation() {
+        let mut h = harness(true, true);
+        let w_scope = h.root.fork();
+        let v_scope = h.root.fork();
+        let s_a1 = h.root.fork();
+        let s_a2 = h.root.fork();
+        let s_b = h.root.fork();
+        let s_u = h.root.fork();
+        let (a1, a2) = (SessionId::new("ws-a1"), SessionId::new("ws-a2"));
+        let (b, u) = (SessionId::new("ws-b"), SessionId::new("ws-u"));
+        h.add_live(&a1, s_a1.id(), Some(&w_scope));
+        h.add_live(&a2, s_a2.id(), Some(&w_scope));
+        h.add_live(&b, s_b.id(), Some(&v_scope));
+        h.add_live(&u, s_u.id(), None);
+        h.ui.sync_workspace_associations().await.expect("sync");
+
+        // A1 and A2 share exactly one Exact(W) subscription; U has none.
+        let mut expected = vec![w_scope.id(), v_scope.id()];
+        expected.sort_by_key(|id| id.raw());
+        assert_eq!(h.subscribed_workspaces(), expected);
+        assert_ne!(w_scope.id(), h.root.id());
+
+        // Session-scope publication is never matched by root Exact or Workspace Exact.
+        publish_op(&s_a1, OperationSource::Internal, "session-only").await;
+        assert!(tokio::time::timeout(Duration::from_millis(60), h.ui.events.next())
+            .await
+            .is_err());
+
+        // Same source and identical content are two distinct envelopes: stored twice, not per session.
+        let source = OperationSource::Internal;
+        publish_op(&w_scope, source, "same summary").await;
+        publish_op(&w_scope, source, "same summary").await;
+        for _ in 0..2 {
+            let ev = h.next_envelope().await;
+            assert_eq!(ev.scope_id, w_scope.id());
+            assert_eq!(ev.scope_lineage.as_ref(), &[h.root.id(), w_scope.id()]);
+            assert!(h.deliver(ev).await);
+        }
+        assert_eq!(h.notice_count(), 2);
+        {
+            let cap = h.capture.lock().expect("capture lock");
+            assert!(cap.writes.is_empty(), "notices never enter ordinary/per-session write path");
+            assert!(cap
+                .notices
+                .iter()
+                .all(|n| n.origin_scope_id == w_scope.id() && n.root_scope_id == h.root.id()));
+            assert_ne!(cap.notices[0].event_id, cap.notices[1].event_id);
+        }
+
+        // Root-origin publication goes to Global route with root origin_scope_id.
+        publish_op(&h.root, source, "global summary").await;
+        let ev = h.next_envelope().await;
+        assert!(h.deliver(ev).await);
+        assert_eq!(h.notice_count(), 3);
+        assert_eq!(
+            h.capture.lock().expect("capture lock").notices[2].origin_scope_id,
+            h.root.id()
+        );
+
+        // Unassociated origin passed directly is rejected without global fallback.
+        let other = h.root.fork();
+        let before = h.notice_count();
+        assert!(!h
+            .ui
+            .handle_operation_message(
+                &OperationMessage::background(
+                    source,
+                    ActivityStatus::Succeeded,
+                    rcode_protocol::operation_message_kinds::CONFIG_RELOAD,
+                    "foreign".to_string(),
+                ),
+                other.id(),
+                999_999,
+            )
+            .await
+            .expect("handled"));
+        assert_eq!(h.notice_count(), before);
+    }
+
+    // Spec: CLI-ACC-28(6), CLI-API-03
+    #[tokio::test]
+    async fn ws_notice_plain_writes_live_only_when_focused_associated_and_never_replays() {
+        let mut h = harness(false, true);
+        let w_scope = h.root.fork();
+        let v_scope = h.root.fork();
+        let s_a1 = h.root.fork();
+        let s_b = h.root.fork();
+        let (a1, b) = (SessionId::new("plain-a1"), SessionId::new("plain-b"));
+        h.add_live(&a1, s_a1.id(), Some(&w_scope));
+        h.add_live(&b, s_b.id(), Some(&v_scope));
+        h.ui.sync_workspace_associations().await.expect("sync");
+
+        // Focused on A1: workspace message prints live at most once.
+        h.set_focus(Some(&a1));
+        h.ui.sync_workspace_associations().await.expect("focus sync");
+        publish_op(&w_scope, OperationSource::Internal, "w1").await;
+        let ev = h.next_envelope().await;
+        assert!(h.deliver(ev).await);
+        assert_eq!(h.notice_count(), 1);
+
+        // Focused on B (other workspace): W message is dropped with no root/global fallback.
+        h.set_focus(Some(&b));
+        publish_op(&w_scope, OperationSource::Internal, "w2").await;
+        let ev = h.next_envelope().await;
+        assert!(!h.deliver(ev).await);
+        assert_eq!(h.notice_count(), 1);
+
+        // Late focus / switch back to A1 never replays the missed message.
+        h.set_focus(Some(&a1));
+        h.ui.sync_workspace_associations().await.expect("refocus sync");
+        assert_eq!(h.notice_count(), 1);
+
+        // Unfocused: workspace message dropped; root/global message still prints live.
+        h.set_focus(None);
+        publish_op(&w_scope, OperationSource::Internal, "w3").await;
+        let ev = h.next_envelope().await;
+        assert!(!h.deliver(ev).await);
+        assert_eq!(h.notice_count(), 1);
+        publish_op(&h.root, OperationSource::Internal, "root-live").await;
+        let ev = h.next_envelope().await;
+        assert!(h.deliver(ev).await);
+        assert_eq!(h.notice_count(), 2);
+        assert_eq!(
+            h.capture.lock().expect("capture lock").notices[1].origin_scope_id,
+            h.root.id()
+        );
+    }
+
+    // Spec: CLI-ACC-28(3), PROTO-API-06
+    #[tokio::test]
+    async fn ws_notice_last_association_release_retires_subscription_and_rebind_is_fresh() {
+        let mut h = harness(true, true);
+        let w1 = h.root.fork();
+        let s_a1 = h.root.fork();
+        let s_a2 = h.root.fork();
+        let (a1, a2) = (SessionId::new("rel-a1"), SessionId::new("rel-a2"));
+        h.add_live(&a1, s_a1.id(), Some(&w1));
+        h.add_live(&a2, s_a2.id(), Some(&w1));
+        h.set_focus(Some(&a1));
+        h.ui.sync_workspace_associations().await.expect("initial sync");
+        assert_eq!(h.subscribed_workspaces(), vec![w1.id()]);
+
+        // Removing A1 keeps W1 alive through A2's remaining association.
+        h.remove_live(&a1, s_a1.id());
+        // Closing the focused live session A1 also moves focus away from A1.
+        h.set_focus(None);
+        h.ui.sync_workspace_associations().await.expect("after A1 release");
+        assert_eq!(h.subscribed_workspaces(), vec![w1.id()]);
+
+        // Releasing A2's binding releases the last live association and drops the receiver.
+        h.remove_live(&a2, s_a2.id());
+        h.ui.sync_workspace_associations().await.expect("after last release");
+        assert!(h.subscribed_workspaces().is_empty());
+        let last_sync = h
+            .capture
+            .lock()
+            .expect("capture lock")
+            .syncs
+            .last()
+            .cloned()
+            .expect("sync recorded");
+        assert!(last_sync.0.is_empty());
+
+        // A fresh Workspace Scope for the same directory gets a fresh ScopeId and subscription;
+        // a stale session-scope binding fails the incarnation fence.
+        let w2 = h.root.fork();
+        assert_ne!(w1.id(), w2.id());
+        h.add_live(&a1, s_a1.id(), Some(&w2));
+        // Binding only the OLD session ScopeId under current live_session_scopes misses the fence.
+        h.bindings
+            .lock()
+            .expect("bindings lock")
+            .remove(&(a1.clone(), s_a1.id()));
+        h.bindings
+            .lock()
+            .expect("bindings lock")
+            .insert((a1.clone(), Scope::new_root(ConfigDocument::new()).id()), w1.clone());
+        h.ui.sync_workspace_associations().await.expect("stale fence sync");
+        assert!(h.subscribed_workspaces().is_empty());
+
+        // Correct live scope association subscribes W2 and never resurrects W1.
+        h.bindings
+            .lock()
+            .expect("bindings lock")
+            .insert((a1.clone(), s_a1.id()), w2.clone());
+        h.ui.sync_workspace_associations().await.expect("fresh rebind sync");
+        assert_eq!(h.subscribed_workspaces(), vec![w2.id()]);
+        assert_eq!(
+            h.capture
+                .lock()
+                .expect("capture lock")
+                .syncs
+                .last()
+                .cloned()
+                .unwrap()
+                .1,
+            None
+        );
+        h.set_focus(Some(&a1));
+        h.ui.sync_workspace_associations().await.expect("focus W2 sync");
+        assert_eq!(
+            h.capture
+                .lock()
+                .expect("capture lock")
+                .syncs
+                .last()
+                .cloned()
+                .unwrap()
+                .1,
+            Some(w2.id())
+        );
+    }
+
+    // Spec: CLI-ACC-28(1,8), CLI-API-09, PROTO-API-06
+    #[tokio::test]
+    async fn ws_notice_activity_completed_cleans_correlation_silently_and_unbound_has_no_route() {
+        let mut h = harness(false, true);
+        let w_scope = h.root.fork();
+        let s_u = h.root.fork();
+        let u = SessionId::new("unbound-u");
+        // Unbound U has workspace_for_session -> None: no subscription even though live.
+        h.add_live(&u, s_u.id(), None);
+        h.ui.sync_workspace_associations().await.expect("unbound sync");
+        assert!(h.subscribed_workspaces().is_empty());
+        assert_eq!(
+            h.capture.lock().expect("capture lock").syncs.last().unwrap().1,
+            None
+        );
+
+        // Bind W for A1 so activity.completed on W_scope exercises workspace origin routing.
+        let s_a1 = h.root.fork();
+        let a1 = SessionId::new("act-a1");
+        h.add_live(&a1, s_a1.id(), Some(&w_scope));
+        h.set_focus(Some(&u));
+        h.ui.sync_workspace_associations().await.expect("bound sync");
+        assert_eq!(h.subscribed_workspaces(), vec![w_scope.id()]);
+
+        let tracked = h.ui.issue_operation_id().expect("operation id");
+        let other = h.ui.issue_operation_id().expect("other operation id");
+        h.ui.active_operations.insert(tracked.clone());
+        h.ui.active_operations.insert(other.clone());
+
+        let activity = ActivityCompletedEvent {
+            operation_id: tracked.clone(),
+            kind: "config.set_project".to_string(),
+            status: ActivityStatus::Succeeded,
+            session_id: None,
+        };
+        let wire = serde_json::to_value(&activity).expect("activity serializes");
+        assert!(wire.get("cwd").is_none());
+        assert!(wire.get("workspace_id").is_none());
+        assert!(wire.get("session_id").is_none());
+
+        w_scope
+            .event_bus()
+            .publish(
+                &topics::ACTIVITY_COMPLETED,
+                &w_scope,
+                "test",
+                None,
+                activity,
+            )
+            .await
+            .expect("activity published");
+        let ev = h.next_envelope().await;
+        assert_eq!(ev.scope_id, w_scope.id());
+        assert!(!h.deliver(ev).await);
+        assert!(!h.ui.active_operations.contains(&tracked));
+        assert!(h.ui.active_operations.contains(&other));
+        assert_eq!(h.notice_count(), 0);
+        assert!(h.capture.lock().expect("capture lock").writes.is_empty());
+
+        // Missing WorkspaceScopes service entirely: zero workspace subscriptions and zero fallback.
+        let mut plain_no_svc = harness(false, false);
+        plain_no_svc.add_live(&a1, s_a1.id(), Some(&w_scope));
+        plain_no_svc
+            .ui
+            .sync_workspace_associations()
+            .await
+            .expect("no service sync");
+        assert!(plain_no_svc.subscribed_workspaces().is_empty());
     }
 }
 

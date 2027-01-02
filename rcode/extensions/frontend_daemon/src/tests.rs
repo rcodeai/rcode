@@ -25843,6 +25843,8 @@ impl rcode_workspace_trust_contract::WorkspaceTrustGate for StaticTrustGate {
             generation: 1,
             permission_version: 1,
             permissions: self.permissions.clone(),
+            revocation_generations: Default::default(),
+            revocations_known: true,
         }
     }
 
@@ -25858,6 +25860,8 @@ impl rcode_workspace_trust_contract::WorkspaceTrustGate for StaticTrustGate {
                 generation: 1,
                 permission_version: 1,
                 permissions: self.permissions.clone(),
+                revocation_generations: Default::default(),
+                revocations_known: true,
             })
         })
     }
@@ -26136,4 +26140,697 @@ async fn trust_command_uses_shared_registry_dispatch_and_completion_only() {
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon run shutdown");
+}
+
+// --- DMN-ACC-26 / DMN-API-03 / DMN-EXC-04: workspace event selector and exact routing ---
+
+struct WsNoticeBinding {
+    workspace: Scope,
+}
+
+struct WsNoticeScopes {
+    bindings: Mutex<BTreeMap<String, WsNoticeBinding>>,
+    first_lookup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    watched_lookup_session: Mutex<Option<String>>,
+    watched_lookup_permits: Semaphore,
+}
+
+impl Default for WsNoticeScopes {
+    fn default() -> Self {
+        Self {
+            bindings: Mutex::new(BTreeMap::new()),
+            first_lookup_hook: Mutex::new(None),
+            watched_lookup_session: Mutex::new(None),
+            watched_lookup_permits: Semaphore::new(0),
+        }
+    }
+}
+
+impl WsNoticeScopes {
+    fn bind(&self, session_id: &SessionId, workspace: &Scope) {
+        lock_or_recover(&self.bindings)
+            .insert(session_id.0.clone(), WsNoticeBinding { workspace: workspace.clone() });
+    }
+
+    fn unbind(&self, session_id: &str) {
+        lock_or_recover(&self.bindings).remove(session_id);
+    }
+
+    fn set_first_lookup_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock_or_recover(&self.first_lookup_hook) = Some(Box::new(hook));
+    }
+}
+
+impl rcode_protocol::WorkspaceScopes for WsNoticeScopes {
+    fn workspace_for_session(&self, session_id: &SessionId, _session_scope: rcode_core::ScopeId) -> Option<Scope> {
+        let result = lock_or_recover(&self.bindings)
+            .get(&session_id.0)
+            .map(|binding| binding.workspace.clone());
+        // Snapshot computed before the hook: initial lookup sees pre-change W and the
+        // serialized forwarder recheck observes the raced mutation (DMN-ACC-26 (3)).
+        let hook = lock_or_recover(&self.first_lookup_hook).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if lock_or_recover(&self.watched_lookup_session).as_deref() == Some(session_id.0.as_str()) {
+            self.watched_lookup_permits.add_permits(1);
+        }
+        result
+    }
+
+    fn workspace_for_directory(&self, _canonical_cwd: &str) -> Option<Scope> {
+        None
+    }
+}
+
+struct WsNoticeFixture {
+    scope: Scope,
+    controller: Arc<MockController>,
+    extension: Arc<FrontendDaemonExtension>,
+    scopes: Arc<WsNoticeScopes>,
+    w: Scope,
+    w2: Scope,
+    a1: SessionId,
+    a2: SessionId,
+    b: SessionId,
+    u: SessionId,
+}
+
+impl WsNoticeFixture {
+    async fn new(register_scopes: bool) -> Self {
+        let config = DaemonConfig {
+            transport: DaemonTransport::StdioNdjson,
+            ..DaemonConfig::default()
+        };
+        let scope = Scope::new_root(document(&config));
+        ensure_operation_id_issuer(&scope);
+        let controller = Arc::new(MockController::new(&scope));
+        scope
+            .register_service::<dyn SessionController>(controller.clone())
+            .expect("register session controller");
+        let scopes = Arc::new(WsNoticeScopes::default());
+        if register_scopes {
+            let service: Arc<dyn rcode_protocol::WorkspaceScopes> = scopes.clone();
+            scope
+                .register_service::<dyn rcode_protocol::WorkspaceScopes>(service)
+                .expect("register WorkspaceScopes service");
+        }
+        // Workspace Scopes are root children, siblings of every Session Scope.
+        let w = scope.fork();
+        let w2 = scope.fork();
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let a1 = ws_notice_live_session(&controller, &scope, "A1").await;
+        let a2 = ws_notice_live_session(&controller, &scope, "A2").await;
+        let b = ws_notice_live_session(&controller, &scope, "B").await;
+        let u = ws_notice_live_session(&controller, &scope, "U").await;
+        scopes.bind(&a1, &w);
+        scopes.bind(&a2, &w);
+        scopes.bind(&b, &w2);
+        assert_ne!(w.id(), scope.id());
+        assert_ne!(w2.id(), w.id());
+        Self { scope, controller, extension, scopes, w, w2, a1, a2, b, u }
+    }
+
+    async fn client(&self) -> (DuplexJsonClient, tokio::task::JoinHandle<CoreResult<()>>) {
+        injected_stdio_client(&self.extension, &self.scope).await
+    }
+}
+
+async fn ws_notice_live_session(controller: &Arc<MockController>, scope: &Scope, title: &str) -> SessionId {
+    ensure_operation_id_issuer(scope);
+    let operation_id = scope.service::<OperationIdIssuer>().unwrap().issue().unwrap();
+    let created = controller
+        .create_session(
+            OperationContext::new(operation_id),
+            Some(title.to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            Some(PathBuf::from(format!("/ws-notice/{title}"))),
+            None,
+        )
+        .await
+        .expect("create live session for workspace tests");
+    created.outcome.meta.session_id
+}
+
+async fn ws_notice_publish_message(scope: &Scope, content: &str, with_operation_id: bool) -> String {
+    ensure_operation_id_issuer(scope);
+    let operation_id = if with_operation_id {
+        Some(scope.service::<OperationIdIssuer>().unwrap().issue().unwrap())
+    } else {
+        None
+    };
+    let source = rcode_protocol::OperationSource::rpc();
+    let source_id = source.to_string();
+    rcode_protocol::OperationMessage {
+        operation_id,
+        kind: rcode_protocol::operation_message_kinds::CONFIG_SET,
+        source,
+        status: ActivityStatus::Succeeded,
+        content: content.to_string(),
+    }
+    .publish(scope)
+    .await
+    .expect("publish operation.message");
+    source_id
+}
+
+async fn ws_notice_publish_activity(scope: &Scope, session_id: Option<SessionId>, kind: &str) {
+    ensure_operation_id_issuer(scope);
+    let operation_id = scope.service::<OperationIdIssuer>().unwrap().issue().unwrap();
+    scope
+        .event_bus()
+        .publish(
+            &topics::ACTIVITY_COMPLETED,
+            scope,
+            "ws_notice_test",
+            None,
+            rcode_protocol::ActivityCompletedEvent {
+                operation_id,
+                kind: kind.to_string(),
+                status: ActivityStatus::Succeeded,
+                session_id,
+            },
+        )
+        .await
+        .expect("publish workspace activity.completed");
+}
+
+async fn ws_notice_drain(fixture: &WsNoticeFixture) {
+    fixture
+        .extension
+        .quiesce(&fixture.scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain daemon observers");
+}
+
+async fn ws_notice_rpc(client: &mut DuplexJsonClient, method: &str, params: Value) -> Value {
+    let id = client.send_request(method, params).await;
+    let (response, _) = client.read_until_response(id).await;
+    response
+}
+
+async fn ws_notice_subscribe(client: &mut DuplexJsonClient, params: Value) -> Value {
+    ws_notice_rpc(client, "events.subscribe", params).await
+}
+
+async fn ws_notice_unsubscribe(client: &mut DuplexJsonClient, params: Value) -> Value {
+    ws_notice_rpc(client, "events.unsubscribe", params).await
+}
+
+async fn ws_notice_expect_no_frame(client: &mut DuplexJsonClient) {
+    match tokio::time::timeout(Duration::from_millis(120), client.read_frame()).await {
+        Err(_) => {}
+        Ok(frame) => panic!("unexpected daemon frame: {frame:?}"),
+    }
+}
+
+fn ws_notice_frame_label(frame: &Value) -> String {
+    assert!(frame.get("id").is_none(), "expected notification, got {frame}");
+    let method = frame["method"].as_str().expect("method string");
+    let params = frame["params"].as_object().expect("params object");
+    assert!(params.get("session_id").is_none() && params.get("workspace_session_id").is_none());
+    assert!(params.get("scope_id").is_none() && params.get("cwd").is_none());
+    match method {
+        "operation.message" => {
+            assert!(["source_id", "kind", "status", "content"].iter().all(|key| params.contains_key(*key)));
+            assert!(params.len() == 4 || params.len() == 5, "unexpected operation.message params: {params:?}");
+            assert!(params["content"].as_str().is_some_and(|content| !content.is_empty()));
+            format!("operation.message:{}", params["content"].as_str().unwrap())
+        }
+        "activity.completed" => {
+            assert_eq!(params.len(), 3, "unexpected activity.completed params: {params:?}");
+            assert!(["operation_id", "kind", "status"].iter().all(|key| params.contains_key(*key)));
+            format!("activity.completed:{}", params["kind"].as_str().unwrap())
+        }
+        other => panic!("unexpected notification method {other}"),
+    }
+}
+
+async fn ws_notice_read_labels(client: &mut DuplexJsonClient, count: usize) -> Vec<String> {
+    let mut labels = Vec::with_capacity(count);
+    for _ in 0..count {
+        labels.push(ws_notice_frame_label(&client.read_next_frame().await));
+    }
+    labels.sort();
+    labels
+}
+
+async fn ws_notice_close_session(fixture: &WsNoticeFixture, session_id: &SessionId) {
+    ensure_operation_id_issuer(&fixture.scope);
+    let operation_id = fixture.scope.service::<OperationIdIssuer>().unwrap().issue().unwrap();
+    fixture
+        .controller
+        .close_session(OperationContext::new(operation_id), session_id, "ws-notice-test".to_string())
+        .await
+        .expect("close live anchor session");
+}
+
+/// DMN-ACC-26 (1)(2)(3), DMN-API-03, DMN-EXC-04: strict selector schema, source_id ack shape,
+/// -32000 subscribe guards without global fallback, and forwarder double-check failures.
+#[tokio::test]
+async fn ws_notice_selector_schema_and_subscribe_guards() {
+    let fixture = WsNoticeFixture::new(true).await;
+    let a1 = fixture.a1.0.clone();
+    let u = fixture.u.0.clone();
+    let (mut client, task1) = fixture.client().await;
+
+    ws_notice_publish_message(&fixture.w, "before-cutoff", true).await;
+    let ack = ws_notice_subscribe(
+        &mut client,
+        json!({"workspace_session_id": a1, "events": ["operation.message", "activity.completed"]}),
+    )
+    .await;
+    assert_eq!(ack["result"]["scope"], json!({"workspace_session_id": a1}));
+    assert_eq!(ack["result"]["events"], json!(["operation.message", "activity.completed"]));
+    let source_id = ack["result"]["source_id"].as_str().expect("source_id returned").to_string();
+    assert!(!source_id.is_empty());
+
+    let activity_only_ack = ws_notice_subscribe(
+        &mut client,
+        json!({"workspace_session_id": a1, "events": ["activity.completed"]}),
+    )
+    .await;
+    assert_eq!(activity_only_ack["result"]["scope"], json!({"workspace_session_id": a1}));
+    assert!(activity_only_ack["result"].get("source_id").is_none());
+
+    let invalid_selectors = vec![
+        json!({"workspace_session_id": a1, "session_id": a1, "events": ["operation.message"]}),
+        json!({"workspace_session_id": a1, "global": true, "events": ["operation.message"]}),
+        json!({"workspace_session_id": a1, "extra": 1, "events": ["operation.message"]}),
+        json!({"workspace_session_id": a1, "cwd": "/ws-notice/A1", "events": ["operation.message"]}),
+        json!({"events": ["operation.message"]}),
+        json!({"global": false, "events": ["operation.message"]}),
+        json!({"workspace_session_id": a1, "events": []}),
+        json!({"workspace_session_id": a1, "events": ["operation.message", "operation.message"]}),
+        json!({"workspace_session_id": a1, "events": ["models.updated"]}),
+        json!({"workspace_session_id": a1, "events": ["status.updated"]}),
+        json!({"workspace_session_id": a1, "events": ["config.reloaded"]}),
+        json!({"workspace_session_id": a1, "events": ["session.closed"]}),
+        json!({"workspace_session_id": 42, "events": ["operation.message"]}),
+        json!({"workspace_session_id": a1, "global": false, "events": ["operation.message"]}),
+    ];
+    for params in invalid_selectors {
+        let response = ws_notice_subscribe(&mut client, params).await;
+        assert_fixed_error(&response, -32602, "Invalid params");
+    }
+    let bad_unsubscribe = ws_notice_unsubscribe(
+        &mut client,
+        json!({"workspace_session_id": a1, "cwd": "/tmp", "events": ["operation.message"]}),
+    )
+    .await;
+    assert_fixed_error(&bad_unsubscribe, -32602, "Invalid params");
+
+    let global_ack = ws_notice_subscribe(
+        &mut client,
+        json!({"global": true, "events": ["operation.message", "activity.completed"]}),
+    )
+    .await;
+    assert_eq!(global_ack["result"]["source_id"].as_str(), Some(source_id.as_str()));
+    for bad_anchor in ["missing-session-id".to_string(), u] {
+        let response = ws_notice_subscribe(
+            &mut client,
+            json!({"workspace_session_id": bad_anchor, "events": ["operation.message", "activity.completed"]}),
+        )
+        .await;
+        assert_fixed_error(&response, -32000, "Operation failed");
+    }
+
+    // Prior workspace subscription survives all rejected attempts; global route never
+    // duplicates the workspace-origin frame (which is not root-scoped).
+    ws_notice_publish_message(&fixture.w, "only-workspace-route", true).await;
+    ws_notice_drain(&fixture).await;
+    let frame = client.read_next_frame().await;
+    assert_eq!(frame["method"], "operation.message");
+    assert_eq!(frame["params"]["content"], "only-workspace-route");
+    ws_notice_expect_no_frame(&mut client).await;
+
+    // Missing WorkspaceScopes service is -32000 with no route installed.
+    let bare_fixture = WsNoticeFixture::new(false).await;
+    let (mut bare_client, bare_task) = bare_fixture.client().await;
+    let missing_service = ws_notice_subscribe(
+        &mut bare_client,
+        json!({"workspace_session_id": bare_fixture.a1.0.clone(), "events": ["operation.message"]}),
+    )
+    .await;
+    assert_fixed_error(&missing_service, -32000, "Operation failed");
+    ws_notice_publish_message(&bare_fixture.w, "bare-ws", true).await;
+    ws_notice_drain(&bare_fixture).await;
+    ws_notice_expect_no_frame(&mut bare_client).await;
+
+    // Double-check race: association changes W -> W2 between initial lookup and recheck.
+    let (mut race_client1, race_task1) = fixture.client().await;
+    let scopes_for_hook = Arc::clone(&fixture.scopes);
+    let w2_for_hook = fixture.w2.clone();
+    let a1_for_hook = fixture.a1.clone();
+    fixture.scopes.set_first_lookup_hook(move || {
+        scopes_for_hook.bind(&a1_for_hook, &w2_for_hook);
+    });
+    let raced_ws = ws_notice_subscribe(
+        &mut race_client1,
+        json!({"workspace_session_id": a1, "events": ["operation.message"]}),
+    )
+    .await;
+    assert_fixed_error(&raced_ws, -32000, "Operation failed");
+    ws_notice_publish_message(&fixture.w, "race-w1", true).await;
+    ws_notice_publish_message(&fixture.w2, "race-w2", true).await;
+    ws_notice_drain(&fixture).await;
+    ws_notice_expect_no_frame(&mut race_client1).await;
+
+    // Double-check race: anchor Session ScopeId S0 is replaced after initial lookup.
+    fixture.scopes.bind(&fixture.a1, &fixture.w);
+    let controller_for_hook = Arc::clone(&fixture.controller);
+    let a1_id_for_hook = fixture.a1.clone();
+    fixture.scopes.set_first_lookup_hook(move || {
+        controller_for_hook.replace_session_scope(&a1_id_for_hook);
+    });
+    let (mut race_client2, race_task2) = fixture.client().await;
+    let raced_incarnation = ws_notice_subscribe(
+        &mut race_client2,
+        json!({"workspace_session_id": a1, "events": ["operation.message"]}),
+    )
+    .await;
+    assert_fixed_error(&raced_incarnation, -32000, "Operation failed");
+    ws_notice_publish_message(&fixture.w, "race-incarnation", true).await;
+    ws_notice_drain(&fixture).await;
+    ws_notice_expect_no_frame(&mut race_client2).await;
+
+    fixture.scope.request_shutdown();
+    bare_fixture.scope.request_shutdown();
+    for task in [task1, bare_task, race_task1, race_task2] {
+        finish_run(task).await.expect("connection shutdown");
+    }
+}
+
+/// DMN-ACC-26 (4)(5)(6), DMN-EXC-04: exact workspace routing, once-per-connection dedup
+/// across multiple live anchors, root/global/session exclusion, wire DTOs, and cutoffs.
+#[tokio::test]
+async fn ws_notice_exact_routing_dedup_and_wire_shapes() {
+    let fixture = WsNoticeFixture::new(true).await;
+    let a1 = fixture.a1.0.clone();
+    let a2 = fixture.a2.0.clone();
+    let b = fixture.b.0.clone();
+
+    let (mut multi, t_multi) = fixture.client().await;
+    let (mut only_a1, t_only_a1) = fixture.client().await;
+    let (mut global_only, t_global) = fixture.client().await;
+    let (mut session_only, t_session) = fixture.client().await;
+    let (mut other_b, t_b) = fixture.client().await;
+
+    ws_notice_subscribe(&mut multi, json!({"workspace_session_id": a1, "events": ["operation.message", "activity.completed"]})).await;
+    ws_notice_subscribe(&mut multi, json!({"workspace_session_id": a2, "events": ["operation.message", "activity.completed"]})).await;
+    let only_a1_ack = ws_notice_subscribe(&mut only_a1, json!({"workspace_session_id": a1, "events": ["operation.message"]})).await;
+    assert!(only_a1_ack["result"]["source_id"].as_str().is_some_and(|id| !id.is_empty()));
+    ws_notice_subscribe(&mut global_only, json!({"global": true, "events": ["operation.message", "activity.completed"]})).await;
+    ws_notice_subscribe(&mut session_only, json!({"session_id": a1, "events": ["activity.completed"]})).await;
+    ws_notice_subscribe(&mut other_b, json!({"workspace_session_id": b, "events": ["operation.message", "activity.completed"]})).await;
+
+    // Workspace operation.message on W: one frame per connection even when A1 and A2
+    // bindings on `multi` both match; producer-owned source_id never filters or dedups.
+    let expected_source_id = ws_notice_publish_message(&fixture.w, "w-msg-1", true).await;
+    ws_notice_drain(&fixture).await;
+    let msg = multi.read_next_frame().await;
+    assert_eq!(msg["method"], "operation.message");
+    let params = msg["params"].as_object().unwrap();
+    assert_eq!(params.len(), 5, "unexpected operation.message keys: {params:?}");
+    assert!(["operation_id", "source_id", "kind", "status", "content"].iter().all(|key| params.contains_key(*key)));
+    assert_eq!(params["content"], "w-msg-1");
+    assert_eq!(params["source_id"].as_str(), Some(expected_source_id.as_str()));
+    assert!(params.get("session_id").is_none() && params.get("workspace_session_id").is_none());
+    assert!(params.get("scope_id").is_none() && params.get("cwd").is_none());
+    assert_eq!(only_a1.read_next_frame().await["params"]["content"], "w-msg-1");
+    for forbidden in [&mut global_only, &mut session_only, &mut other_b] {
+        ws_notice_expect_no_frame(forbidden).await;
+    }
+
+    // Workspace activity.completed with internal session_id = A1 reaches ONLY W routes.
+    ws_notice_publish_activity(&fixture.w, Some(fixture.a1.clone()), "config.set").await;
+    ws_notice_drain(&fixture).await;
+    let activity = multi.read_next_frame().await;
+    assert_eq!(activity["method"], "activity.completed");
+    let activity_params = activity["params"].as_object().unwrap();
+    assert_eq!(activity_params.len(), 3, "activity params must be exact: {activity_params:?}");
+    assert!(["operation_id", "kind", "status"].iter().all(|key| activity_params.contains_key(*key)));
+    assert_eq!(activity_params["kind"], "config.set");
+    for forbidden in [&mut only_a1, &mut global_only, &mut session_only, &mut other_b] {
+        ws_notice_expect_no_frame(forbidden).await;
+    }
+
+    // W2 envelopes, root-origin messages/activity, and Session-scope origin messages never
+    // cross into the wrong audience (unrelated root and W2 cannot receive each other).
+    ws_notice_publish_message(&fixture.w2, "w2-only", true).await;
+    ws_notice_publish_activity(&fixture.w2, None, "w2-act").await;
+    ws_notice_publish_message(&fixture.scope, "root-msg", true).await;
+    ws_notice_publish_activity(&fixture.scope, None, "root-activity").await;
+    let a1_session_scope = fixture.controller.session_scope(&fixture.a1).unwrap();
+    ws_notice_publish_message(&a1_session_scope, "session-origin-msg", false).await;
+    ws_notice_drain(&fixture).await;
+
+    // Cross-topic order is not guaranteed by the forwarder (per-topic receivers + drain);
+    // assert the exact expected multiset per client (distinct labels => exact 1x each).
+    let other_labels = ws_notice_read_labels(&mut other_b, 2).await;
+    let mut expected_other = vec![
+        "operation.message:w2-only".to_string(),
+        "activity.completed:w2-act".to_string(),
+    ];
+    expected_other.sort();
+    assert_eq!(other_labels, expected_other);
+    ws_notice_expect_no_frame(&mut other_b).await;
+
+    let global_labels = ws_notice_read_labels(&mut global_only, 2).await;
+    let mut expected_global = vec![
+        "operation.message:root-msg".to_string(),
+        "activity.completed:root-activity".to_string(),
+    ];
+    expected_global.sort();
+    assert_eq!(global_labels, expected_global);
+    ws_notice_expect_no_frame(&mut global_only).await;
+    for forbidden in [&mut multi, &mut only_a1, &mut session_only] {
+        ws_notice_expect_no_frame(forbidden).await;
+    }
+
+    // Cutoff F: pre-subscribe envelope never delivered; idempotent repeat keeps single
+    // route; new event name receives post-subscribe events; operation_id omitted cleanly.
+    let (mut late, t_late) = fixture.client().await;
+    ws_notice_publish_message(&fixture.w, "pre-subscribe-old", true).await;
+    ws_notice_subscribe(&mut late, json!({"workspace_session_id": a2, "events": ["operation.message"]})).await;
+    ws_notice_subscribe(&mut late, json!({"workspace_session_id": a2, "events": ["operation.message"]})).await;
+    ws_notice_subscribe(&mut late, json!({"workspace_session_id": a2, "events": ["operation.message", "activity.completed"]})).await;
+    ws_notice_publish_message(&fixture.w, "post-subscribe-fresh", false).await;
+    ws_notice_publish_activity(&fixture.w, Some(fixture.a2.clone()), "late-act").await;
+    ws_notice_drain(&fixture).await;
+
+    // Pre-existing routes on `multi` and `only_a1` observe each matching event exactly once.
+    let multi_labels = ws_notice_read_labels(&mut multi, 3).await;
+    let mut expected_multi = vec![
+        "operation.message:pre-subscribe-old".to_string(),
+        "operation.message:post-subscribe-fresh".to_string(),
+        "activity.completed:late-act".to_string(),
+    ];
+    expected_multi.sort();
+    assert_eq!(multi_labels, expected_multi);
+    ws_notice_expect_no_frame(&mut multi).await;
+
+    let only_a1_labels = ws_notice_read_labels(&mut only_a1, 2).await;
+    let mut expected_only_a1 = vec![
+        "operation.message:pre-subscribe-old".to_string(),
+        "operation.message:post-subscribe-fresh".to_string(),
+    ];
+    expected_only_a1.sort();
+    assert_eq!(only_a1_labels, expected_only_a1);
+    ws_notice_expect_no_frame(&mut only_a1).await;
+
+    let mut late_frames = Vec::new();
+    for _ in 0..2 {
+        late_frames.push(late.read_next_frame().await);
+    }
+    let mut late_labels: Vec<String> = late_frames.iter().map(ws_notice_frame_label).collect();
+    late_labels.sort();
+    let mut expected_late = vec![
+        "operation.message:post-subscribe-fresh".to_string(),
+        "activity.completed:late-act".to_string(),
+    ];
+    expected_late.sort();
+    assert_eq!(late_labels, expected_late, "late subscriber must never see pre-cutoff pre-subscribe-old or duplicates");
+    let late_msg = late_frames.iter().find(|frame| frame["method"] == "operation.message").expect("late operation.message");
+    assert!(late_msg["params"].get("operation_id").is_none());
+    assert_eq!(late_msg["params"].as_object().unwrap().len(), 4);
+    ws_notice_expect_no_frame(&mut late).await;
+
+    fixture.scope.request_shutdown();
+    for task in [t_multi, t_only_a1, t_global, t_session, t_b, t_late] {
+        finish_run(task).await.expect("client shutdown");
+    }
+}
+
+/// DMN-ACC-26 (7), DMN-API-03: writer-serialized unsubscribe barrier, sole-route purge,
+/// shared-route preservation, and liveness-free unsubscribe after close/unbind.
+#[tokio::test]
+async fn ws_notice_unsubscribe_purge_preserve_and_post_close() {
+    let fixture = WsNoticeFixture::new(true).await;
+    let a1 = fixture.a1.0.clone();
+    let a2 = fixture.a2.0.clone();
+    let write_gate = Arc::new(TestWriteGate::default());
+    let (mut client, serve_task) =
+        gated_stdio_client(&fixture.extension, &fixture.scope, Arc::clone(&write_gate)).await;
+
+    ws_notice_subscribe(&mut client, json!({"workspace_session_id": a1, "events": ["operation.message"]})).await;
+
+    // Block the writer on m_block so subsequent matching frames stay unsent in the queue.
+    write_gate.arm_next_write();
+    ws_notice_publish_message(&fixture.w, "m_block", true).await;
+    ws_notice_drain(&fixture).await;
+    tokio::time::timeout(Duration::from_secs(5), write_gate.entered.acquire())
+        .await
+        .expect("writer did not reach deterministic write gate")
+        .expect("write gate closed")
+        .forget();
+
+    // m_sole is enqueued while only A1's route r1 exists -> authorized by {r1} alone.
+    ws_notice_publish_message(&fixture.w, "m_sole", true).await;
+    ws_notice_drain(&fixture).await;
+
+    // Install A2's workspace route r2 on the same W; wait via forwarder-ordered DrainObservers.
+    *lock_or_recover(&fixture.scopes.watched_lookup_session) = Some(a2.clone());
+    let a2_sub_id = client
+        .send_request(
+            "events.subscribe",
+            json!({"workspace_session_id": a2, "events": ["operation.message"]}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), fixture.scopes.watched_lookup_permits.acquire_many(2))
+        .await
+        .expect("A2 workspace lookups timed out")
+        .expect("lookup semaphore closed")
+        .forget();
+    ws_notice_drain(&fixture).await;
+
+    // m_shared is authorized by BOTH r1 and r2 and enqueued once.
+    ws_notice_publish_message(&fixture.w, "m_shared", true).await;
+    ws_notice_drain(&fixture).await;
+
+    let dispatch_gate = TestDispatchGate::new();
+    fixture.extension.set_handler_dispatch_gate_for_test(Arc::clone(&dispatch_gate));
+    let unsub_id = client
+        .send_request(
+            "events.unsubscribe",
+            json!({"workspace_session_id": a1, "events": ["operation.message"]}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), dispatch_gate.entered.acquire())
+        .await
+        .expect("unsubscribe not admitted")
+        .expect("dispatch gate closed")
+        .forget();
+    dispatch_gate.proceed.add_permits(4);
+    tokio::task::yield_now().await;
+    write_gate.release();
+
+    // m_block (in-progress) finishes, then the two reliable replies, then surviving
+    // m_shared; m_sole was purged by remove_routes while barrier held and never arrives.
+    let block_frame = client.read_next_frame().await;
+    assert_eq!(block_frame["params"]["content"], "m_block");
+    let a2_sub_ack = client.read_next_frame().await;
+    assert_eq!(a2_sub_ack["id"], json!(a2_sub_id));
+    assert_eq!(a2_sub_ack["result"]["scope"], json!({"workspace_session_id": a2}));
+    let unsub_ack = client.read_next_frame().await;
+    assert_eq!(unsub_ack["id"], json!(unsub_id));
+    assert_eq!(unsub_ack["result"], json!({
+        "scope": {"workspace_session_id": a1},
+        "events": ["operation.message"],
+    }));
+    let shared_frame = client.read_next_frame().await;
+    assert_eq!(shared_frame["params"]["content"], "m_shared");
+    ws_notice_expect_no_frame(&mut client).await;
+
+    // Unbind + close A2, then unsubscribe A2's workspace route without liveness: idempotent Ok.
+    fixture.scopes.unbind(&a2);
+    ws_notice_close_session(&fixture, &fixture.a2).await;
+    for _ in 0..2 {
+        let after_close = ws_notice_unsubscribe(
+            &mut client,
+            json!({"workspace_session_id": a2, "events": ["operation.message"]}),
+        )
+        .await;
+        assert!(after_close.get("error").is_none(), "unsubscribe after close failed: {after_close}");
+        assert_eq!(after_close["result"]["scope"], json!({"workspace_session_id": a2}));
+        assert!(after_close["result"].get("source_id").is_none());
+    }
+
+    ws_notice_publish_message(&fixture.w, "after-all-unsubscribed", true).await;
+    ws_notice_drain(&fixture).await;
+    ws_notice_expect_no_frame(&mut client).await;
+
+    fixture.scope.request_shutdown();
+    finish_run(serve_task).await.expect("gated connection shutdown");
+}
+
+/// DMN-ACC-26 (8), DMN-EXC-04: close, incarnation replacement, association change, and
+/// last-lease-style retirement retire only the bound (A, S0, W) routes without retargeting;
+/// A2's valid route keeps receiving and A1 resumes only via fresh subscribe with new F.
+#[tokio::test]
+async fn ws_notice_retirement_on_close_incarnation_and_unbind() {
+    let fixture = WsNoticeFixture::new(true).await;
+    let a1 = fixture.a1.0.clone();
+    let a2 = fixture.a2.0.clone();
+
+    let (mut c_a1, t1) = fixture.client().await;
+    let (mut c_a2, t2) = fixture.client().await;
+    ws_notice_subscribe(&mut c_a1, json!({"workspace_session_id": a1, "events": ["operation.message", "activity.completed"]})).await;
+    ws_notice_subscribe(&mut c_a2, json!({"workspace_session_id": a2, "events": ["operation.message"]})).await;
+
+    ws_notice_publish_message(&fixture.w, "initial-shared", true).await;
+    ws_notice_drain(&fixture).await;
+    assert_eq!(c_a1.read_next_frame().await["params"]["content"], "initial-shared");
+    assert_eq!(c_a2.read_next_frame().await["params"]["content"], "initial-shared");
+
+    // Replace A1's live Session ScopeId (incarnation change) without fresh subscribe:
+    // (A1, S0, W) route is retired; it neither retargets to A1's new scope nor to A2/global.
+    let old_s0 = fixture.controller.session_scope(&fixture.a1).unwrap().id();
+    let replacement_scope = fixture.controller.replace_session_scope(&fixture.a1);
+    assert_ne!(replacement_scope.id(), old_s0);
+    ws_notice_publish_message(&fixture.w, "after-incarnation-replace", true).await;
+    ws_notice_drain(&fixture).await;
+    assert_eq!(c_a2.read_next_frame().await["params"]["content"], "after-incarnation-replace");
+    ws_notice_expect_no_frame(&mut c_a1).await;
+
+    // A1 binding resumes only after a fresh explicit subscribe (with a new cutoff).
+    ws_notice_subscribe(&mut c_a1, json!({"workspace_session_id": a1, "events": ["operation.message"]})).await;
+    ws_notice_publish_message(&fixture.w, "after-fresh-subscribe", true).await;
+    ws_notice_drain(&fixture).await;
+    assert_eq!(c_a1.read_next_frame().await["params"]["content"], "after-fresh-subscribe");
+    assert_eq!(c_a2.read_next_frame().await["params"]["content"], "after-fresh-subscribe");
+    ws_notice_expect_no_frame(&mut c_a1).await;
+
+    // Clearing A1's workspace association retires its binding on the next W envelope and
+    // never falls back to global, while A2's binding to the same W stays live.
+    fixture.scopes.unbind(&a1);
+    ws_notice_publish_message(&fixture.w, "after-a1-unbind", true).await;
+    ws_notice_drain(&fixture).await;
+    assert_eq!(c_a2.read_next_frame().await["params"]["content"], "after-a1-unbind");
+    ws_notice_expect_no_frame(&mut c_a1).await;
+
+    // Rebind + fresh subscribe for A1, then close A1: closed anchor route retires with no
+    // deletion entitlement and no retargeting; A2 on same W keeps receiving.
+    fixture.scopes.bind(&fixture.a1, &fixture.w);
+    ws_notice_subscribe(&mut c_a1, json!({"workspace_session_id": a1, "events": ["operation.message"]})).await;
+    ws_notice_close_session(&fixture, &fixture.a1).await;
+    ws_notice_publish_message(&fixture.w, "after-a1-close", true).await;
+    ws_notice_drain(&fixture).await;
+    assert_eq!(c_a2.read_next_frame().await["params"]["content"], "after-a1-close");
+    ws_notice_expect_no_frame(&mut c_a1).await;
+
+    // Last association release (A2 also closed/unbound): W messages reach nobody.
+    ws_notice_close_session(&fixture, &fixture.a2).await;
+    fixture.scopes.unbind(&a2);
+    ws_notice_publish_message(&fixture.w, "after-last-release", true).await;
+    ws_notice_drain(&fixture).await;
+    ws_notice_expect_no_frame(&mut c_a1).await;
+    ws_notice_expect_no_frame(&mut c_a2).await;
+
+    fixture.scope.request_shutdown();
+    for task in [t1, t2] {
+        finish_run(task).await.expect("connection shutdown");
+    }
 }

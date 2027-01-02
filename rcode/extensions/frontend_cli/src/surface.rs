@@ -61,6 +61,19 @@ pub(crate) enum OutputKind {
     Error,
 }
 
+/// One accepted `operation.message` routed to the surface (`CLI-ACC-28`).
+#[derive(Debug, Clone)]
+pub(crate) struct OperationNoticeDelivery {
+    pub(crate) root_scope_id: ScopeId,
+    pub(crate) origin_scope_id: ScopeId,
+    pub(crate) event_id: u64,
+    pub(crate) kind: OutputKind,
+    pub(crate) content: String,
+    pub(crate) prefix_len: usize,
+    pub(crate) notification_kind: &'static str,
+    pub(crate) status: ActivityStatus,
+}
+
 /// Source category for a transient session error or turn notice (`CLI-API-06`).
 #[cfg(feature = "tui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +290,31 @@ pub(crate) trait Surface: Send {
         _prefix_len: usize,
     ) -> CoreResult<()> {
         self.write(kind, content, stream_chunk).await
+    }
+
+    /// Records an accepted operation notice (TUI stores in Global/Workspace histories; Plain writes live).
+    async fn record_operation_notice(
+        &mut self,
+        notice: OperationNoticeDelivery,
+    ) -> CoreResult<()> {
+        self.write_operation(
+            notice.kind,
+            &notice.content,
+            false,
+            notice.notification_kind,
+            notice.status,
+            notice.prefix_len,
+        )
+        .await
+    }
+
+    /// Updates live associated Workspace Scopes and the focused session's associated Workspace (`CLI-ACC-28`).
+    async fn sync_workspace_notices(
+        &mut self,
+        _live_workspaces: &[ScopeId],
+        _focused_workspace: Option<ScopeId>,
+    ) -> CoreResult<()> {
+        Ok(())
     }
 
     /// Writes an observable notice whose generated command syntax may be styled by TUI.

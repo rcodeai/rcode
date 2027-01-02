@@ -1,13 +1,15 @@
 //! Optional root configuration editor service (`CFG-API-09`, `CQC-API-03`).
 use super::{transaction, LoaderCore, ReloadPermit};
 use rcode_config_contract::{
-    ConfigEditor, EditOutcome, EditorError, EditorFuture, EditorMutationFuture, EditorReply,
-    EditorStatus, Inspection, SaveConfirmation, SaveOutcome, SafePathCandidate,
+    ConfigEditor, ConfigScope, EditOutcome, EditorError, EditorFuture, EditorMutationFuture,
+    EditorReply, EditorStatus, Inspection, ProjectEditOutcome, ProjectSaveOutcome,
+    ProjectTarget, SaveConfirmation, SaveOutcome, SafePathCandidate,
 };
+pub(crate) use crate::workspace::editor::ProjectVfsStageError;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, OperationContext, OperationIdIssuer,
-    OperationSource,
+    OperationSource, WorkspaceScopes,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
@@ -237,9 +239,18 @@ fn save_message(result: &Result<SaveOutcome, EditorError>, scope: &Scope) -> Str
     }
 }
 
+fn project_notice_scope(scope: &Scope, target: &ProjectTarget) -> Option<Scope> {
+    let canonical_cwd = target.canonical_cwd.to_str()?;
+    scope
+        .service::<dyn WorkspaceScopes>()?
+        .workspace_for_directory(canonical_cwd)
+}
+
 /// Runs an admitted operation under its single outer completion authority.
+#[allow(clippy::too_many_arguments)]
 async fn settle_action<T, F, C, M, A, AF>(
     scope: Scope,
+    notice_scope: Option<Scope>,
     operation: OperationContext,
     activity_kind: &'static str,
     message_kind: &'static str,
@@ -282,20 +293,24 @@ where
             message_kind,
             content,
         );
-        super::publish_operation_message(&scope, message).await;
-        if scope
-            .event_bus()
-            .publish(
-                &topics::ACTIVITY_COMPLETED,
-                &scope,
-                "config_loader",
-                None,
-                event,
-            )
-            .await
-            .is_err()
-        {
-            tracing::warn!("failed to publish configuration editor activity completion");
+        // CFG-ACC-31, CTR-EVT-02/03: project targets publish only on the captured Workspace
+        // Scope; unbound targets consume completion above without root/global fallback.
+        if let Some(notice_scope) = &notice_scope {
+            super::publish_operation_message(notice_scope, message).await;
+            if notice_scope
+                .event_bus()
+                .publish(
+                    &topics::ACTIVITY_COMPLETED,
+                    notice_scope,
+                    "config_loader",
+                    None,
+                    event,
+                )
+                .await
+                .is_err()
+            {
+                tracing::warn!("failed to publish configuration editor activity completion");
+            }
         }
     }
     drop(permit);
@@ -347,8 +362,10 @@ where
     C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
     M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
 {
+    let notice_scope = Some(scope.clone());
     detached_action_after_release(
         scope,
+        notice_scope,
         operation,
         activity_kind,
         message_kind,
@@ -362,8 +379,45 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn detached_project_action<T, F, C, M>(
+    scope: Scope,
+    notice_scope: Option<Scope>,
+    operation: OperationContext,
+    activity_kind: &'static str,
+    message_kind: &'static str,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+    work: F,
+    classify: C,
+    summarize: M,
+) -> EditorReply<T>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, EditorError>> + Send + 'static,
+    C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
+    M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
+{
+    detached_action_after_release(
+        scope,
+        notice_scope,
+        operation,
+        activity_kind,
+        message_kind,
+        permit,
+        transaction,
+        work,
+        classify,
+        summarize,
+        |_| async {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn detached_action_after_release<T, F, C, M, A, AF>(
     scope: Scope,
+    notice_scope: Option<Scope>,
     operation: OperationContext,
     activity_kind: &'static str,
     message_kind: &'static str,
@@ -386,6 +440,7 @@ where
     let outcome = match tokio::spawn(async move {
         settle_action(
             scope,
+            notice_scope,
             operation,
             activity_kind,
             message_kind,
@@ -479,6 +534,140 @@ async fn detached_save_plan(
     }
 }
 
+fn project_edit_activity_status(result: &Result<ProjectEditOutcome, EditorError>) -> ActivityStatus {
+    match result {
+        Ok(_) => ActivityStatus::Succeeded,
+        Err(EditorError::Cancelled) => ActivityStatus::Cancelled,
+        Err(_) => ActivityStatus::Failed,
+    }
+}
+
+fn project_save_activity_status(result: &Result<ProjectSaveOutcome, EditorError>) -> ActivityStatus {
+    match result {
+        Ok(ProjectSaveOutcome::Saved { .. }) => ActivityStatus::Succeeded,
+        // Durable rename succeeded, but active workspace publication did not commit (CQC-API-03).
+        Ok(ProjectSaveOutcome::SavedUnpublished { .. }) => ActivityStatus::Partial,
+        Ok(ProjectSaveOutcome::NoEntries | ProjectSaveOutcome::ConfirmationRequired { .. }) => {
+            ActivityStatus::NoOp
+        }
+        Err(EditorError::Cancelled) => ActivityStatus::Cancelled,
+        Err(_) => ActivityStatus::Failed,
+    }
+}
+
+fn project_edit_message(result: &Result<ProjectEditOutcome, EditorError>) -> String {
+    match result {
+        Ok(outcome) => format!(
+            "Project configuration edit applied; workspace revision {}",
+            outcome.revision
+        ),
+        Err(error) => editor_failure_summary("edit", error),
+    }
+}
+
+fn project_save_message(result: &Result<ProjectSaveOutcome, EditorError>) -> String {
+    match result {
+        Ok(ProjectSaveOutcome::Saved {
+            entry_count,
+            saved_but_masked,
+            revision,
+        }) => format!(
+            "Project configuration save succeeded; {entry_count} entries saved, {saved_but_masked} remain masked; workspace revision {revision}"
+        ),
+        Ok(ProjectSaveOutcome::SavedUnpublished {
+            entry_count,
+            saved_but_masked,
+        }) => format!(
+            "Project configuration save persisted {entry_count} entries to disk ({saved_but_masked} remain masked) but published no new workspace revision; do not retry automatically; reconcile with a fresh read first"
+        ),
+        Ok(ProjectSaveOutcome::NoEntries) => {
+            "Project configuration save unchanged; 0 entries".to_string()
+        }
+        Ok(ProjectSaveOutcome::ConfirmationRequired { .. }) => {
+            "Project configuration save requires confirmation".to_string()
+        }
+        Err(error) => editor_failure_summary("save", error),
+    }
+}
+
+/// Detaches project `save_project(None)` planning; previews and empty plans carry no identity.
+async fn detached_project_save_plan(
+    core: Arc<LoaderCore>,
+    scope: Scope,
+    target: ProjectTarget,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+    source: OperationSource,
+) -> EditorReply<ProjectSaveOutcome> {
+    let result = tokio::spawn(async move {
+        let plan_core = Arc::clone(&core);
+        let plan_scope = scope.clone();
+        let plan_target = target.clone();
+        let planning = tokio::spawn(async move {
+            preflight_terminal(&plan_scope)?;
+            plan_core
+                .plan_project_save(&plan_scope, &plan_target, source)
+                .await
+        })
+        .await;
+        if let Err(error) = preflight_terminal(&scope) {
+            return unadmitted(Err(error));
+        }
+        let disposition = match planning {
+            Ok(Ok(disposition)) => disposition,
+            Ok(Err(error)) => return unadmitted(Err(error)),
+            Err(error) if error.is_cancelled() => {
+                return unadmitted(Err(EditorError::Cancelled));
+            }
+            Err(_) => return unadmitted(Err(EditorError::SaveFailed)),
+        };
+        match disposition {
+            crate::workspace::editor::ProjectSaveDisposition::Reply(outcome) => {
+                drop(transaction);
+                drop(permit);
+                unadmitted(Ok(outcome))
+            }
+            crate::workspace::editor::ProjectSaveDisposition::Ready(plan) => {
+                let operation = match issue_operation(&scope, source) {
+                    Ok(operation) => operation,
+                    Err(error) => return unadmitted(Err(error)),
+                };
+                let notice_scope = project_notice_scope(&scope, &target);
+                let worker_core = Arc::clone(&core);
+                let worker_scope = scope.clone();
+                detached_project_action(
+                    scope,
+                    notice_scope,
+                    operation,
+                    "config.save",
+                    operation_message_kinds::CONFIG_SAVE,
+                    permit,
+                    transaction,
+                    async move {
+                        preflight_terminal(&worker_scope)?;
+                        worker_core
+                            .publish_project_save(
+                                &worker_scope,
+                                &target,
+                                source,
+                                crate::workspace::editor::ProjectSaveRequest::Ready(plan),
+                            )
+                            .await
+                    },
+                    project_save_activity_status,
+                    |result, _| project_save_message(result),
+                )
+                .await
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(reply) => reply,
+        Err(_) => unadmitted(Err(EditorError::SaveFailed)),
+    }
+}
+
 impl ConfigEditor for EditorService {
     fn inspect<'a>(&'a self, path: Option<String>) -> EditorFuture<'a, Inspection> {
         Box::pin(async move {
@@ -538,8 +727,10 @@ impl ConfigEditor for EditorService {
             let worker_scope = scope.clone();
             let conflicts = Arc::new(Mutex::new(Vec::new()));
             let worker_conflicts = Arc::clone(&conflicts);
+            let notice_scope = Some(scope.clone());
             let reply = detached_action_after_release(
                 scope,
+                notice_scope,
                 operation,
                 "config.edit",
                 operation_message_kinds::CONFIG_SET,
@@ -588,8 +779,10 @@ impl ConfigEditor for EditorService {
             let worker_scope = scope.clone();
             let conflicts = Arc::new(Mutex::new(Vec::new()));
             let worker_conflicts = Arc::clone(&conflicts);
+            let notice_scope = Some(scope.clone());
             let reply = detached_action_after_release(
                 scope,
+                notice_scope,
                 operation,
                 "config.edit",
                 operation_message_kinds::CONFIG_UNSET,
@@ -654,6 +847,188 @@ impl ConfigEditor for EditorService {
             }
 
             detached_save_plan(core, scope, permit, transaction, source).await
+        })
+    }
+
+    fn inspect_scoped<'a>(
+        &'a self,
+        path: Option<String>,
+        scope: ConfigScope,
+    ) -> EditorFuture<'a, Inspection> {
+        Box::pin(async move {
+            let (core, root_scope) = self.core_and_scope()?;
+            preflight_terminal(&root_scope)?;
+            core.inspect_editor_scoped(&root_scope, path, scope).await
+        })
+    }
+
+    fn status_scoped<'a>(&'a self, scope: ConfigScope) -> EditorFuture<'a, EditorStatus> {
+        Box::pin(async move {
+            let (core, root_scope) = self.core_and_scope()?;
+            preflight_terminal(&root_scope)?;
+            core.status_editor_scoped(&root_scope, scope).await
+        })
+    }
+
+    fn complete_path_scoped<'a>(
+        &'a self,
+        prefix: &'a [String],
+        scope: ConfigScope,
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async move {
+            let (core, root_scope) = self.core_and_scope()?;
+            preflight_terminal(&root_scope)?;
+            core.complete_editor_path_scoped(&root_scope, prefix, scope).await
+        })
+    }
+
+    fn set_project<'a>(
+        &'a self,
+        path: String,
+        raw_toml_value: String,
+        target: ProjectTarget,
+        source: OperationSource,
+    ) -> EditorMutationFuture<'a, ProjectEditOutcome> {
+        Box::pin(async move {
+            let (core, scope) = match self.core_and_scope() {
+                Ok(result) => result,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let (permit, transaction) = match enter_editor(&core, &scope).await {
+                Ok(admission) => admission,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let path = match super::editor_read::parse_editor_path(&path) {
+                Ok(path) => path,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let value = match parse_toml_value(&raw_toml_value) {
+                Ok(value) => value,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let operation = match issue_operation(&scope, source) {
+                Ok(operation) => operation,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let notice_scope = project_notice_scope(&scope, &target);
+            let worker_core = Arc::clone(&core);
+            let worker_scope = scope.clone();
+            detached_project_action(
+                scope,
+                notice_scope,
+                operation,
+                "config.edit",
+                operation_message_kinds::CONFIG_SET,
+                permit,
+                transaction,
+                async move {
+                    preflight_terminal(&worker_scope)?;
+                    worker_core
+                        .update_project_editor(&worker_scope, &target, path, Some(value))
+                        .await
+                },
+                project_edit_activity_status,
+                |result, _| project_edit_message(result),
+            )
+            .await
+        })
+    }
+
+    fn unset_project<'a>(
+        &'a self,
+        path: String,
+        target: ProjectTarget,
+        source: OperationSource,
+    ) -> EditorMutationFuture<'a, ProjectEditOutcome> {
+        Box::pin(async move {
+            let (core, scope) = match self.core_and_scope() {
+                Ok(result) => result,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let (permit, transaction) = match enter_editor(&core, &scope).await {
+                Ok(admission) => admission,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let path = match super::editor_read::parse_editor_path(&path) {
+                Ok(path) => path,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let operation = match issue_operation(&scope, source) {
+                Ok(operation) => operation,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let notice_scope = project_notice_scope(&scope, &target);
+            let worker_core = Arc::clone(&core);
+            let worker_scope = scope.clone();
+            detached_project_action(
+                scope,
+                notice_scope,
+                operation,
+                "config.edit",
+                operation_message_kinds::CONFIG_UNSET,
+                permit,
+                transaction,
+                async move {
+                    preflight_terminal(&worker_scope)?;
+                    worker_core
+                        .update_project_editor(&worker_scope, &target, path, None)
+                        .await
+                },
+                project_edit_activity_status,
+                |result, _| project_edit_message(result),
+            )
+            .await
+        })
+    }
+
+    fn save_project<'a>(
+        &'a self,
+        confirmation: Option<SaveConfirmation>,
+        target: ProjectTarget,
+        source: OperationSource,
+    ) -> EditorMutationFuture<'a, ProjectSaveOutcome> {
+        Box::pin(async move {
+            let (core, scope) = match self.core_and_scope() {
+                Ok(result) => result,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            let (permit, transaction) = match enter_editor(&core, &scope).await {
+                Ok(admission) => admission,
+                Err(error) => return unadmitted(Err(error)),
+            };
+            if let Some(confirmation) = confirmation {
+                let operation = match issue_operation(&scope, source) {
+                    Ok(operation) => operation,
+                    Err(error) => return unadmitted(Err(error)),
+                };
+                let notice_scope = project_notice_scope(&scope, &target);
+                let worker_core = Arc::clone(&core);
+                let worker_scope = scope.clone();
+                return detached_project_action(
+                    scope,
+                    notice_scope,
+                    operation,
+                    "config.save",
+                    operation_message_kinds::CONFIG_SAVE,
+                    permit,
+                    transaction,
+                    async move {
+                        preflight_terminal(&worker_scope)?;
+                        worker_core
+                            .publish_project_save(
+                                &worker_scope,
+                                &target,
+                                source,
+                                crate::workspace::editor::ProjectSaveRequest::Confirm(confirmation),
+                            )
+                            .await
+                    },
+                    project_save_activity_status,
+                    |result, _| project_save_message(result),
+                )
+                .await;
+            }
+            detached_project_save_plan(core, scope, target, permit, transaction, source).await
         })
     }
 }
@@ -1051,5 +1426,342 @@ mod tests {
         assert_eq!(events[0].payload.status, ActivityStatus::Failed);
         assert_eq!(events[0].payload.operation_id, operation_id);
         assert!(events[0].payload.session_id.is_none());
+    }
+
+    #[derive(Default)]
+    struct NoticeWorkspaceScopes {
+        directories: std::sync::Mutex<
+            std::collections::HashMap<String, Scope>,
+        >,
+    }
+
+    impl rcode_protocol::WorkspaceScopes for NoticeWorkspaceScopes {
+        fn workspace_for_session(
+            &self,
+            _session_id: &rcode_protocol::SessionId,
+            _session_scope: rcode_core::ScopeId,
+        ) -> Option<Scope> {
+            None
+        }
+
+        fn workspace_for_directory(&self, canonical_cwd: &str) -> Option<Scope> {
+            self.directories
+                .lock()
+                .unwrap()
+                .get(canonical_cwd)
+                .cloned()
+        }
+    }
+
+    fn notice_project_target(cwd: &str) -> rcode_config_contract::ProjectTarget {
+        rcode_config_contract::ProjectTarget {
+            canonical_cwd: cwd.into(),
+            file: rcode_config_contract::ProjectFile::Shared,
+        }
+    }
+
+    async fn run_ws_notice_edit(
+        root: &Scope,
+        notice_scope: Option<Scope>,
+        cwd: &str,
+    ) -> rcode_config_contract::EditorReply<rcode_config_contract::ProjectEditOutcome> {
+        let core = LoaderCore::new();
+        let permit = core
+            .admit_programmatic_reload()
+            .expect("notice action permit is admitted");
+        let transaction = std::sync::Arc::clone(&core.transaction)
+            .lock_owned()
+            .await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new()
+                .issue()
+                .expect("operation ID is issued"),
+        );
+        let outcome_cwd = std::path::PathBuf::from(cwd);
+        super::detached_project_action(
+            root.clone(),
+            notice_scope,
+            operation,
+            "config.edit",
+            super::operation_message_kinds::CONFIG_SET,
+            permit,
+            transaction,
+            async move {
+                Ok(rcode_config_contract::ProjectEditOutcome {
+                    canonical_cwd: outcome_cwd,
+                    file: rcode_config_contract::ProjectFile::Shared,
+                    revision: 42,
+                })
+            },
+            super::project_edit_activity_status,
+            |result, _| super::project_edit_message(result),
+        )
+        .await
+    }
+
+    fn notice_observers(
+        root: &Scope,
+        scope_id: rcode_core::ScopeId,
+    ) -> (
+        rcode_core::EventReceiver<rcode_protocol::OperationMessage>,
+        rcode_core::EventReceiver<rcode_protocol::ActivityCompletedEvent>,
+    ) {
+        (
+            root.event_bus()
+                .subscribe_observer(
+                    &topics::OPERATION_MESSAGE,
+                    ScopeFilter::Exact(scope_id),
+                )
+                .expect("operation message observer subscribes"),
+            root.event_bus()
+                .subscribe_observer(
+                    &topics::ACTIVITY_COMPLETED,
+                    ScopeFilter::Exact(scope_id),
+                )
+                .expect("activity observer subscribes"),
+        )
+    }
+
+    /// CFG-ACC-31, CTR-EVT-02/03, PROTO-API-06: bound project notices reach only `ws`.
+    #[tokio::test]
+    async fn ws_notice_bound_project_pair_routes_only_to_bound_workspace() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let ws1 = root.fork();
+        let ws2 = root.fork();
+        let scopes = Arc::new(NoticeWorkspaceScopes::default());
+        scopes
+            .directories
+            .lock()
+            .unwrap()
+            .insert("/ws-one".to_string(), ws1.clone());
+        let service: Arc<dyn rcode_protocol::WorkspaceScopes> = scopes;
+        root.register_service::<dyn rcode_protocol::WorkspaceScopes>(service)
+            .expect("WorkspaceScopes registers once");
+
+        let (mut root_msg, mut root_act) = notice_observers(&root, root.id());
+        let (mut ws1_msg, mut ws1_act) = notice_observers(&root, ws1.id());
+        let (mut ws2_msg, mut ws2_act) = notice_observers(&root, ws2.id());
+
+        let target = notice_project_target("/ws-one");
+        let notice_scope = super::project_notice_scope(&root, &target);
+        assert_eq!(
+            notice_scope.as_ref().map(Scope::id),
+            Some(ws1.id()),
+            "exact canonical target resolves its bound Workspace Scope"
+        );
+        let reply = run_ws_notice_edit(&root, notice_scope, "/ws-one").await;
+        assert!(reply.operation_id.is_some());
+        assert_eq!(reply.outcome.unwrap().revision, 42);
+
+        let messages = ws1_msg.drain_observer_snapshot().unwrap();
+        let activities = ws1_act.drain_observer_snapshot().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(activities.len(), 1);
+        assert_eq!(messages[0].scope_id, ws1.id());
+        assert_eq!(activities[0].scope_id, ws1.id());
+        assert_eq!(
+            messages[0].scope_lineage.as_ref(),
+            [root.id(), ws1.id()].as_slice()
+        );
+        assert_eq!(
+            activities[0].scope_lineage.as_ref(),
+            [root.id(), ws1.id()].as_slice()
+        );
+        assert_eq!(messages[0].payload.kind, "config.set");
+        assert_eq!(activities[0].payload.status, ActivityStatus::Succeeded);
+        assert!(!messages[0].payload.content.contains("/ws-one"));
+
+        for drained in [
+            root_msg.drain_observer_snapshot().unwrap().len(),
+            root_act.drain_observer_snapshot().unwrap().len(),
+            ws2_msg.drain_observer_snapshot().unwrap().len(),
+            ws2_act.drain_observer_snapshot().unwrap().len(),
+        ] {
+            assert_eq!(drained, 0, "root and sibling workspace receive no notice");
+        }
+    }
+
+    /// CFG-ACC-31 (2): admission captures `ws`; later re-bind never retargets the notice.
+    #[tokio::test]
+    async fn ws_notice_rebind_never_retargets_captured_admission_scope() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let retired_ws = root.fork();
+        let rebound_ws = root.fork();
+        let scopes = Arc::new(NoticeWorkspaceScopes::default());
+        scopes
+            .directories
+            .lock()
+            .unwrap()
+            .insert("/ws-one".to_string(), retired_ws.clone());
+        let service: Arc<dyn rcode_protocol::WorkspaceScopes> = scopes.clone();
+        root.register_service::<dyn rcode_protocol::WorkspaceScopes>(service)
+            .expect("WorkspaceScopes registers once");
+
+        let target = notice_project_target("/ws-one");
+        let captured = super::project_notice_scope(&root, &target);
+        assert_eq!(captured.as_ref().map(Scope::id), Some(retired_ws.id()));
+        // Last release removes the old entry and re-bind mints a fresh ScopeId before settle.
+        scopes
+            .directories
+            .lock()
+            .unwrap()
+            .insert("/ws-one".to_string(), rebound_ws.clone());
+        assert_eq!(
+            super::project_notice_scope(&root, &target).map(|ws| ws.id()),
+            Some(rebound_ws.id()),
+            "lookup now resolves the rebound generation"
+        );
+
+        let (mut old_msg, mut old_act) = notice_observers(&root, retired_ws.id());
+        let (mut new_msg, mut new_act) = notice_observers(&root, rebound_ws.id());
+        let (mut root_msg, mut root_act) = notice_observers(&root, root.id());
+        let reply = run_ws_notice_edit(&root, captured, "/ws-one").await;
+        assert!(reply.outcome.is_ok());
+
+        let old_messages = old_msg.drain_observer_snapshot().unwrap();
+        let old_activities = old_act.drain_observer_snapshot().unwrap();
+        assert_eq!(old_messages.len(), 1);
+        assert_eq!(old_activities.len(), 1);
+        assert_eq!(old_messages[0].scope_id, retired_ws.id());
+        assert_eq!(new_msg.drain_observer_snapshot().unwrap().len(), 0);
+        assert_eq!(new_act.drain_observer_snapshot().unwrap().len(), 0);
+        assert_eq!(root_msg.drain_observer_snapshot().unwrap().len(), 0);
+        assert_eq!(root_act.drain_observer_snapshot().unwrap().len(), 0);
+    }
+
+    /// CFG-ACC-31 (3), PROTO-API-12: unbound `None`/absent service skips bus with no fallback.
+    #[tokio::test]
+    async fn ws_notice_unbound_and_missing_service_skip_without_root_fallback() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let sibling = root.fork();
+        let target = notice_project_target("/unbound");
+        assert!(super::project_notice_scope(&root, &target).is_none());
+        let (mut root_msg, mut root_act) = notice_observers(&root, root.id());
+        let (mut sib_msg, mut sib_act) = notice_observers(&root, sibling.id());
+
+        let missing_reply = run_ws_notice_edit(&root, None, "/unbound").await;
+        assert_eq!(missing_reply.outcome.unwrap().revision, 42);
+
+        let scopes = Arc::new(NoticeWorkspaceScopes::default());
+        scopes
+            .directories
+            .lock()
+            .unwrap()
+            .insert("/other".to_string(), sibling.clone());
+        let service: Arc<dyn rcode_protocol::WorkspaceScopes> = scopes;
+        root.register_service::<dyn rcode_protocol::WorkspaceScopes>(service)
+            .expect("WorkspaceScopes registers once");
+        let none_scope = super::project_notice_scope(&root, &target);
+        assert!(none_scope.is_none());
+        let none_reply = run_ws_notice_edit(&root, none_scope, "/unbound").await;
+        assert_eq!(none_reply.outcome.unwrap().revision, 42);
+
+        for drained in [
+            root_msg.drain_observer_snapshot().unwrap().len(),
+            root_act.drain_observer_snapshot().unwrap().len(),
+            sib_msg.drain_observer_snapshot().unwrap().len(),
+            sib_act.drain_observer_snapshot().unwrap().len(),
+        ] {
+            assert_eq!(drained, 0, "unbound target never downgrades to root/global");
+        }
+    }
+
+    /// CFG-ACC-31 (4), CTR-EVT-02/03: genuinely global mutations stay on root `Scope`.
+    #[tokio::test]
+    async fn ws_notice_global_action_stays_root_published() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let ws = root.fork();
+        let (mut root_msg, mut root_act) = notice_observers(&root, root.id());
+        let (mut ws_msg, mut ws_act) = notice_observers(&root, ws.id());
+        let core = LoaderCore::new();
+        let permit: ReloadPermit = core.admit_programmatic_reload().unwrap();
+        let transaction = std::sync::Arc::clone(&core.transaction)
+            .lock_owned()
+            .await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new().issue().expect("operation ID"),
+        );
+        let reply = detached_action(
+            root.clone(),
+            operation,
+            "config.edit",
+            super::operation_message_kinds::CONFIG_SET,
+            permit,
+            transaction,
+            async {
+                Ok(rcode_config_contract::EditOutcome {
+                    reload: ConfigReloadOutcome {
+                        status: ConfigReloadStatus::Unchanged,
+                        version: 1,
+                        pending_paths: Vec::new(),
+                    },
+                })
+            },
+            super::edit_activity_status,
+            super::edit_message,
+        )
+        .await;
+        assert!(reply.outcome.is_ok());
+        assert_eq!(root_msg.drain_observer_snapshot().unwrap().len(), 1);
+        assert_eq!(root_act.drain_observer_snapshot().unwrap().len(), 1);
+        assert_eq!(ws_msg.drain_observer_snapshot().unwrap().len(), 0);
+        assert_eq!(ws_act.drain_observer_snapshot().unwrap().len(), 0);
+    }
+
+    /// CQC-API-03, CQC-ACC-22: SavedUnpublished has no revision and explicit do-not-retry.
+    #[tokio::test]
+    async fn ws_notice_saved_unpublished_receipt_status_and_message() {
+        let unpublished = Ok(rcode_config_contract::ProjectSaveOutcome::SavedUnpublished {
+            entry_count: 3,
+            saved_but_masked: 1,
+        });
+        assert_eq!(
+            super::project_save_activity_status(&unpublished),
+            ActivityStatus::Partial
+        );
+        let summary = super::project_save_message(&unpublished);
+        assert!(summary.contains("3 entries"));
+        assert!(summary.contains("1 remain masked"));
+        assert!(summary.contains("no new workspace revision"));
+        assert!(summary.contains("do not retry automatically"));
+        assert!(!summary.contains("/ws-one"));
+
+        let root = Scope::new_root(ConfigDocument::new());
+        let ws = root.fork();
+        let (mut ws_msg, mut ws_act) = notice_observers(&root, ws.id());
+        let core = LoaderCore::new();
+        let permit = core.admit_programmatic_reload().unwrap();
+        let transaction = std::sync::Arc::clone(&core.transaction)
+            .lock_owned()
+            .await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new().issue().expect("operation ID"),
+        );
+        let reply = super::detached_project_action(
+            root.clone(),
+            Some(ws.clone()),
+            operation,
+            "config.save",
+            super::operation_message_kinds::CONFIG_SAVE,
+            permit,
+            transaction,
+            async move { unpublished },
+            super::project_save_activity_status,
+            |result, _| super::project_save_message(result),
+        )
+        .await;
+        assert!(matches!(
+            reply.outcome,
+            Ok(rcode_config_contract::ProjectSaveOutcome::SavedUnpublished { .. })
+        ));
+        let messages = ws_msg.drain_observer_snapshot().unwrap();
+        let activities = ws_act.drain_observer_snapshot().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(activities.len(), 1);
+        assert_eq!(messages[0].scope_id, ws.id());
+        assert_eq!(activities[0].scope_id, ws.id());
+        assert_eq!(messages[0].payload.status, ActivityStatus::Partial);
+        assert_eq!(activities[0].payload.status, ActivityStatus::Partial);
+        assert_eq!(messages[0].payload.content, summary);
     }
 }

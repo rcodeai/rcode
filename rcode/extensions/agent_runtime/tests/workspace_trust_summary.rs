@@ -38,6 +38,8 @@ impl RecordingTrustGate {
             generation: 1,
             permission_version: 1,
             permissions: self.permissions.clone(),
+            revocation_generations: Default::default(),
+            revocations_known: true,
         }
     }
 

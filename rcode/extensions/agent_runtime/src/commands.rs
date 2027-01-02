@@ -1352,6 +1352,8 @@ mod trust_summary_tests {
                 generation: 1,
                 permission_version: 1,
                 permissions: BTreeSet::from([PERMISSION_INSTRUCTIONS.to_string()]),
+                revocation_generations: Default::default(),
+                revocations_known: true,
             }
         }
 
@@ -1607,6 +1609,8 @@ mod trust_summary_tests {
                 generation: 1,
                 permission_version: 1,
                 permissions: BTreeSet::from([PERMISSION_INSTRUCTIONS.to_string()]),
+                revocation_generations: Default::default(),
+                revocations_known: true,
             }
         }
 

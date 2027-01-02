@@ -8,7 +8,7 @@ use rcode_workspace_trust_contract::{
     PERMISSION_CONFIG_SHARED, PERMISSION_CONFIG_SHARED_EXECUTE, PERMISSION_CONFIG_SHARED_MCP,
     PERMISSION_CONFIG_SHARED_SKILLS, PERMISSION_INSTRUCTIONS, PERMISSION_INSTRUCTIONS_REFERENCE,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -49,8 +49,11 @@ fn wtc_acc01_constants_snapshot_and_topic() {
         generation: 0,
         permission_version: 1,
         permissions: BTreeSet::new(),
+        revocation_generations: BTreeMap::new(),
+        revocations_known: false,
     };
     assert_eq!(uncached.summary(), "none");
+    assert!(!uncached.revocations_known);
     assert!(!uncached.is_granted(PERMISSION_CONFIG_SHARED));
     assert!(!uncached.is_granted("config")); // exact membership only
 
@@ -58,7 +61,19 @@ fn wtc_acc01_constants_snapshot_and_topic() {
         generation: 2,
         permission_version: 1,
         permissions: set(&[PERMISSION_CONFIG_LOCAL, PERMISSION_CONFIG_SHARED]),
+        revocation_generations: BTreeMap::from([(PERMISSION_CONFIG_SHARED.to_string(), 2)]),
+        revocations_known: true,
     };
+    assert!(partial.revocations_known);
+    assert_eq!(
+        partial.revocation_generations.get(PERMISSION_CONFIG_SHARED).copied(),
+        Some(2)
+    );
+    // Absent keys mean baseline stamp 0 when revocations_known == true.
+    assert_eq!(
+        partial.revocation_generations.get(PERMISSION_CONFIG_LOCAL).copied().unwrap_or(0),
+        0
+    );
     assert!(partial.is_granted("config.shared"));
     assert!(!partial.is_granted("config.shared.skills"));
     assert_eq!(partial.summary(), "config.local, config.shared");
@@ -67,6 +82,8 @@ fn wtc_acc01_constants_snapshot_and_topic() {
         generation: 3,
         permission_version: 1,
         permissions: CURRENT_PERMISSIONS.iter().map(|s| (*s).to_string()).collect(),
+        revocation_generations: BTreeMap::new(),
+        revocations_known: true,
     };
     assert_eq!(all.summary(), "all");
 
@@ -78,7 +95,13 @@ struct StubGate;
 
 impl WorkspaceTrustGate for StubGate {
     fn snapshot(&self, _w: &Path) -> WorkspaceTrustSnapshot {
-        WorkspaceTrustSnapshot { generation: 0, permission_version: 0, permissions: BTreeSet::new() }
+        WorkspaceTrustSnapshot {
+            generation: 0,
+            permission_version: 0,
+            permissions: BTreeSet::new(),
+            revocation_generations: BTreeMap::new(),
+            revocations_known: false,
+        }
     }
 
     fn load<'a>(&'a self, _w: &'a Path) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
@@ -95,6 +118,32 @@ fn wtc_acc01_gate_bounds() {
     assert_eq!(gate.snapshot(&path).generation, 0);
     let fut = gate.load(&path);
     drop(fut);
+}
+
+#[test]
+fn gate3_wtc_snapshot_stamps_are_plain_in_memory_and_summary_ignores_them() {
+    let mut stamps = BTreeMap::new();
+    stamps.insert(PERMISSION_CONFIG_SHARED.to_string(), 9);
+    let stamped = WorkspaceTrustSnapshot {
+        generation: 12,
+        permission_version: 1,
+        permissions: set(&[PERMISSION_CONFIG_SHARED]),
+        revocation_generations: stamps.clone(),
+        revocations_known: true,
+    };
+    let unknown = WorkspaceTrustSnapshot {
+        revocations_known: false,
+        ..stamped.clone()
+    };
+    assert_eq!(stamped.summary(), "config.shared");
+    assert_eq!(unknown.summary(), stamped.summary());
+    assert!(stamped.is_granted(PERMISSION_CONFIG_SHARED));
+    assert_ne!(stamped, unknown, "PartialEq/Eq include revocations_known");
+    assert_eq!(
+        stamped.revocation_generations.get(PERMISSION_CONFIG_LOCAL).copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(stamps.len(), 1, "DTO construction leaves plain BTreeMap usable");
 }
 
 #[test]

@@ -419,7 +419,7 @@ In compact layouts, the bottom divider is omitted first; in very short layouts, 
 
 The former root-level `frontend_cli` table is not read. No alias, fallback, or migration warning is added; move those settings under `[frontend.cli]` and shared templates under `[frontend]`. Validation phases, reload outcomes, and runtime behavior are otherwise unchanged.
 
-Use `config://batch` to apply several registered settings atomically in one write; batch is write-only and accepts one TOML document of exact registered keys. See [configuration loader](/configuration/config-loader) for batch and `config://values` rules.
+Use `config://global/batch` to apply several registered settings atomically in one write; batch is write-only and accepts one TOML document of exact registered keys. See [configuration loader](/configuration/config-loader) for batch and `config://global/values` rules.
 
 ## TUI code syntax highlighting
 

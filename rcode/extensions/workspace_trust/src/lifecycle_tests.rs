@@ -174,6 +174,40 @@ async fn global_enabled_declaration_validation_and_last_good_kept() {
 }
 
 #[tokio::test]
+async fn gate3_validated_master_reload_stamps_all_ten_before_reload_returns() {
+    let h = Harness::start(true).await;
+    let ws = h.workspace("gate3-master-off");
+    let gate = h.root.service::<dyn WorkspaceTrustGate>().unwrap();
+    h.run(
+        &format!("/trust grant config.shared \"{}\"", ws.display()),
+        CommandContext::default(),
+    )
+    .await
+    .unwrap();
+    let loaded = gate.load(&ws).await.unwrap();
+    assert!(loaded.is_granted("config.shared") && loaded.revocations_known);
+
+    let mut disable = ConfigDocument::new();
+    disable.insert("workspace_trust".to_string(), json!({"enabled": false}));
+    h.authority.propose_reload(&h.root, disable).await.unwrap();
+    let off = gate.snapshot(&ws);
+    assert!(off.permissions.is_empty());
+    assert!(off.revocations_known && off.generation > loaded.generation);
+    for id in rcode_workspace_trust_contract::CURRENT_PERMISSIONS {
+        assert_eq!(off.revocation_generations.get(id).copied(), Some(off.generation));
+    }
+
+    let mut on = ConfigDocument::new();
+    on.insert("workspace_trust".to_string(), json!({"enabled": true}));
+    h.authority.propose_reload(&h.root, on).await.unwrap();
+    let reenabled = gate.snapshot(&ws);
+    assert!(reenabled.generation > off.generation);
+    for id in rcode_workspace_trust_contract::CURRENT_PERMISSIONS {
+        assert_eq!(reenabled.revocation_generations.get(id).copied(), Some(off.generation));
+    }
+}
+
+#[tokio::test]
 async fn wtr_never_observes_session_created_or_broadcasts_summaries_or_outputs() {
     let h = Harness::start(true).await;
     let ws = h.workspace("create-ws");

@@ -808,8 +808,10 @@ fn single_contributing_layer(flags: SourceFlags) -> bool {
         flags.temporary_overlay,
         flags.project_shared_file,
         flags.project_shared_extension,
+        flags.project_shared_temporary_overlay,
         flags.project_local_file,
         flags.project_local_extension,
+        flags.project_local_temporary_overlay,
     ]
     .into_iter()
     .filter(|present| *present)
@@ -1369,8 +1371,10 @@ fn source_flags_text(source: SourceFlags) -> String {
         (source.temporary_overlay, "temporary overlay"),
         (source.project_shared_file, "project-shared-file"),
         (source.project_shared_extension, "project-shared-extension"),
+        (source.project_shared_temporary_overlay, "project-shared-temporary-overlay"),
         (source.project_local_file, "project-local-file"),
         (source.project_local_extension, "project-local-extension"),
+        (source.project_local_temporary_overlay, "project-local-temporary-overlay"),
     ];
     let mut value = String::new();
     for (present, label) in flags {
@@ -1513,6 +1517,32 @@ mod tests {
                 ..SourceFlags::default()
             }),
             "file, project-shared-file"
+        );
+    }
+
+    #[test]
+    fn project_temporary_overlay_labels_and_single_layer_detection() {
+        for (flags, label) in [
+            (
+                SourceFlags { project_shared_temporary_overlay: true, ..SourceFlags::default() },
+                "project-shared-temporary-overlay",
+            ),
+            (
+                SourceFlags { project_local_temporary_overlay: true, ..SourceFlags::default() },
+                "project-local-temporary-overlay",
+            ),
+        ] {
+            assert!(single_contributing_layer(flags));
+            assert_eq!(source_flags_text(flags), label);
+            assert!(!flags.temporary_overlay);
+        }
+        assert_eq!(
+            source_flags_text(SourceFlags {
+                temporary_overlay: true,
+                project_shared_temporary_overlay: true,
+                ..SourceFlags::default()
+            }),
+            "temporary overlay, project-shared-temporary-overlay"
         );
     }
 
@@ -1721,6 +1751,7 @@ extra = <hidden>
                 protected: Vec::new(),
                 unavailable: Some(InspectionUnavailable::Unregistered),
                 nested: None,
+                effective_origin: Disclosure::Withheld,
             },
             true,
             Some(&canonical),
@@ -1732,6 +1763,7 @@ extra = <hidden>
                 protected: Vec::new(),
                 unavailable: Some(InspectionUnavailable::Withheld),
                 nested: None,
+                effective_origin: Disclosure::Withheld,
             },
             true,
             Some(&canonical),
@@ -1751,6 +1783,7 @@ extra = <hidden>
                 protected: Vec::new(),
                 unavailable: Some(InspectionUnavailable::Unregistered),
                 nested: None,
+                effective_origin: Disclosure::Withheld,
             },
             true,
             None,
@@ -1773,6 +1806,7 @@ extra = <hidden>
                     ("safe".to_string(), SafeDisplayValue::string("value{test}")),
                 ]),
             }),
+            effective_origin: Disclosure::Withheld,
         };
         let result = render_inspection(&inspection, true, None, ShowFilters::default());
         let text = result.presentation.plain_text();
@@ -1805,6 +1839,7 @@ extra = <hidden>
                     ]),
                 ]),
             }),
+            effective_origin: Disclosure::Withheld,
         };
         let rendered = render_inspection(&inspection, true, None, ShowFilters::default());
         let text = rendered.presentation.plain_text();

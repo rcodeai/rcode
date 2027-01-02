@@ -135,7 +135,7 @@ impl OverlayEdit {
         Self::Set(path, value)
     }
 
-    fn path(&self) -> &ConfigPath {
+    pub(super) fn path(&self) -> &ConfigPath {
         match self {
             Self::Set(path, _) | Self::Remove(path) => path,
         }
@@ -231,14 +231,14 @@ fn value_is_masked(overlay: &Value, higher: &Value) -> bool {
     }
 }
 
-fn remove_overlay_entry(
+pub(super) fn remove_overlay_entry(
     overlay: &mut BTreeMap<Vec<String>, toml::Value>,
     path: &[String],
 ) {
     overlay.remove(path);
 }
 
-fn set_overlay_entry(
+pub(super) fn set_overlay_entry(
     overlay: &mut BTreeMap<Vec<String>, toml::Value>,
     path: &[String],
     value: toml::Value,
@@ -1597,13 +1597,177 @@ impl LoaderCore {
         })
     }
 }
+/// Immutable retained one-shot project save plan (`CFG-API-09`, `CQC-API-03`).
+pub(super) struct ProjectSavePlan {
+    pub(super) confirmation_key: Option<SaveConfirmationKey>,
+    pub(super) canonical_cwd: PathBuf,
+    pub(super) file: rcode_config_contract::ProjectFile,
+    pub(super) source: rcode_protocol::OperationSource,
+    pub(super) target_path: PathBuf,
+    pub(super) expected_observation: crate::workspace::files::ProjectFileObservation,
+    pub(super) replacement: String,
+    pub(super) overlay: BTreeMap<Vec<String>, toml::Value>,
+    pub(super) entry_masked: BTreeMap<Vec<String>, bool>,
+    pub(super) overlay_generation: u64,
+    pub(super) masking_source_generation: u64,
+    pub(super) wtc_generation: u64,
+    pub(super) required_grants: Vec<String>,
+    pub(super) warnings: Vec<SaveWarning>,
+    pub(super) has_confirmation_token: bool,
+}
+
+impl ProjectSavePlan {
+    pub(super) fn masked_count(&self) -> usize {
+        self.entry_masked.values().filter(|masked| **masked).count()
+    }
+
+    pub(super) fn masked_paths(&self) -> Vec<ConfigPath> {
+        self.overlay
+            .keys()
+            .filter(|path| self.entry_masked.get(*path).copied().unwrap_or(false))
+            .map(|path| overlay_config_path(path))
+            .collect()
+    }
+
+    pub(super) fn paths(&self) -> Vec<ConfigPath> {
+        self.overlay.keys().map(|path| overlay_config_path(path)).collect()
+    }
+}
+
+/// Builds the immutable all-bucket project replacement document, sensitivity warnings, and
+/// provenance-based masked flags without invoking validators, commands, or root reload.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_project_save_plan(
+    scope: &Scope,
+    canonical_cwd: PathBuf,
+    file: rcode_config_contract::ProjectFile,
+    source: rcode_protocol::OperationSource,
+    expected_observation: crate::workspace::files::ProjectFileObservation,
+    overlay: BTreeMap<Vec<String>, toml::Value>,
+    entry_masked: BTreeMap<Vec<String>, bool>,
+    overlay_generation: u64,
+    masking_source_generation: u64,
+    wtc_generation: u64,
+    required_grants: Vec<String>,
+) -> Result<ProjectSavePlan, EditorError> {
+    let target_path = crate::workspace::files::project_file_path(&canonical_cwd, file);
+    let original = if expected_observation.is_missing() {
+        ""
+    } else {
+        expected_observation
+            .contents()
+            .ok_or(EditorError::SourceUnavailable)?
+    };
+    let (replacement, formatting_loss) = plan_replacement(original, &overlay)?;
+    let registry = scope.service::<BindingRegistry>();
+    let mut sensitivity_cache = BTreeMap::new();
+    let mut warnings_set = HashSet::new();
+    for (path, raw_value) in &overlay {
+        let mut sensitivity = SensitivityProof {
+            paths: BTreeMap::new(),
+            unclassifiable_array: false,
+        };
+        collect_sensitivity_paths(
+            raw_value,
+            &mut path.clone(),
+            registry.as_deref(),
+            &mut sensitivity_cache,
+            &mut sensitivity,
+        );
+        warnings_set.extend(sensitivity_warnings(&sensitivity));
+    }
+    if entry_masked.values().any(|masked| *masked) {
+        warnings_set.insert(SaveWarning::MaskedEntry);
+    }
+    if formatting_loss {
+        warnings_set.insert(SaveWarning::ReplacedValueFormattingLoss);
+    }
+    let warnings = sorted_warnings(warnings_set);
+    Ok(ProjectSavePlan {
+        confirmation_key: None,
+        canonical_cwd,
+        file,
+        source,
+        target_path,
+        expected_observation,
+        replacement,
+        overlay,
+        entry_masked,
+        overlay_generation,
+        masking_source_generation,
+        wtc_generation,
+        required_grants,
+        warnings,
+        has_confirmation_token: false,
+    })
+}
+
+/// Executes an already-admitted project save plan with atomic create-or-replace publication and
+/// twice-invoked zero-I/O authorization cutoffs: once before any staging directory/file write and
+/// once after the final file observation immediately before rename (`CFG-API-09`, `CFG-ACC-46`).
+pub(super) async fn execute_project_save_plan(
+    scope: &Scope,
+    gate: Arc<dyn rcode_workspace_trust_contract::WorkspaceTrustGate>,
+    plan: &ProjectSavePlan,
+    masking_guard: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<crate::workspace::files::ProjectFileObservation, EditorError> {
+    preflight_save_worker(scope)?;
+    if !masking_guard() {
+        return Err(if plan.has_confirmation_token {
+            EditorError::InvalidConfirmation
+        } else {
+            EditorError::InvalidInput
+        });
+    }
+    let worker_scope = scope.clone();
+    let worker_gate = Arc::clone(&gate);
+    let cwd = plan.canonical_cwd.clone();
+    let target_path = plan.target_path.clone();
+    let expected = plan.expected_observation.clone();
+    let replacement = plan.replacement.clone();
+    let required_grants = plan.required_grants.clone();
+    let wtc_generation = plan.wtc_generation;
+    let failure_kind = if plan.has_confirmation_token {
+        EditorError::InvalidConfirmation
+    } else {
+        EditorError::InvalidInput
+    };
+    tokio::task::spawn_blocking(move || {
+        preflight_save_worker(&worker_scope)?;
+        super::workspace::files::atomic_save_project(
+            &target_path,
+            &expected,
+            &replacement,
+            move || {
+                preflight_save_worker(&worker_scope)?;
+                if !masking_guard() {
+                    return Err(failure_kind.clone());
+                }
+                let snapshot = worker_gate.snapshot(&cwd);
+                if snapshot.generation != wtc_generation
+                    || !required_grants
+                        .iter()
+                        .all(|grant| snapshot.is_granted(grant.as_str()))
+                {
+                    return Err(failure_kind.clone());
+                }
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_err(|_| save_error())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_path_is_masked, merge, CandidateSources, PublishedSaveReceipts,
+        candidate_path_is_masked, merge, CandidateSources, ConfigDocument, EditorError,
+        PublishedSaveReceipts, Scope,
     };
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
 
     fn sources_with_assignments(assignments: Vec<Vec<String>>) -> CandidateSources {
         let environment = merge::EnvironmentSample::new(Vec::new(), assignments);
@@ -1903,5 +2067,145 @@ mod tests {
             &selected,
             "/x//next.toml",
         ));
+    }
+
+    #[test]
+    fn gate3_project_save_plan_binds_masking_generation_and_grants() {
+        use rcode_config_contract::ProjectFile;
+        use rcode_protocol::OperationSource;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_path_buf();
+        let path = crate::workspace::files::project_file_path(&cwd, ProjectFile::Shared);
+        let observation =
+            crate::workspace::files::observe_project_file(&path).expect("missing observation");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let overlay = BTreeMap::from([
+            (vec!["ui".to_string(), "theme".to_string()], toml::Value::Integer(1)),
+            (vec!["ui".to_string(), "font".to_string()], toml::Value::Integer(2)),
+        ]);
+        let masked = BTreeMap::from([
+            (vec!["ui".to_string(), "theme".to_string()], false),
+            (vec!["ui".to_string(), "font".to_string()], true),
+        ]);
+        let grants = vec!["config.shared".to_string()];
+        let plan = super::build_project_save_plan(
+            &scope,
+            cwd,
+            ProjectFile::Shared,
+            OperationSource::Internal,
+            observation,
+            overlay,
+            masked,
+            7,
+            99,
+            41,
+            grants.clone(),
+        )
+        .expect("plan builds");
+
+        assert_eq!(plan.overlay_generation, 7);
+        assert_eq!(plan.masking_source_generation, 99);
+        assert_eq!(plan.wtc_generation, 41);
+        assert_eq!(plan.required_grants, grants);
+        assert_eq!(plan.masked_count(), 1);
+        assert_eq!(plan.masked_paths(), vec![super::overlay_config_path(&["ui".into(), "font".into()])]);
+        assert_eq!(plan.paths().len(), 2);
+    }
+
+    struct Gate3SaveGate {
+        granted: bool,
+    }
+
+    impl rcode_workspace_trust_contract::WorkspaceTrustGate for Gate3SaveGate {
+        fn snapshot(&self, _canonical_cwd: &Path) -> rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+            rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+                generation: 41,
+                permission_version: 1,
+                permissions: if self.granted {
+                    BTreeSet::from(["config.shared".to_string()])
+                } else {
+                    BTreeSet::new()
+                },
+                revocation_generations: BTreeMap::new(),
+                revocations_known: true,
+            }
+        }
+
+        fn load<'a>(
+            &'a self,
+            _canonical_cwd: &'a Path,
+        ) -> rcode_workspace_trust_contract::WorkspaceTrustFuture<'a, rcode_workspace_trust_contract::WorkspaceTrustSnapshot>
+        {
+            Box::pin(async move { Ok(self.snapshot(Path::new(""))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn gate3_execute_project_save_checks_masking_and_grants_at_cutoffs() {
+        use rcode_config_contract::ProjectFile;
+        use rcode_protocol::OperationSource;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = std::fs::canonicalize(dir.path()).expect("canonical cwd");
+        let target_path =
+            crate::workspace::files::project_file_path(&cwd, ProjectFile::Shared);
+        let observation = crate::workspace::files::observe_project_file(&target_path)
+            .expect("missing observation");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let plan = super::build_project_save_plan(
+            &scope,
+            cwd.clone(),
+            ProjectFile::Shared,
+            OperationSource::Internal,
+            observation,
+            BTreeMap::from([(vec!["ordinary".to_string()], toml::Value::Integer(3))]),
+            BTreeMap::from([(vec!["ordinary".to_string()], false)]),
+            1,
+            99,
+            41,
+            vec!["config.shared".to_string()],
+        )
+        .expect("plan builds");
+
+        // Pre-spawn and pre-staging pass; final pre-rename masking fence fails and removes temp.
+        let calls = AtomicUsize::new(0);
+        let guard = std::sync::Arc::new(move || calls.fetch_add(1, Ordering::SeqCst) < 2);
+        let denied = super::execute_project_save_plan(
+            &scope,
+            std::sync::Arc::new(Gate3SaveGate { granted: true }),
+            &plan,
+            guard,
+        )
+        .await
+        .expect_err("final masking fence must reject before rename");
+        assert_eq!(denied, EditorError::InvalidInput);
+        let target_dir = target_path.parent().expect("target parent");
+        let leftover = std::fs::read_dir(target_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftover, 0, "unpublished staging temp must be removed");
+        assert!(crate::workspace::files::observe_project_file(&target_path)
+            .expect("observe")
+            .is_missing());
+
+        // Permission data check inside authorize rejects before creating `.rcode` or files.
+        let err = super::execute_project_save_plan(
+            &scope,
+            std::sync::Arc::new(Gate3SaveGate { granted: false }),
+            &plan,
+            std::sync::Arc::new(|| true),
+        )
+        .await
+        .expect_err("missing grant must reject");
+        assert_eq!(err, EditorError::InvalidInput);
+        assert!(crate::workspace::files::observe_project_file(&target_path)
+            .expect("observe")
+            .is_missing());
+        let remaining = std::fs::read_dir(target_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(remaining, 0, "denied pre-staging check writes no staging file");
     }
 }

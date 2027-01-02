@@ -17,7 +17,7 @@ use rcode_protocol::{
 #[cfg(feature = "tui")]
 use rcode_protocol::LlmThinkingChunkEvent;
 use std::sync::Arc;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 /// Domain event delivered to the renderer.
 pub(crate) enum BusEvent {
     SessionCreated(Arc<SessionCreatedEvent>),
@@ -574,6 +574,25 @@ struct DomainStreams {
     frontend_presentation: EventReceiver<FrontendPresentationEvent>,
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
     lifecycle_heads: LifecycleHeads,
+    operation_message_workspace_rx:
+        tokio::sync::mpsc::UnboundedReceiver<EventEnvelope<OperationMessage>>,
+    operation_message_workspace_tx:
+        tokio::sync::mpsc::UnboundedSender<EventEnvelope<OperationMessage>>,
+    workspace_operations: HashMap<ScopeId, WorkspaceOperationReceiver>,
+}
+
+/// One exact Workspace Scope `operation.message` subscription (`CLI-ACC-28`).
+///
+/// Holds the single bus receiver for that Workspace Scope on a forwarder task so all dynamic
+/// Workspace Scopes share one `select!` arm while keeping one exact receiver per ScopeId.
+struct WorkspaceOperationReceiver {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WorkspaceOperationReceiver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 /// Pre-subscribed receivers for every topic the frontend renders (`CLI-API-01`).
 pub(crate) struct EventStreams {
@@ -607,13 +626,33 @@ impl EventStreams {
             pending_ready_events: VecDeque::new(),
         })
     }
+    /// Maintains one shared exact `operation.message` receiver per associated Workspace Scope (`CLI-ACC-28`).
+    pub(crate) fn sync_workspace_subscriptions(&mut self, workspaces: &[Scope]) -> CoreResult<()> {
+        self.domain.sync_workspace_subscriptions(workspaces)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_subscription_ids(&self) -> Vec<ScopeId> {
+        self.domain.workspace_operations.keys().copied().collect()
+    }
+
     /// Drains a finite, envelope-ordered snapshot through the latest ready operation message.
     pub(crate) async fn drain_operation_messages(
         &mut self,
     ) -> CoreResult<Vec<SequencedBusEvent>> {
         let messages = self.domain.operation_message.drain_observer_snapshot()
             .expect("operation.message uses broadcast delivery");
-        let Some(cutoff) = messages.iter().map(|envelope| envelope.id).max() else {
+        tokio::task::yield_now().await;
+        let mut workspace_messages = Vec::new();
+        while let Ok(envelope) = self.domain.operation_message_workspace_rx.try_recv() {
+            workspace_messages.push(envelope);
+        }
+        let Some(cutoff) = messages
+            .iter()
+            .chain(workspace_messages.iter())
+            .map(|envelope| envelope.id)
+            .max()
+        else {
             return Ok(Vec::new());
         };
 
@@ -624,6 +663,16 @@ impl EventStreams {
             })
             .collect::<Vec<_>>();
         let mut pending = Vec::new();
+        for envelope in workspace_messages {
+            let event = sequence_event(envelope, |payload, _, _| {
+                BusEvent::OperationMessage(payload)
+            });
+            if event.id <= cutoff {
+                ready.push(event);
+            } else {
+                pending.push(event);
+            }
+        }
         while let Some(event) = self.pending_ready_events.pop_front() {
             if event.id <= cutoff {
                 ready.push(event);
@@ -1050,6 +1099,7 @@ impl DomainStreams {
     /// Subscribes to required non-thinking topics (`CLI-API-01`).
     fn subscribe(scope: &Scope) -> CoreResult<Self> {
         let bus = scope.event_bus();
+        let (workspace_tx, workspace_rx) = tokio::sync::mpsc::unbounded_channel();
         let root_scope_id = scope
             .lineage()
             .first()
@@ -1112,7 +1162,39 @@ impl DomainStreams {
                 .subscribe(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)?,
             config_reloaded: bus.subscribe(&rcode_core::TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
             lifecycle_heads: LifecycleHeads::default(),
+            operation_message_workspace_rx: workspace_rx,
+            operation_message_workspace_tx: workspace_tx,
+            workspace_operations: HashMap::new(),
         })
+    }
+
+    /// Maintains at most one `ScopeFilter::Exact(ws.id())` receiver per distinct live Workspace Scope.
+    fn sync_workspace_subscriptions(&mut self, workspaces: &[Scope]) -> CoreResult<()> {
+        let mut desired: HashMap<ScopeId, &Scope> = HashMap::new();
+        for ws in workspaces {
+            desired.entry(ws.id()).or_insert(ws);
+        }
+        self.workspace_operations
+            .retain(|scope_id, _| desired.contains_key(scope_id));
+        for (scope_id, ws) in desired {
+            if self.workspace_operations.contains_key(&scope_id) {
+                continue;
+            }
+            let mut receiver = ws
+                .event_bus()
+                .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::Exact(scope_id))?;
+            let sender = self.operation_message_workspace_tx.clone();
+            let task = tokio::spawn(async move {
+                while let Some(envelope) = receiver.recv().await {
+                    if sender.send(envelope).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.workspace_operations
+                .insert(scope_id, WorkspaceOperationReceiver { task });
+        }
+        Ok(())
     }
 
     /// Awaits the next event across all subscribed topics, paired with its envelope id.
@@ -1278,6 +1360,13 @@ impl DomainStreams {
                 })
                 .ok_or_else(|| closed("config.reloaded")),
             envelope = self.operation_message.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::OperationMessage(payload)
+                    })
+                })
+                .ok_or_else(|| closed("operation.message")),
+            envelope = self.operation_message_workspace_rx.recv() => envelope
                 .map(|envelope| {
                     sequence_event(envelope, |payload, _, _| {
                         BusEvent::OperationMessage(payload)
