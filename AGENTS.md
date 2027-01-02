@@ -54,6 +54,7 @@ Companion `tasks.md` files (at the workspace root (`rcode/`) and/or component ro
 - Every contract has **exactly one owner** (architecture vs. cross-cutting contracts vs. owning component).
 - Higher-level specs MUST NOT duplicate concrete API signatures or dependency lists owned by lower-level specs; reference them by file path and Stable ID instead.
 - Component specs MUST NOT invent unregistered shared keys, events, hook conventions, or error models; cross-cutting additions MUST land in `rcode/contracts.spec.md` first.
+- Main-project specs (all specs outside `rcode/user_extensions/`) MUST NOT mention any specific user extension, even as an example, by name, alias, path, configuration key, or Stable ID. Never prescribe its behavior, capabilities, or acceptance criteria. Those belong exclusively to its own spec. Generic extension contracts and the directory and template rules required for build discovery remain in scope.
 
 ### Conflict Resolution
 

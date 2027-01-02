@@ -935,7 +935,7 @@ Defines the root-scoped provider, catalog, quota and routing contracts without c
 
 #### Upstream credential diagnostic projection (`PROTO-API-05`)
 
-`rcode_protocol` provides one neutral, pure, zero-I/O credential diagnostic sanitizer shared by official provider extensions and external user providers (including Kimi and OpenAI Codex extensions) so all providers apply the same disclosure boundary with no new dependencies. It is implemented in `src/diagnostic.rs` using only `std` (own small Base64, hex and percent encoders/decoders as needed; no `secrecy`, HTTP, regex or runtime dependency added) and re-exported at the crate root:
+`rcode_protocol` provides one neutral, pure, zero-I/O credential diagnostic sanitizer shared by official provider extensions and external user providers so all providers apply the same disclosure boundary with no new dependencies. It is implemented in `src/diagnostic.rs` using only `std` (own small Base64, hex and percent encoders/decoders as needed; no `secrecy`, HTTP, regex or runtime dependency added) and re-exported at the crate root:
 
 ```rust
 pub fn redact_upstream_diagnostic(message: &str, secrets: &[&str], max_bytes: usize) -> Option<String>;
