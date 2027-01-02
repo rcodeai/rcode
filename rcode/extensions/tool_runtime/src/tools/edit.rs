@@ -1215,8 +1215,26 @@ impl EditTool {
                             "edit target authorization did not converge",
                         ));
                     }
+                    let mut committed_targets = Vec::new();
+                    for file in &staged {
+                        let locations = std::iter::once(&file.location)
+                            .chain(file.move_to.iter().map(|target| &target.location));
+                        for location in locations {
+                            let Location::Disk(path) = location else {
+                                continue;
+                            };
+                            if let Some(target) = auth.lookup(path) {
+                                committed_targets.push(target.resolved_path.clone());
+                            }
+                        }
+                    }
                     let result = apply::commit_and_format(&auth, staged, store, presentation).await;
                     drop(settle_guard);
+                    if result.is_ok() {
+                        for path in committed_targets {
+                            crate::tools::record_visited_path(path);
+                        }
+                    }
                     return result;
                 }
                 Err(error) => {

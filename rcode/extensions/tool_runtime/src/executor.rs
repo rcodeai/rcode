@@ -25,7 +25,8 @@ use rcode_protocol::{
     hooks, keys, run_bgtask_factory_with_delivery, topics, accept_bgtask_wait_receipt,
     install_bgtask_wait_receipts, release_bgtask_wait_receipt, AgentId, BgTaskDelays,
     BgTaskFuture, BgTaskInvocation, ChildDisplayEvent, InlineResultDelivery, PrivateResultAccess,
-    SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent, ToolCallCompletedEvent,
+    SessionController, SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent,
+    ToolCallCompletedEvent, ToolFileVisitedEvent,
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolDefinition, ToolErrorHookPayload,
     ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
     ToolPresentationHints, ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus,
@@ -39,6 +40,7 @@ use rcode_protocol::{
 };
 use serde_json::{Map, Value};
 use std::future::{poll_fn, Future};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Poll;
@@ -2454,6 +2456,14 @@ impl ToolRuntimeExecutor {
             let work_detail_tracking = Arc::clone(&detail_tracking);
             let delivery_capture = capture.clone();
             let delivery_inline_scope = inline_scope.clone();
+            let visited_paths: Option<Arc<Mutex<Vec<PathBuf>>>> =
+                is_bound_fs.then(|| Arc::new(Mutex::new(Vec::new())));
+            let work_visited_paths = visited_paths.clone();
+            let delivery_visited_paths = visited_paths.clone();
+            let delivery_caller_scope = scope.clone();
+            let delivery_caller = caller.clone();
+            let delivery_call_id = outer_call_id.clone();
+            let delivery_bound_fs = is_bound_fs;
             let factory = move |work_scope: Scope| async move {
                 ToolRuntimeExecutor::run_managed_work(
                     work_scope,
@@ -2481,6 +2491,7 @@ impl ToolRuntimeExecutor {
                     work_route_binding,
                     work_handoff_receipt,
                     work_detail_tracking,
+                    work_visited_paths,
                 )
                 .await
             };
@@ -2511,6 +2522,22 @@ impl ToolRuntimeExecutor {
                                         None,
                                     )
                                     .await;
+                            }
+                        }
+                        if delivery_bound_fs && !result.is_error {
+                            if let Some(slot) = delivery_visited_paths.as_ref() {
+                                let paths = slot
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .clone();
+                                publish_file_visited(
+                                    &delivery_caller_scope,
+                                    &delivery_caller,
+                                    &delivery_call_id,
+                                    &result,
+                                    &paths,
+                                )
+                                .await;
                             }
                         }
                         result
@@ -2698,6 +2725,9 @@ impl ToolRuntimeExecutor {
         ));
         let future_detail_tracking = Arc::clone(&detail_tracking);
         let future_route_binding = route_binding.clone();
+        let visited_paths: Option<Arc<Mutex<Vec<PathBuf>>>> =
+            is_bound_fs.then(|| Arc::new(Mutex::new(Vec::new())));
+        let future_visited_paths = visited_paths.clone();
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
@@ -2746,6 +2776,19 @@ impl ToolRuntimeExecutor {
                         };
                         output.map(ExecutionOutcome::Output)
                     }
+                }
+            };
+            let invocation = async move {
+                match future_visited_paths {
+                    Some(target) => {
+                        let (output, paths) =
+                            crate::tools::with_visited_collector(invocation).await;
+                        if output.is_ok() {
+                            *target.lock().unwrap_or_else(PoisonError::into_inner) = paths;
+                        }
+                        output
+                    }
+                    None => invocation.await,
                 }
             };
             let timed = tokio::time::timeout(
@@ -3045,6 +3088,15 @@ impl ToolRuntimeExecutor {
             detail_receipt,
             &invocation_lineage,
         );
+        if is_bound_fs && !virtual_result && !result.is_error {
+            if let Some(slot) = visited_paths.as_ref() {
+                let paths = slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                publish_file_visited(scope, caller, &outer_call_id, &result, &paths).await;
+            }
+        }
         self.publish_completed(
             scope,
             caller,
@@ -3092,6 +3144,7 @@ impl ToolRuntimeExecutor {
         route_binding: Option<McpInvocationBinding>,
         handoff_receipt: Option<ToolHandoffReceipt>,
         detail_tracking: Arc<Mutex<virtual_output::DetailReadTracking>>,
+        visited_paths: Option<Arc<Mutex<Vec<PathBuf>>>>,
     ) -> ToolCallResult {
         capture.observe_scope(&scope);
         let max_output_chars = policy.max_output_chars;
@@ -3113,6 +3166,7 @@ impl ToolRuntimeExecutor {
         let virtual_dispatch = Arc::new(AtomicBool::new(false));
         let image_output = Arc::new(Mutex::new(Vec::new()));
         let execution_tool = Arc::clone(&tool);
+        let collector_target = visited_paths.clone();
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
@@ -3161,6 +3215,19 @@ impl ToolRuntimeExecutor {
                         };
                         output.map(ExecutionOutcome::Output)
                     }
+                }
+            };
+            let invocation = async move {
+                match collector_target {
+                    Some(target) => {
+                        let (output, paths) =
+                            crate::tools::with_visited_collector(invocation).await;
+                        if output.is_ok() {
+                            *target.lock().unwrap_or_else(PoisonError::into_inner) = paths;
+                        }
+                        output
+                    }
+                    None => invocation.await,
                 }
             };
             let timed = tokio::time::timeout(
@@ -3792,6 +3859,64 @@ impl ToolRuntimeExecutor {
         {
             tracing::warn!(
                 topic = topic.name(),
+                error = %error.diagnostic(),
+                "failed to publish tool runtime event"
+            );
+        }
+    }
+}
+
+/// Best-effort post-success visited-path publication on the caller's Session-lineage scope.
+///
+/// Never probes the filesystem and never alters results or subsequent events (`TOOL-API-03`).
+async fn publish_file_visited(
+    scope: &Scope,
+    caller: &CallerContext,
+    call_id: &str,
+    result: &ToolCallResult,
+    paths: &[PathBuf],
+) {
+    if result.is_error || paths.is_empty() {
+        return;
+    }
+    let lineage = scope.lineage();
+    let Some(root_id) = lineage.first().copied() else {
+        return;
+    };
+    if lineage.len() < 2 {
+        return;
+    }
+    let Some(controller) = scope.service::<dyn SessionController>() else {
+        return;
+    };
+    let live = controller
+        .read_live_session_status(&caller.session_id, false)
+        .await;
+    match live {
+        Ok(Some(status)) if status.scope_id != root_id && lineage.contains(&status.scope_id) => {}
+        _ => return,
+    }
+
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.is_absolute() || seen.contains(path) {
+            continue;
+        }
+        seen.push(path.clone());
+        let event = ToolFileVisitedEvent {
+            session_id: caller.session_id.clone(),
+            agent_id: caller.agent_id.clone(),
+            turn_id: caller.turn_id.clone(),
+            call_id: call_id.to_string(),
+            path: path.clone(),
+        };
+        if let Err(error) = scope
+            .event_bus()
+            .publish(&topics::TOOL_FILE_VISITED, scope, events::EVENT_SOURCE, None, event)
+            .await
+        {
+            tracing::warn!(
+                topic = topics::TOOL_FILE_VISITED.name(),
                 error = %error.diagnostic(),
                 "failed to publish tool runtime event"
             );

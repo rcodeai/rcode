@@ -1,12 +1,13 @@
 //! `rcode-workspace-trust` extension root (`WTR-API-01`).
 //!
 //! Registers the canonical read-only root `Arc<dyn WorkspaceTrustGate>`, the ordinary
-//! `SharedCommand` `/trust`, and the global `workspace_trust.enabled` setting. Owns no model
+//! `SharedCommand` `/trust`, and global `workspace_trust.*` settings plus lazy project rules. Owns no model
 //! mutation tool, VFS path, RPC surface, or creation observer/notice (`WTR-EXC-02/04`).
 #![forbid(unsafe_code)]
 
 mod command;
 mod config;
+mod instructions;
 mod store;
 
 #[cfg(test)]
@@ -17,8 +18,9 @@ mod lifecycle_tests;
 mod test_support;
 
 use command::TrustFence;
-use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope};
+use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter};
 use rcode_protocol::{CommandRegistry, DataStore};
+use rcode_system_prompt_contract::SystemPromptRegistry;
 use rcode_workspace_trust_contract::WorkspaceTrustGate;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -35,6 +37,7 @@ pub struct WorkspaceTrustExtension {
 struct ExtensionShared {
     store: Arc<TrustStore>,
     fence: Arc<TrustFence>,
+    instructions: Arc<instructions::InstructionsController>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -117,7 +120,28 @@ impl Extension for WorkspaceTrustExtension {
             Arc::clone(&fence),
         )))?;
 
-        *lock(&self.inner) = Some(Arc::new(ExtensionShared { store, fence }));
+        // WTR-API-02: single ProjectRules provider, SESSION_BEFORE_TURN hook, and
+        // Session-scoped `tool.file_visited` observation (never tool pre/post hooks).
+        let instructions = instructions::InstructionsController::new(
+            scope.clone(),
+            store.gate(),
+            Arc::clone(&fence),
+        );
+        let prompt_registry: Arc<SystemPromptRegistry> =
+            scope.get_or_init_service(|| Arc::new(SystemPromptRegistry::new()));
+        prompt_registry.register(instructions.provider())?;
+        instructions.register_turn_hook(scope)?;
+        let visited_rx = scope.event_bus().subscribe_observer(
+            &rcode_protocol::topics::TOOL_FILE_VISITED,
+            ScopeFilter::All,
+        )?;
+        let closed_rx = scope.event_bus().subscribe_observer(
+            &rcode_protocol::topics::SESSION_CLOSED,
+            ScopeFilter::All,
+        )?;
+        instructions.spawn_observer(visited_rx, closed_rx);
+
+        *lock(&self.inner) = Some(Arc::new(ExtensionShared { store, fence, instructions }));
         Ok(())
     }
 
@@ -148,13 +172,19 @@ impl Extension for WorkspaceTrustExtension {
         match phase {
             QuiescePhase::StopIngress => {
                 inner.fence.ingress_stopped.store(true, Ordering::Release);
+                inner.instructions.seal_ingress();
                 inner.store.seal();
             }
-            // All command/store work is awaited inline by callers; there are no detached producers.
-            QuiescePhase::DrainProducers => {}
+            QuiescePhase::DrainProducers => {
+                inner.instructions.drain_producers().await;
+            }
             QuiescePhase::DrainObservers => {
                 inner.fence.ingress_stopped.store(true, Ordering::Release);
                 inner.fence.drained.store(true, Ordering::Release);
+                inner.instructions.seal_ingress();
+                inner.instructions.stop_observer().await;
+                inner.instructions.drain_producers().await;
+                inner.instructions.clear_transient();
                 inner.store.seal();
                 inner.store.clear_memory();
             }
@@ -167,6 +197,9 @@ impl Extension for WorkspaceTrustExtension {
         if let Some(inner) = taken {
             inner.fence.ingress_stopped.store(true, Ordering::Release);
             inner.fence.drained.store(true, Ordering::Release);
+            inner.instructions.seal_ingress();
+            inner.instructions.stop_observer().await;
+            inner.instructions.clear_transient();
             inner.store.seal();
             inner.store.clear_memory();
         }

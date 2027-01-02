@@ -1447,6 +1447,7 @@ impl ReadFileTool {
                 bytes: bytes.into(),
             }])?;
             virtual_output::set_images(images)?;
+            super::record_visited_path(target.clone());
             return Ok(format!("Image: {}", target.display()));
         }
         if hashline_mode {
@@ -1480,6 +1481,7 @@ impl ReadFileTool {
                 clipped,
                 false,
             );
+            super::record_visited_path(target.clone());
             return Ok(rendered);
         }
         let mut scanner = selection.scanner(Some(cap), default_read_chars);
@@ -1532,6 +1534,7 @@ impl ReadFileTool {
             clipped,
             false,
         );
+        super::record_visited_path(target.clone());
         Ok(rendered)
     }
 }
@@ -2132,6 +2135,7 @@ impl WriteFileTool {
         // components rejects the write before any file is replaced.
         authorized.revalidate().await?;
         atomic_write(&target, content.as_bytes(), false).await?;
+        super::record_visited_path(target.clone());
         Ok(format!(
             "wrote {} bytes to {}",
             content.len(),

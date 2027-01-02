@@ -190,6 +190,11 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Broadcast,
     );
     assert_topic(
+        &topics::TOOL_FILE_VISITED,
+        "tool.file_visited",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
         &topics::TOOL_BATCH_COMPLETED,
         "tool.batch.completed",
         DeliveryMode::Broadcast,
@@ -251,6 +256,7 @@ fn event_topics_match_ctr_evt_02() {
         topics::TOOL_CALL_STARTED.name(),
         topics::TOOL_CALL_OUTPUT_CHUNK.name(),
         topics::TOOL_CALL_COMPLETED.name(),
+        topics::TOOL_FILE_VISITED.name(),
         topics::TOOL_BATCH_COMPLETED.name(),
         topics::FRONTEND_OUTPUT_DISPLAY.name(),
         topics::FRONTEND_PRESENTATION.name(),

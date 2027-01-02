@@ -372,6 +372,18 @@ pub struct ToolCallCompletedEvent {
     pub feedback: ToolFeedback,
 }
 
+/// Observational notice carrying a checked canonical local path visited on success.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFileVisitedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub call_id: String,
+    pub path: std::path::PathBuf,
+}
+
 /// Observational notice carrying ordered results after a batch finishes.
 ///
 /// Spec: PROTO-API-03
@@ -609,6 +621,8 @@ pub mod topics {
         EventTopic::new("tool.call.output_chunk", DeliveryMode::Broadcast);
     pub const TOOL_CALL_COMPLETED: EventTopic<ToolCallCompletedEvent> =
         EventTopic::new("tool.call.completed", DeliveryMode::Broadcast);
+    pub const TOOL_FILE_VISITED: EventTopic<ToolFileVisitedEvent> =
+        EventTopic::new("tool.file_visited", DeliveryMode::Broadcast);
     pub const TOOL_BATCH_COMPLETED: EventTopic<ToolBatchCompletedEvent> =
         EventTopic::new("tool.batch.completed", DeliveryMode::Broadcast);
     pub const FRONTEND_OUTPUT_DISPLAY: EventTopic<FrontendOutputDisplayEvent> =
