@@ -1,6 +1,6 @@
 //! Owner-local configuration validation and presentation (CTX-API-04, CQC-API-01..02).
 use std::sync::{Arc, LazyLock};
-use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FieldScope, FloatSyntax, InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
+use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FieldScope, FloatSyntax, InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, ValueCompletion, CONFIG_CONTRACT_PRESENTATION};
 use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, HookOutcome, Scope, HOOK_CONFIG_VALIDATE};
 use crate::config::{self, ContextConfig};
 use crate::planner;
@@ -49,14 +49,17 @@ const SUMMARY_TARGET_PRESENTATION: PresentationKey = PresentationKey::new("conte
 
 const RATIO: InputSyntax = InputSyntax::Float(&FloatSyntax { min: Some("0.0"), max: Some("1.0"), finite: true, rule: Some("strictly between zero and one") });
 const TRIGGERS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
-    items: InputSyntax::ConstrainedString("usage_threshold or context_overflow"),
+    items: InputSyntax::Enum(&["usage_threshold", "context_overflow"]),
     min_items: None,
     max_items: None,
     unique: true,
     rule: Some("an empty list disables all automatic compaction including overflow recovery; manual compaction remains available"),
 });
 const STRATEGY_ORDER_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
-    items: InputSyntax::ConstrainedString("lowercase strategy name"),
+    items: InputSyntax::SuggestedString {
+        rule: "lowercase strategy name",
+        completion: ValueCompletion::CompactionStrategies,
+    },
     min_items: Some(1),
     max_items: None,
     unique: false,
@@ -69,7 +72,10 @@ const THRESHOLD_TOKENS_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
     ],
     rule: Some("takes precedence over threshold ratio when set"),
 });
-const SUMMARY_TARGET_SYNTAX: InputSyntax = InputSyntax::ConstrainedString("complete physical model target or @preset");
+const SUMMARY_TARGET_SYNTAX: InputSyntax = InputSyntax::SuggestedString {
+    rule: "complete physical model target or @preset",
+    completion: ValueCompletion::ModelSpecs,
+};
 
 const ENABLE_HISTORY_GUIDE: &str = "Enable scoped context history reads. Disabling history does not change stored history or compaction.";
 

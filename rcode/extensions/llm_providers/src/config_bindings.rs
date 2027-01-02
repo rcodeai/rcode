@@ -9,7 +9,7 @@ use rcode_config_contract::{
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
     SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
-use rcode_config_contract::{ArraySyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
+use rcode_config_contract::{ArraySyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, ValueCompletion};
 use rcode_core::{
     ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, CountResolver,
     DurationResolver, DurationUnit, HookOutcome, Scope,
@@ -203,7 +203,10 @@ const PROVIDERS_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
                         ObjectFieldSyntax { name: "context_window", required: false, syntax: POSITIVE_COUNT },
                         ObjectFieldSyntax { name: "max_output_tokens", required: false, syntax: POSITIVE_COUNT },
                         ObjectFieldSyntax { name: "thinking_levels", required: false, syntax: InputSyntax::Array(&ArraySyntax {
-                            items: InputSyntax::ConstrainedString("thinking level: none, minimal, low, medium, high, xhigh, max, or a nonempty custom token without whitespace, controls, colon or comma; default and auto are reserved"), min_items: None, max_items: None, unique: false, rule: None,
+                            items: InputSyntax::SuggestedString {
+                                rule: "thinking level: none, minimal, low, medium, high, xhigh, max, or a nonempty custom token without whitespace, controls, colon or comma; default and auto are reserved",
+                                completion: ValueCompletion::ThinkingLevels,
+                            }, min_items: None, max_items: None, unique: false, rule: None,
                         }) },
                         ObjectFieldSyntax { name: "vision", required: false, syntax: InputSyntax::Bool },
                         ObjectFieldSyntax { name: "tool_calling", required: false, syntax: InputSyntax::Bool },

@@ -1372,6 +1372,19 @@ pub trait SessionController: Send + Sync {
     fn available_main_roles(&self) -> Vec<AgentRoleInfo> {
         Vec::new()
     }
+    /// All configured role names and descriptions (main and subagent) from the current validated
+    /// snapshot.
+    ///
+    /// Spec: PROTO-API-06
+    fn available_all_roles(&self) -> Vec<AgentRoleInfo> {
+        self.available_main_roles()
+    }
+    /// Configured display-safe `(preset_name, summary)` pairs from the current validated snapshot.
+    ///
+    /// Spec: PROTO-API-06
+    fn available_model_presets(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// Creates a new live session with an optional main role, rejecting unknown or ineligible
     /// roles before creation. When the implementation mints the `SessionId`, it uses the
     /// UUIDv4 `session-<uuid>` form (`PROTO-API-01`). `outcome.meta` is the persisted metadata and

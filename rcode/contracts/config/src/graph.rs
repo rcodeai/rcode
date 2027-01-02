@@ -481,6 +481,44 @@ impl MemberSelection {
     }
 }
 
+/// Closed safe dynamic value completion hint for `InputSyntax` (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueCompletion {
+    Providers,
+    PhysicalProviders,
+    Models,
+    ModelSpecs,
+    ThinkingLevels,
+    Roles,
+    Tools,
+    CompactionStrategies,
+    Sessions,
+    StatusVariables,
+    NotificationKinds,
+    FilePaths,
+    DirectoryPaths,
+}
+
+impl ValueCompletion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Providers => "providers",
+            Self::PhysicalProviders => "physical_providers",
+            Self::Models => "models",
+            Self::ModelSpecs => "model_specs",
+            Self::ThinkingLevels => "thinking_levels",
+            Self::Roles => "roles",
+            Self::Tools => "tools",
+            Self::CompactionStrategies => "compaction_strategies",
+            Self::Sessions => "sessions",
+            Self::StatusVariables => "status_variables",
+            Self::NotificationKinds => "notification_kinds",
+            Self::FilePaths => "file_paths",
+            Self::DirectoryPaths => "directory_paths",
+        }
+    }
+}
+
 /// Static input syntax hint for safe completion (`CQC-API-02`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputSyntax {
@@ -491,6 +529,10 @@ pub enum InputSyntax {
     StringArray,
     EnumArray(&'static [&'static str]),
     ConstrainedString(&'static str),
+    SuggestedString {
+        rule: &'static str,
+        completion: ValueCompletion,
+    },
     Integer(&'static IntegerSyntax),
     Float(&'static FloatSyntax),
     Array(&'static ArraySyntax),
@@ -6727,7 +6769,10 @@ fn input_syntax_is_valid(syntax: InputSyntax) -> bool {
                     presentation_description_is_valid(choice) && !choices[..i].contains(choice)
                 })
             }
-            InputSyntax::ConstrainedString(text) => presentation_description_is_valid(text),
+            InputSyntax::ConstrainedString(text)
+            | InputSyntax::SuggestedString { rule: text, .. } => {
+                presentation_description_is_valid(text)
+            }
             InputSyntax::Integer(node) => rule(node.rule) && node.min.zip(node.max).is_none_or(|(a, b)| a <= b),
             InputSyntax::Float(node) => {
                 let min = node.min.map(decimal);
@@ -6778,6 +6823,7 @@ fn syntax_matches_selection(syntax: InputSyntax, selection: Option<&MemberSelect
             matches!(**child, MemberSelection::Scalar)
         }
         (InputSyntax::Bool | InputSyntax::String | InputSyntax::Enum(_) | InputSyntax::ConstrainedString(_)
+            | InputSyntax::SuggestedString { .. }
             | InputSyntax::Integer(_) | InputSyntax::Float(_), MemberSelection::Scalar) => true,
         _ => false,
     }

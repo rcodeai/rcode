@@ -96,6 +96,8 @@ pub(crate) struct CommandView {
     local_spellings: HashSet<String>,
     registered_spellings: HashSet<String>,
     registered_caller_spellings: HashSet<String>,
+    #[cfg(feature = "tui")]
+    completion_refresh_spellings: HashSet<String>,
 }
 
 impl CommandView {
@@ -120,8 +122,8 @@ impl CommandView {
     }
 
     #[cfg(feature = "tui")]
-    pub(crate) fn registered_caller_spellings(&self) -> &HashSet<String> {
-        &self.registered_caller_spellings
+    pub(crate) fn completion_refresh_spellings(&self) -> &HashSet<String> {
+        &self.completion_refresh_spellings
     }
 
     pub(crate) fn has_registered_caller_prefix(&self, prefix: &str) -> bool {
@@ -135,6 +137,12 @@ impl CommandView {
         (!classification.ambiguous
             && self.is_registered_caller_spelling(&classification.decoded_name))
         .then_some(classification.decoded_name)
+    }
+
+    pub(crate) fn registered_command_for_input(&self, input: &str) -> Option<String> {
+        let classification = classify_command_name(input)?;
+        (!classification.ambiguous && self.is_registered_spelling(&classification.decoded_name))
+            .then_some(classification.decoded_name)
     }
 
     #[cfg(any(feature = "tui", test))]
@@ -181,17 +189,27 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
     } else {
         specs.extend(fallback_command_specs());
     }
-    let visible_spellings = specs
+    let visible_spellings: HashSet<String> = specs
         .iter()
         .flat_map(|spec| std::iter::once(&spec.name).chain(&spec.aliases))
         .cloned()
         .collect();
+    #[cfg(feature = "tui")]
+    let mut completion_refresh_spellings = registered_spellings.clone();
+    #[cfg(feature = "tui")]
+    for local in ["/attach", "/session", "/workspace"] {
+        if visible_spellings.contains(local) {
+            completion_refresh_spellings.insert(local.to_string());
+        }
+    }
     CommandView {
         specs,
         visible_spellings,
         local_spellings,
         registered_spellings,
         registered_caller_spellings,
+        #[cfg(feature = "tui")]
+        completion_refresh_spellings,
     }
 }
 
@@ -313,9 +331,17 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
         "/attach",
         &[],
         "stage an image or clear staged images for the focused session",
-        vec![vec![argument("path", CommandArgKind::Token, CommandArgCardinality::Required)], Vec::new()],
+        vec![
+            Vec::new(),
+            vec![context_argument(
+                "path",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                "fs.paths",
+            )],
+        ],
     );
-    attach.grammar.alternatives[1].options.push(CommandOptionSpec {
+    attach.grammar.alternatives[0].options.push(CommandOptionSpec {
         name: "clear".to_string(),
         long: "clear".to_string(),
         short: None,
@@ -467,7 +493,12 @@ fn session_command_spec() -> CommandSpec {
             vec![
                 session_action("mv", "move a session to another directory"),
                 session_id_argument(),
-                argument("to", CommandArgKind::Token, CommandArgCardinality::Required),
+                context_argument(
+                    "to",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                    "fs.dirs",
+                ),
             ],
         ],
     )
@@ -480,10 +511,201 @@ fn workspace_command_spec() -> CommandSpec {
         "manage workspaces",
         vec![vec![
             session_action("mv", "move a workspace to another directory"),
-            argument("from", CommandArgKind::Token, CommandArgCardinality::Required),
-            argument("to", CommandArgKind::Token, CommandArgCardinality::Required),
+            context_argument(
+                "from",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                "fs.dirs",
+            ),
+            context_argument(
+                "to",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                "fs.dirs",
+            ),
         ]],
     )
+}
+
+fn context_argument(
+    name: &str,
+    kind: CommandArgKind,
+    cardinality: CommandArgCardinality,
+    key: &str,
+) -> CommandArgSpec {
+    CommandArgSpec {
+        name: name.to_string(),
+        syntax_label: None,
+        kind,
+        cardinality,
+        candidate_source: Some(CommandCandidateSource::Context {
+            key: key.to_string(),
+        }),
+        raw_syntax: None,
+    }
+}
+
+#[cfg(any(feature = "tui", test))]
+pub(crate) const FS_PATHS_COMPLETION_KEY: &str = "fs.paths";
+#[cfg(any(feature = "tui", test))]
+pub(crate) const FS_DIRS_COMPLETION_KEY: &str = "fs.dirs";
+#[cfg(any(feature = "tui", test))]
+const MAX_FS_COMPLETION_ENTRIES: usize = 256;
+
+/// Returns `(context_key, active_prefix, dirs_only)` when `input[..cursor]` targets a command
+/// slot that supports bounded local filesystem completion (`/attach`, `/new --dir`,
+/// `/session mv`, `/workspace mv`). Never matches `/trust` (`CLI-ACC-27`).
+#[cfg(any(feature = "tui", test))]
+pub(crate) fn active_fs_completion_request(
+    input: &str,
+    cursor: usize,
+) -> Option<(&'static str, String, bool)> {
+    let cursor = cursor.min(input.len());
+    let prefix = input.get(..cursor)?;
+    let classification = classify_command_name(prefix)?;
+    if classification.ambiguous {
+        return None;
+    }
+    let after_name = prefix.get(classification.raw_span.end..)?;
+    if after_name.is_empty() || !after_name.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let trailing_space = after_name.chars().last().is_some_and(char::is_whitespace);
+    let tokens: Vec<&str> = after_name.split_whitespace().collect();
+    let active_raw = if trailing_space {
+        ""
+    } else {
+        tokens.last().copied().unwrap_or("")
+    };
+    let active = active_raw
+        .trim_start_matches(|ch| ch == '"' || ch == '\'')
+        .to_string();
+    let completed = if trailing_space {
+        &tokens[..]
+    } else {
+        &tokens[..tokens.len().saturating_sub(1)]
+    };
+    match classification.decoded_name.as_str() {
+        "/attach" => {
+            if completed.is_empty() && !active_raw.starts_with('-') {
+                Some((FS_PATHS_COMPLETION_KEY, active, false))
+            } else {
+                None
+            }
+        }
+        "/new" => {
+            if matches!(completed.last().copied(), Some("--dir" | "-d")) {
+                Some((FS_DIRS_COMPLETION_KEY, active, true))
+            } else {
+                None
+            }
+        }
+        "/session" => {
+            if completed.first().copied() == Some("mv") && completed.len() == 2 {
+                Some((FS_DIRS_COMPLETION_KEY, active, true))
+            } else {
+                None
+            }
+        }
+        "/workspace" => {
+            if completed.first().copied() == Some("mv") && matches!(completed.len(), 1 | 2) {
+                Some((FS_DIRS_COMPLETION_KEY, active, true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Bounded, non-recursive single-directory filesystem suggestions for command path slots.
+#[cfg(any(feature = "tui", test))]
+pub(crate) fn fs_path_completion_candidates(
+    base_dir: Option<&std::path::Path>,
+    raw_prefix: &str,
+    dirs_only: bool,
+) -> Vec<rcode_protocol::CommandCandidateValue> {
+    use std::path::{Path, PathBuf};
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (display_dir_prefix, fs_dir, basename_prefix) =
+        if let Some(rest) = raw_prefix.strip_prefix("~/") {
+            let Some(home_dir) = home.as_ref() else {
+                return Vec::new();
+            };
+            match rest.rfind('/') {
+                Some(idx) => {
+                    let rel_dir = &rest[..=idx];
+                    (format!("~/{rel_dir}"), home_dir.join(rel_dir), &rest[idx + 1..])
+                }
+                None => ("~/".to_string(), home_dir.clone(), rest),
+            }
+        } else if raw_prefix == "~" {
+            if home.is_some() {
+                return vec![rcode_protocol::CommandCandidateValue {
+                    value: "~/".to_string(),
+                    label: "~/".to_string(),
+                    description: "Home directory".to_string(),
+                }];
+            }
+            return Vec::new();
+        } else if raw_prefix.starts_with('/') {
+            let idx = raw_prefix.rfind('/').unwrap_or(0);
+            let dir_str = &raw_prefix[..=idx];
+            (dir_str.to_string(), PathBuf::from(dir_str), &raw_prefix[idx + 1..])
+        } else {
+            let root = base_dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
+            let Some(root) = root else {
+                return Vec::new();
+            };
+            match raw_prefix.rfind('/') {
+                Some(idx) => {
+                    let rel_dir = &raw_prefix[..=idx];
+                    (rel_dir.to_string(), root.join(rel_dir), &raw_prefix[idx + 1..])
+                }
+                None => (String::new(), root, raw_prefix),
+            }
+        };
+
+    let Ok(read_dir) = std::fs::read_dir(&fs_dir) else {
+        return Vec::new();
+    };
+    let show_hidden = basename_prefix.starts_with('.');
+    let mut entries: Vec<(bool, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            continue;
+        }
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !name.starts_with(basename_prefix) {
+            continue;
+        }
+        let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
+        if dirs_only && !is_dir {
+            continue;
+        }
+        entries.push((is_dir, name));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.truncate(MAX_FS_COMPLETION_ENTRIES);
+    entries
+        .into_iter()
+        .map(|(is_dir, name)| {
+            let suffix = if is_dir { "/" } else { "" };
+            let value = format!("{display_dir_prefix}{name}{suffix}");
+            rcode_protocol::CommandCandidateValue {
+                label: value.clone(),
+                value,
+                description: if is_dir { "Directory" } else { "File" }.to_string(),
+            }
+        })
+        .collect()
 }
 
 fn subagent_command_spec() -> CommandSpec {
@@ -1771,5 +1993,47 @@ mod workspace_trust_completion_tests {
         assert_eq!(workspace_trust_completion_action("/trust revoke config"), rcode_workspace_trust_contract::PermissionCommandAction::Revoke);
         assert_eq!(workspace_trust_completion_action("/trust grant config"), rcode_workspace_trust_contract::PermissionCommandAction::Grant);
         assert_eq!(workspace_trust_completion_action("/trust"), rcode_workspace_trust_contract::PermissionCommandAction::Grant);
+    }
+
+    #[test]
+    fn fs_path_completion_targets_only_permitted_commands_and_never_trust() {
+        assert_eq!(
+            active_fs_completion_request("/attach src/", "/attach src/".len()),
+            Some((FS_PATHS_COMPLETION_KEY, "src/".to_string(), false))
+        );
+        assert_eq!(
+            active_fs_completion_request("/new --dir /tmp/", "/new --dir /tmp/".len()),
+            Some((FS_DIRS_COMPLETION_KEY, "/tmp/".to_string(), true))
+        );
+        assert_eq!(
+            active_fs_completion_request("/session mv s-1 ", "/session mv s-1 ".len()),
+            Some((FS_DIRS_COMPLETION_KEY, String::new(), true))
+        );
+        assert_eq!(
+            active_fs_completion_request("/workspace mv ./a ", "/workspace mv ./a ".len()),
+            Some((FS_DIRS_COMPLETION_KEY, String::new(), true))
+        );
+        assert_eq!(
+            active_fs_completion_request("/trust grant instructions. /tmp/", "/trust grant instructions. /tmp/".len()),
+            None,
+            "/trust must stay zero-FS-I/O"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "rcode-cli-fs-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("child_dir")).unwrap();
+        std::fs::write(dir.join("pic.png"), "").unwrap();
+        let all = fs_path_completion_candidates(Some(&dir), "", false);
+        assert!(all.iter().any(|c| c.value == "child_dir/"));
+        assert!(all.iter().any(|c| c.value == "pic.png"));
+        let dirs = fs_path_completion_candidates(Some(&dir), "", true);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].value, "child_dir/");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

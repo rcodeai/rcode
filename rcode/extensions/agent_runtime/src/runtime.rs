@@ -6065,6 +6065,26 @@ impl SessionController for RuntimeCore {
         self.main_roles_snapshot()
     }
 
+    fn available_all_roles(&self) -> Vec<AgentRoleInfo> {
+        if self.is_shutting_down() || !self.root.config_store().is_startup_frozen() {
+            return Vec::new();
+        }
+        let snapshot = self.root.config();
+        self.read_config_snapshot(&snapshot)
+            .map(|config| config.all_roles())
+            .unwrap_or_default()
+    }
+
+    fn available_model_presets(&self) -> Vec<(String, String)> {
+        if self.is_shutting_down() || !self.root.config_store().is_startup_frozen() {
+            return Vec::new();
+        }
+        let snapshot = self.root.config();
+        self.read_config_snapshot(&snapshot)
+            .map(|config| config.model_preset_summaries())
+            .unwrap_or_default()
+    }
+
     fn live_status_paths(&self, session_id: &SessionId) -> Option<StatusPaths> {
         let handle = lock_or_recover(&self.sessions)
             .get(session_id)

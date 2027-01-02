@@ -45,7 +45,9 @@ pub fn new_command_spec() -> CommandSpec {
         description: "Set the working directory for the new session".to_string(),
         arity: CommandOptionArity::Value {
             kind: CommandArgKind::Token,
-            candidate_source: None,
+            candidate_source: Some(CommandCandidateSource::Context {
+                key: "fs.dirs".to_string(),
+            }),
         },
         repeatable: false,
     });
@@ -564,19 +566,21 @@ pub fn inject_command_spec() -> CommandSpec {
             },
             vec![
                 inject_action_argument("remove", INJECT_REMOVE_DESCRIPTION),
-                argument(
+                context_argument(
                     "id",
                     CommandArgKind::Token,
                     CommandArgCardinality::Required,
+                    "injection.ids",
                 ),
             ],
             {
                 let mut arguments = inject_target_prefix();
                 arguments.push(inject_action_argument("remove", INJECT_REMOVE_DESCRIPTION));
-                arguments.push(argument(
+                arguments.push(context_argument(
                     "id",
                     CommandArgKind::Token,
                     CommandArgCardinality::Required,
+                    "injection.ids",
                 ));
                 arguments
             },
@@ -1081,7 +1085,9 @@ mod tests {
             description: "Set the working directory for the new session".to_string(),
             arity: CommandOptionArity::Value {
                 kind: CommandArgKind::Token,
-                candidate_source: None,
+                candidate_source: Some(CommandCandidateSource::Context {
+                    key: "fs.dirs".to_string(),
+                }),
             },
             repeatable: false,
         });
@@ -1916,11 +1922,15 @@ mod tests {
             )
         };
         let id = || {
-            expected_argument(
+            let mut arg = expected_argument(
                 "id",
                 CommandArgKind::Token,
                 CommandArgCardinality::Required,
-            )
+            );
+            arg.candidate_source = Some(CommandCandidateSource::Context {
+                key: "injection.ids".to_string(),
+            });
+            arg
         };
         let text = || {
             expected_argument(

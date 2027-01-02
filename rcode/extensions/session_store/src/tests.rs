@@ -2931,7 +2931,10 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
     );
     assert_eq!(
         syntax_for("session_store.data_dir"),
-        Some(InputSyntax::ConstrainedString("directory path; expands home"))
+        Some(InputSyntax::SuggestedString {
+            rule: "directory path; expands home",
+            completion: rcode_config_contract::ValueCompletion::DirectoryPaths,
+        })
     );
     assert_eq!(
         syntax_for("session_store.fsync_on_append"),

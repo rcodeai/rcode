@@ -9,6 +9,7 @@ use rcode_config_contract::{
     ApplyTiming, ArraySyntax, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent,
     FieldDeclaration, FieldKey, FieldNull, FieldPath, GuideSource, InputDeclaration, InputSyntax,
+    ValueCompletion,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
     SectionNull, SourceFlags, UnknownFields,
@@ -27,7 +28,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 const NOTIFICATION_PATTERNS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
-    items: InputSyntax::ConstrainedString("Non-empty notification kind or a prefix with one trailing wildcard"),
+    items: InputSyntax::SuggestedString {
+        rule: "Non-empty notification kind or a prefix with one trailing wildcard",
+        completion: ValueCompletion::NotificationKinds,
+    },
+    min_items: None,
+    max_items: None,
+    unique: false,
+    rule: None,
+});
+const STATUS_TEMPLATE_ITEMS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::SuggestedString {
+        rule: "Status template segment; use {variable} placeholders",
+        completion: ValueCompletion::StatusVariables,
+    },
     min_items: None,
     max_items: None,
     unique: false,
@@ -36,7 +50,14 @@ const NOTIFICATION_PATTERNS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySynta
 #[cfg(feature = "tui")]
 const KEY_CHORD_SYNTAX: InputSyntax =
     InputSyntax::ConstrainedString("Supported non-empty key chord; bindings in the same priority tier must differ");
-const PATH_SYNTAX: InputSyntax = InputSyntax::ConstrainedString("Non-empty path; a leading home marker is expanded");
+const FILE_PATH_SYNTAX: InputSyntax = InputSyntax::SuggestedString {
+    rule: "Non-empty path; a leading home marker is expanded",
+    completion: ValueCompletion::FilePaths,
+};
+const DIR_PATH_SYNTAX: InputSyntax = InputSyntax::SuggestedString {
+    rule: "Non-empty path; a leading home marker is expanded",
+    completion: ValueCompletion::DirectoryPaths,
+};
 const COLOR_SYNTAX: InputSyntax =
     InputSyntax::ConstrainedString("Supported named color or #RRGGBB");
 #[cfg(feature = "tui")]
@@ -2204,7 +2225,7 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         TOP_STATUS_PRESENTATION,
         "configure TUI top status-bar template items",
-        InputSyntax::StringArray,
+        STATUS_TEMPLATE_ITEMS_SYNTAX,
         TOP_STATUS_DEFAULT,
         TOP_STATUS_FINAL,
         FIELD_TOP_STATUS,
@@ -2215,7 +2236,7 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         STATUS_PRESENTATION,
         "configure TUI bottom status-bar template items",
-        InputSyntax::StringArray,
+        STATUS_TEMPLATE_ITEMS_SYNTAX,
         STATUS_DEFAULT,
         STATUS_FINAL,
         FIELD_STATUS,
@@ -2226,7 +2247,7 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         TURN_FOOTER_PRESENTATION,
         "configure TUI per-turn reply footer template items",
-        InputSyntax::StringArray,
+        STATUS_TEMPLATE_ITEMS_SYNTAX,
         TURN_FOOTER_DEFAULT,
         TURN_FOOTER_FINAL,
         FIELD_TURN_FOOTER,
@@ -2347,7 +2368,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         HISTORY_FILE_PRESENTATION,
         "set the file used to persist CLI input history",
-        PATH_SYNTAX,
+        FILE_PATH_SYNTAX,
         HISTORY_FILE_DEFAULT,
         HISTORY_FILE_FINAL,
         FIELD_HISTORY_FILE,
@@ -2357,7 +2378,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         LOCAL_STATE_DIR_PRESENTATION,
         "set the directory for frontend-local CLI state",
-        PATH_SYNTAX,
+        DIR_PATH_SYNTAX,
         LOCAL_STATE_DIR_DEFAULT,
         LOCAL_STATE_DIR_FINAL,
         FIELD_LOCAL_STATE_DIR,
@@ -3024,7 +3045,8 @@ mod tests {
         assert!(metadata.iter().all(|item| item.syntax().is_some()));
         let find = |name: &str| metadata.iter().find(|item| item.key().name() == name).unwrap();
         assert_eq!(find("frontend.cli.hidden_notifications").syntax(), Some(NOTIFICATION_PATTERNS_SYNTAX));
-        assert_eq!(find("frontend.cli.history_file").syntax(), Some(PATH_SYNTAX));
+        assert_eq!(find("frontend.cli.history_file").syntax(), Some(FILE_PATH_SYNTAX));
+        assert_eq!(find("frontend.cli.local_state_dir").syntax(), Some(DIR_PATH_SYNTAX));
         #[cfg(feature = "tui")]
         assert_eq!(find("frontend.cli.keybindings.submit").syntax(), Some(KEY_CHORD_SYNTAX));
         #[cfg(feature = "tui")]
@@ -3330,7 +3352,7 @@ mod tests {
             metadata.description(),
             "hide matching global operation messages from the TUI by kind"
         );
-        assert_eq!(metadata.syntax(), Some(InputSyntax::StringArray));
+        assert_eq!(metadata.syntax(), Some(NOTIFICATION_PATTERNS_SYNTAX));
 
         let snapshot = scope_with_frontend(json!({
             "cli": {
@@ -3404,7 +3426,7 @@ mod tests {
             .find(|metadata| metadata.key() == &TOP_STATUS_PRESENTATION)
             .expect("top template presentation is registered")
             .clone();
-        assert_eq!(metadata.syntax(), Some(InputSyntax::StringArray));
+        assert_eq!(metadata.syntax(), Some(STATUS_TEMPLATE_ITEMS_SYNTAX));
         let snapshot = scope_with_frontend(json!({ "top_status_bar": ["configured"] })).config();
         let source = SourceFlags {
             file: true,
@@ -3933,8 +3955,8 @@ mod tests {
             local_state_metadata.description(),
             "set the directory for frontend-local CLI state"
         );
-        assert_eq!(history_metadata.syntax(), Some(InputSyntax::String));
-        assert_eq!(local_state_metadata.syntax(), Some(InputSyntax::String));
+        assert_eq!(history_metadata.syntax(), Some(FILE_PATH_SYNTAX));
+        assert_eq!(local_state_metadata.syntax(), Some(DIR_PATH_SYNTAX));
         assert!(history_metadata.restart_paths().is_empty());
         assert!(local_state_metadata.restart_paths().is_empty());
         assert_eq!(history_metadata.field_closure().len(), 1);

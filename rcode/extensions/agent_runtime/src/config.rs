@@ -956,6 +956,25 @@ impl AgentRuntimeConfig {
             .collect()
     }
 
+    /// All configured role names and descriptions (main and subagent) in deterministic name order.
+    pub fn all_roles(&self) -> Vec<AgentRoleInfo> {
+        self.roles
+            .iter()
+            .map(|(name, role)| AgentRoleInfo {
+                name: name.clone(),
+                description: role.description.clone(),
+            })
+            .collect()
+    }
+
+    /// Configured model preset names and display-safe candidate summaries in deterministic order.
+    pub fn model_preset_summaries(&self) -> Vec<(String, String)> {
+        self.model_presets
+            .iter()
+            .map(|(name, targets)| (name.clone(), targets.join(", ")))
+            .collect()
+    }
+
     pub(crate) fn selected_main_role(&self, name: &str) -> Option<&AgentRoleConfig> {
         self.roles.get(name).filter(|role| role.scope.allows_main())
     }

@@ -7038,6 +7038,7 @@ struct TuiModel {
     focused_busy: bool,
     injection_session_id: Option<String>,
     injection_targets: Vec<InjectionTarget>,
+    pending_injections: Vec<PendingInjection>,
     pending_injection_users: Vec<PendingInjection>,
     mouse_scroll_enabled: bool,
     selected_index: usize,
@@ -7140,6 +7141,7 @@ impl TuiModel {
             focused_busy: false,
             injection_session_id: None,
             injection_targets: Vec::new(),
+            pending_injections: Vec::new(),
             pending_injection_users: Vec::new(),
             mouse_scroll_enabled: config.enable_mouse_scroll,
             selected_index: 0,
@@ -7758,7 +7760,7 @@ impl TuiModel {
             Vec::new()
         };
         let key = INJECTION_TARGETS_COMPLETION_KEY;
-        if candidates.is_empty() {
+        let mut changed = if candidates.is_empty() {
             self.completion_context
                 .contextual_candidates
                 .remove(key)
@@ -7770,7 +7772,58 @@ impl TuiModel {
                 .contextual_candidates
                 .insert(key.to_string(), candidates);
             true
+        };
+
+        let id_candidates = if self.injection_view_matches_focus() {
+            self.pending_injections
+                .iter()
+                .map(|entry| {
+                    let role = match entry.role {
+                        InjectionRole::User => "user",
+                        InjectionRole::System => "system",
+                    };
+                    let preview = entry
+                        .content
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(48)
+                        .collect::<String>();
+                    let description = if preview.is_empty() {
+                        format!("pending {role} injection")
+                    } else {
+                        format!("{role}: {preview}")
+                    };
+                    CommandCandidateValue {
+                        value: entry.id.clone(),
+                        label: rcode_protocol::completion_id_label(&entry.id, None),
+                        description,
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        const INJECTION_IDS_COMPLETION_KEY: &str = "injection.ids";
+        if id_candidates.is_empty() {
+            changed |= self
+                .completion_context
+                .contextual_candidates
+                .remove(INJECTION_IDS_COMPLETION_KEY)
+                .is_some();
+        } else if self
+            .completion_context
+            .contextual_candidates
+            .get(INJECTION_IDS_COMPLETION_KEY)
+            != Some(&id_candidates)
+        {
+            self.completion_context
+                .contextual_candidates
+                .insert(INJECTION_IDS_COMPLETION_KEY.to_string(), id_candidates);
+            changed = true;
         }
+        changed
     }
 
     fn set_injection_view(
@@ -7791,6 +7844,11 @@ impl TuiModel {
             .collect::<Vec<_>>();
         if self.injection_targets != targets {
             self.injection_targets = targets;
+            changed = true;
+        }
+        let all_pending = pending_users.to_vec();
+        if self.pending_injections != all_pending {
+            self.pending_injections = all_pending;
             changed = true;
         }
         let pending_users = pending_users
@@ -9089,6 +9147,46 @@ impl TuiModel {
         self.input_is_caller = input_is_caller;
         self.input_revision = self.input_revision.wrapping_add(1);
         self.refresh_trust_permission_completion(false);
+        self.refresh_fs_completion();
+    }
+
+    fn refresh_fs_completion(&mut self) {
+        let cursor = self.byte_index(self.cursor);
+        let request = crate::commands::active_fs_completion_request(&self.input, cursor);
+        let Some((key, prefix, dirs_only)) = request else {
+            self.completion_context
+                .contextual_candidates
+                .remove(crate::commands::FS_PATHS_COMPLETION_KEY);
+            self.completion_context
+                .contextual_candidates
+                .remove(crate::commands::FS_DIRS_COMPLETION_KEY);
+            return;
+        };
+        let base_dir = self
+            .completion_context
+            .session_id
+            .as_ref()
+            .and_then(|sid| {
+                self.completion_context
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == sid)
+                    .and_then(|s| s.directory.as_deref())
+            });
+        let candidates = crate::commands::fs_path_completion_candidates(base_dir, &prefix, dirs_only);
+        let other = if key == crate::commands::FS_PATHS_COMPLETION_KEY {
+            crate::commands::FS_DIRS_COMPLETION_KEY
+        } else {
+            crate::commands::FS_PATHS_COMPLETION_KEY
+        };
+        self.completion_context.contextual_candidates.remove(other);
+        if candidates.is_empty() {
+            self.completion_context.contextual_candidates.remove(key);
+        } else {
+            self.completion_context
+                .contextual_candidates
+                .insert(key.to_string(), candidates);
+        }
     }
 
     fn set_trust_granted_permissions(&mut self, granted: &BTreeSet<String>) -> bool {

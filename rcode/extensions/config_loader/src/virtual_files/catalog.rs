@@ -504,6 +504,11 @@ fn syntax_json(syntax: InputSyntax) -> String {
         InputSyntax::StringArray => "{\"kind\":\"string_array\"}".into(),
         InputSyntax::EnumArray(values) => format!("{{\"kind\":\"enum_array\",\"values\":{}}}", json_value(values)),
         InputSyntax::ConstrainedString(rule) => format!("{{\"kind\":\"constrained_string\",\"rule\":{}}}", json_value(rule)),
+        InputSyntax::SuggestedString { rule, completion } => format!(
+            "{{\"kind\":\"suggested_string\",\"rule\":{},\"completion\":{}}}",
+            json_value(rule),
+            json_value(completion.as_str())
+        ),
         InputSyntax::Integer(node) => format!("{{\"kind\":\"integer\",\"min\":{},\"max\":{},\"rule\":{}}}", json_value(&node.min), json_value(&node.max), json_value(&node.rule)),
         InputSyntax::Float(node) => {
             let bound = |value: Option<&str>| value.map_or_else(|| "null".into(), |v| {

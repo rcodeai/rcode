@@ -940,14 +940,15 @@ fn w10_completion_uses_only_child_scope_command_context_for_scoped_keys() {
         raw_root_key: None,
     };
 
-    // Root Scope has no CommandContext service: static-only, zero configured-key requests.
+    // Root Scope has no CommandContext service: falls back to global complete_path only,
+    // making zero workspace-scoped requests and exposing no workspace-only keys.
     assert!(rig_root.service::<CommandContext>().is_none());
     let root_sources = w10_block_on(command.input_sources_for_input(&rig_root, &context));
-    assert!(!root_sources.iter().flat_map(|s| &s.candidates).any(|c| c.value.contains("key_")));
+    assert!(!root_sources.iter().flat_map(|s| &s.candidates).any(|c| c.value.contains("key_a")));
     {
         let state = editor.state.lock().unwrap();
         assert!(state.complete_scoped.is_empty());
-        assert!(state.complete_global.is_empty(), "no global exact-root fallback");
+        assert_eq!(state.complete_global.len(), 1, "global fallback used when unbound");
     }
 
     // Trusted child Scope with session A routes enrichment exclusively to A's workspace scope.
@@ -961,11 +962,12 @@ fn w10_completion_uses_only_child_scope_command_context_for_scoped_keys() {
     let child_none = rig_root.fork();
     child_none.register_service(Arc::new(w10_context(None))).unwrap();
     let none_sources = w10_block_on(command.input_sources_for_input(&child_none, &context));
-    assert!(!none_sources.iter().flat_map(|s| &s.candidates).any(|c| c.value.contains("key_")));
+    assert!(!none_sources.iter().flat_map(|s| &s.candidates).any(|c| c.value.contains("key_a")));
     let after_none = editor.state.lock().unwrap().complete_scoped.len();
     assert_eq!(after_none, 1, "unbound child makes zero complete_path_scoped calls");
 
-    // Raw root-map key slot also resolves configured keys only under the child session identity.
+    // Raw root-map key slot resolves workspace keys under child session identity, and falls back
+    // to global complete_path when unbound without touching workspace scope.
     let raw_ctx = rcode_protocol::CommandInputContext {
         preceding: vec!["set".to_string(), "wmap".to_string()],
         active: Some("k".to_string()),
@@ -980,12 +982,12 @@ fn w10_completion_uses_only_child_scope_command_context_for_scoped_keys() {
     let raw_sources = w10_block_on(command.raw_syntax_sources_for_input(&child_raw, &raw_ctx));
     assert_eq!(raw_sources[0].entries[0].configured_keys, vec!["key_a".to_string()]);
     let raw_root_sources = w10_block_on(command.raw_syntax_sources_for_input(&rig_root, &raw_ctx));
-    assert!(raw_root_sources[0].entries[0].configured_keys.is_empty());
+    assert!(!raw_root_sources[0].entries[0].configured_keys.iter().any(|k| k == "key_a"));
     let state = editor.state.lock().unwrap();
     assert_eq!(state.complete_scoped.len(), 2);
     assert!(state.complete_scoped.iter().all(|(_, scope)| matches!(
         scope,
         ConfigScope::Workspace { canonical_cwd } if canonical_cwd == &cwd_a
     )));
-    assert!(state.complete_global.is_empty());
+    assert_eq!(state.complete_global.len(), 3);
 }

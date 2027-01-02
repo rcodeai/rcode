@@ -27,11 +27,20 @@ use std::time::Duration;
 const COMMAND_NAME: &str = "/mcp";
 const SERVER_CANDIDATE_KEY: &str = "mcp.servers";
 
-/// Completion runs synchronously without `CommandContext`; only a session-bound scope with a
-/// verified live session of the same exact directory may contribute project `ws-` candidates.
+/// Completion resolves the target workspace directory from the completion child Scope's trusted
+/// `CommandContext` (`PROTO-API-08`, `MCP-API-06`), falling back to inherited `SESSION_META`
+/// when called directly on a session Scope.
 fn completion_session_cwd(scope: &Scope) -> Option<PathBuf> {
-    let meta: SessionMeta = scope.get_inherited(&keys::SESSION_META).ok().flatten()?;
     let controller = scope.service::<dyn SessionController>()?;
+    if let Some(session_id) = scope
+        .service::<CommandContext>()
+        .and_then(|ctx| ctx.session_id.clone())
+    {
+        return controller
+            .live_status_paths(&session_id)
+            .and_then(|paths| paths.directory);
+    }
+    let meta: SessionMeta = scope.get_inherited(&keys::SESSION_META).ok().flatten()?;
     let paths = controller.live_status_paths(&meta.session_id)?;
     if paths.directory != meta.directory {
         return None;
@@ -1392,5 +1401,29 @@ mod tests {
             .unwrap();
         assert!(after_release.is_error);
         assert!(!namespace.contains(&enable_namespace(), "shared").await.unwrap());
+    }
+
+    #[test]
+    fn completion_sources_resolve_workspace_servers_from_command_context() {
+        let h = harness();
+        let cwd = PathBuf::from("/tmp/w08-cmd-ctx-comp");
+        let _ = h.sessions.add("live-ctx", Some(cwd.clone()));
+
+        // Ephemeral child Scope with CommandContext only (no SESSION_META), matching PROTO-API-08.
+        let completion_scope = h.scope.fork();
+        completion_scope
+            .register_service::<CommandContext>(std::sync::Arc::new(CommandContext {
+                session_id: Some(SessionId::new("live-ctx")),
+                extra: Default::default(),
+            }))
+            .unwrap();
+        assert_eq!(completion_session_cwd(&completion_scope), Some(cwd));
+        let sources = h.command.completion_sources(&completion_scope);
+        let values: Vec<&str> = sources[0]
+            .candidates
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert!(values.contains(&"srv"), "{values:?}");
     }
 }

@@ -3,6 +3,7 @@ use rcode_config_contract::{
     ApplyTiming, ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
     FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FieldScope, GuideSource, InputSyntax,
+    ValueCompletion,
     InputDeclaration, IntegerSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration,
     OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
@@ -238,16 +239,15 @@ const DEFAULT_READ_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
 });
 const FILE_OPERATIONS: &[&str] = &["read", "write", "edit"];
 const ACTIONS: &[&str] = &["allow", "deny", "ask"];
-const SELECTOR: InputSyntax = InputSyntax::ConstrainedString("nonempty case-sensitive selector; * matches zero or more characters");
 const EDIT_RULES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     items: InputSyntax::Object(&ObjectSyntax {
         fields: &[
             ObjectFieldSyntax { name: "mode", required: true, syntax: InputSyntax::Enum(EDIT_MODE_SYNTAX) },
             ObjectFieldSyntax { name: "agent", required: false, syntax: InputSyntax::Enum(&["main", "subagent"]) },
-            ObjectFieldSyntax { name: "role", required: false, syntax: SELECTOR },
-            ObjectFieldSyntax { name: "provider", required: false, syntax: SELECTOR },
-            ObjectFieldSyntax { name: "model", required: false, syntax: SELECTOR },
-            ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::ConstrainedString("nonempty canonical thinking token or wildcard selector; default denotes no explicit level") },
+            ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::SuggestedString { rule: "nonempty case-sensitive selector; * matches zero or more characters", completion: ValueCompletion::Roles } },
+            ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::SuggestedString { rule: "nonempty case-sensitive selector; * matches zero or more characters", completion: ValueCompletion::Providers } },
+            ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::SuggestedString { rule: "nonempty case-sensitive selector; * matches zero or more characters", completion: ValueCompletion::Models } },
+            ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::SuggestedString { rule: "nonempty canonical thinking token or wildcard selector; default denotes no explicit level", completion: ValueCompletion::ThinkingLevels } },
         ],
         unknown_fields: UnknownFields::Reject,
         rule: Some("first conjunctive match wins; missing attributes do not match selectors"),
@@ -1016,7 +1016,10 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         WORKSPACE_ROOT_PRESENTATION,
         "set the workspace boundary for file and command access",
         Some(WORKSPACE_ROOT_GUIDE),
-        Some(InputSyntax::ConstrainedString("nonempty path without NUL; leading ~ expands using the configured home")),
+        Some(InputSyntax::SuggestedString {
+            rule: "nonempty path without NUL; leading ~ expands using the configured home",
+            completion: ValueCompletion::DirectoryPaths,
+        }),
         WORKSPACE_ROOT_FIELD,
         WORKSPACE_ROOT_DEFAULT,
         WORKSPACE_ROOT_FINAL,
@@ -2556,7 +2559,10 @@ mod tests {
         };
         assert!(matches!(
             syntax("tool_runtime.workspace_root"),
-            Some(InputSyntax::ConstrainedString(_))
+            Some(InputSyntax::SuggestedString {
+                completion: ValueCompletion::DirectoryPaths,
+                ..
+            })
         ));
         for name in [
             "tool_runtime.enable_builtin_fs",

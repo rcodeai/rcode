@@ -11,6 +11,7 @@ use rcode_config_contract::{
     ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey,
     ArraySyntax, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax,
     GuideSource, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax,
+    ValueCompletion,
     MemberSelection,
     FieldScope, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration,
     PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
@@ -437,9 +438,10 @@ define_field!(
 );
 
 // Static input hints describe AGT-API-02 validation without changing it.
-const MODEL_TARGET: InputSyntax = InputSyntax::ConstrainedString(
-    "Use a complete provider/model:level model target or @preset.",
-);
+const MODEL_TARGET: InputSyntax = InputSyntax::SuggestedString {
+    rule: "Use a complete provider/model:level model target or @preset.",
+    completion: ValueCompletion::ModelSpecs,
+};
 const MODEL_TARGETS: InputSyntax = InputSyntax::Array(&ArraySyntax {
     items: MODEL_TARGET, min_items: None, max_items: None, unique: false, rule: None,
 });
@@ -449,10 +451,13 @@ const PRESET_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
         rule: Some("Use lowercase ASCII letters, digits, underscore, or hyphen."),
     },
     value: InputSyntax::Array(&ArraySyntax {
-        items: InputSyntax::ConstrainedString("Use a complete physical provider/model:level target."),
+        items: InputSyntax::SuggestedString {
+            rule: "Use a complete physical provider/model:level target.",
+            completion: ValueCompletion::ModelSpecs,
+        },
         min_items: Some(1), max_items: None, unique: false, rule: None,
     }),
-    key_completion: MapKeyCompletion::None,
+    key_completion: MapKeyCompletion::ConfiguredIds,
     rule: None,
 });
 const PRESET_MEMBER_SCHEMA: MemberSelection =
@@ -488,7 +493,17 @@ const ROLE_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
             ObjectFieldSyntax { name: "model", required: false, syntax: MODEL_TARGET },
             ObjectFieldSyntax { name: "fallback_models", required: false, syntax: MODEL_TARGETS },
             ObjectFieldSyntax { name: "system_prompt", required: false, syntax: InputSyntax::String },
-            ObjectFieldSyntax { name: "allowed_tools", required: false, syntax: InputSyntax::StringArray },
+            ObjectFieldSyntax {
+                name: "allowed_tools",
+                required: false,
+                syntax: InputSyntax::Array(&ArraySyntax {
+                    items: PROMPT_TOOL_SYNTAX,
+                    min_items: None,
+                    max_items: None,
+                    unique: false,
+                    rule: None,
+                }),
+            },
             ObjectFieldSyntax { name: "max_iterations", required: false, syntax: U32_POSITIVE },
             ObjectFieldSyntax { name: "temperature", required: false, syntax: TEMPERATURE },
             ObjectFieldSyntax { name: "max_tokens", required: false, syntax: U32_NONNEGATIVE },
@@ -496,7 +511,7 @@ const ROLE_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
         unknown_fields: UnknownFields::Reject,
         rule: None,
     }),
-    key_completion: MapKeyCompletion::None,
+    key_completion: MapKeyCompletion::ConfiguredIds,
     rule: None,
 });
 
@@ -528,8 +543,10 @@ const PROMPT_KIND_SYNTAX: InputSyntax = InputSyntax::ConstrainedString(
 const PROMPT_TEXT_SYNTAX: InputSyntax = InputSyntax::ConstrainedString(
     "Use nonblank UTF-8 prompt text without hidden anti-user secrecy instructions.",
 );
-const PROMPT_TOOL_SYNTAX: InputSyntax =
-    InputSyntax::ConstrainedString("Use a nonblank tool name.");
+const PROMPT_TOOL_SYNTAX: InputSyntax = InputSyntax::SuggestedString {
+    rule: "Use a nonblank tool name.",
+    completion: ValueCompletion::Tools,
+};
 const PROMPT_ORDER_SYNTAX: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
     min: Some(i32::MIN as i64),
     max: Some(i32::MAX as i64),
@@ -551,15 +568,43 @@ const PROMPT_ENABLED_IF_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
 });
 
 static PROMPT_CONDITION_LEAF_SYNTAX_FIELDS: [ObjectFieldSyntax; 7] = [
-    ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "role",
+        required: false,
+        syntax: InputSyntax::SuggestedString {
+            rule: "Use a configured role name.",
+            completion: ValueCompletion::Roles,
+        },
+    },
     ObjectFieldSyntax {
         name: "agent_kind",
         required: false,
         syntax: InputSyntax::Enum(&["main", "subagent"]),
     },
-    ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::String },
-    ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::String },
-    ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "provider",
+        required: false,
+        syntax: InputSyntax::SuggestedString {
+            rule: "Use a configured provider name.",
+            completion: ValueCompletion::Providers,
+        },
+    },
+    ObjectFieldSyntax {
+        name: "model",
+        required: false,
+        syntax: InputSyntax::SuggestedString {
+            rule: "Use a model name.",
+            completion: ValueCompletion::Models,
+        },
+    },
+    ObjectFieldSyntax {
+        name: "thinking_level",
+        required: false,
+        syntax: InputSyntax::SuggestedString {
+            rule: "Use a thinking level token.",
+            completion: ValueCompletion::ThinkingLevels,
+        },
+    },
     ObjectFieldSyntax { name: "tool_enabled", required: false, syntax: PROMPT_TOOL_SYNTAX },
     ObjectFieldSyntax { name: "has_directory", required: false, syntax: InputSyntax::Bool },
 ];
@@ -2023,9 +2068,9 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, enable_model_info, guide: ENABLE_MODEL_INFO_GUIDE, InputSyntax::Bool);
     register_presentation!(owner, enable_session_context, guide: ENABLE_SESSION_CONTEXT_GUIDE, InputSyntax::Bool);
     register_presentation!(owner, enable_context_trace, guide: ENABLE_CONTEXT_TRACE_GUIDE, InputSyntax::Bool);
-    register_presentation!(owner, default_provider, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use a nonempty provider name without whitespace or slash."));
-    register_presentation!(owner, default_model, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level."));
-    register_presentation!(owner, default_thinking_level, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
+    register_presentation!(owner, default_provider, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::SuggestedString { rule: "Use a nonempty provider name without whitespace or slash.", completion: ValueCompletion::Providers });
+    register_presentation!(owner, default_model, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::SuggestedString { rule: "Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level.", completion: ValueCompletion::Models });
+    register_presentation!(owner, default_thinking_level, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::SuggestedString { rule: "Use default, auto, none, or a thinking level token without whitespace, colon, or comma.", completion: ValueCompletion::ThinkingLevels });
     register_presentation!(owner, fallback_models, guide: FALLBACK_MODELS_GUIDE, MODEL_TARGETS);
     register_presentation!(owner, model_presets, guide: MODEL_PRESETS_GUIDE, member_schema: PRESET_MEMBER_SCHEMA, PRESET_SYNTAX);
     register_presentation!(owner, roles, guide: ROLES_GUIDE, sources: &[GuideSource::ToolNames], member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
@@ -3019,7 +3064,7 @@ mod tests {
         };
         assert!(map.key.non_empty);
         assert!(map.key.rule.is_some());
-        assert_eq!(map.key_completion, rcode_config_contract::MapKeyCompletion::None);
+        assert_eq!(map.key_completion, rcode_config_contract::MapKeyCompletion::ConfiguredIds);
         let rcode_config_contract::InputSyntax::Object(object) = map.value else {
             panic!("role must be an object");
         };
@@ -3029,15 +3074,21 @@ mod tests {
         assert!(field("description").required);
         assert!(matches!(field("description").syntax, rcode_config_contract::InputSyntax::ConstrainedString(_)));
         assert!(matches!(field("scope").syntax, rcode_config_contract::InputSyntax::Enum(&["main", "subagent", "all"])));
-        assert!(matches!(field("model").syntax, rcode_config_contract::InputSyntax::ConstrainedString(_)));
+        assert!(matches!(field("model").syntax, rcode_config_contract::InputSyntax::SuggestedString { completion: rcode_config_contract::ValueCompletion::ModelSpecs, .. }));
         assert!(matches!(field("fallback_models").syntax, rcode_config_contract::InputSyntax::Array(_)));
         assert!(matches!(field("system_prompt").syntax, rcode_config_contract::InputSyntax::String));
-        assert!(matches!(field("allowed_tools").syntax, rcode_config_contract::InputSyntax::StringArray));
+        assert!(matches!(field("allowed_tools").syntax, rcode_config_contract::InputSyntax::Array(_)));
         assert!(matches!(field("max_iterations").syntax, rcode_config_contract::InputSyntax::Integer(value) if value.min == Some(1)));
         assert!(matches!(field("temperature").syntax, rcode_config_contract::InputSyntax::Float(value) if value.finite));
         assert!(matches!(field("max_tokens").syntax, rcode_config_contract::InputSyntax::Integer(value) if value.min == Some(0)));
         assert!(object.fields.iter().filter(|field| field.name != "description").all(|field| !field.required));
-        assert!(metadata.iter().all(|item| !matches!(item.syntax(), Some(rcode_config_contract::InputSyntax::Map(map)) if map.key_completion != rcode_config_contract::MapKeyCompletion::None)));
+        assert!(metadata.iter().all(|item| match item.syntax() {
+            Some(rcode_config_contract::InputSyntax::Map(map)) => {
+                matches!(item.key().name(), "agent_runtime.roles" | "agent_runtime.model_presets")
+                    && map.key_completion == rcode_config_contract::MapKeyCompletion::ConfiguredIds
+            }
+            _ => true,
+        }));
     }
 
     #[test]
@@ -4046,10 +4097,13 @@ mod tests {
             .fields
             .iter()
             .all(|field| !matches!(field.name, "all" | "any" | "not")));
-        assert!(metadata.iter().all(|item| !matches!(
-            item.syntax(),
-            Some(InputSyntax::Map(map)) if map.key_completion != MapKeyCompletion::None
-        )));
+        assert!(metadata.iter().all(|item| match item.syntax() {
+            Some(InputSyntax::Map(map)) => {
+                matches!(item.key().name(), "agent_runtime.roles" | "agent_runtime.model_presets")
+                    && map.key_completion == MapKeyCompletion::ConfiguredIds
+            }
+            _ => true,
+        }));
         for (name, field) in [
             ("agent_runtime.system_prompts", "system_prompts"),
             ("agent_runtime.time_context", "time_context"),

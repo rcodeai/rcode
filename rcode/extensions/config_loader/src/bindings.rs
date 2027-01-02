@@ -6,6 +6,7 @@ use rcode_config_contract::{
     ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy,
     FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
     InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
+    ValueCompletion,
     PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
     PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
 };
@@ -266,7 +267,10 @@ pub(super) fn register(
             [PATH_DEFAULT.id(), PATH_VALUE.id()],
             [PATH_FIELD],
         )
-        .with_syntax(InputSyntax::ConstrainedString("nonempty file path; expands home; no trailing separator or final . or .."))
+        .with_syntax(InputSyntax::SuggestedString {
+            rule: "nonempty file path; expands home; no trailing separator or final . or ..",
+            completion: ValueCompletion::FilePaths,
+        })
         .with_guide(PATH_GUIDE),
     )?;
     owner.register_presentation(

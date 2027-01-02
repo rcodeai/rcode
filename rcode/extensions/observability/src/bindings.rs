@@ -10,6 +10,7 @@ use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload, Disclosure,
     DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey,
     FieldNull, FieldPath, InputDeclaration, InputSyntax, OwnerDeclaration, OwnerEvaluation,
+    ValueCompletion,
     OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
     SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
@@ -337,7 +338,10 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             LOG_FILE_PRESENTATION,
             "write diagnostic logs to a file",
-            InputSyntax::ConstrainedString("file path; expands home; no trailing separator or final . or .."),
+            InputSyntax::SuggestedString {
+                rule: "file path; expands home; no trailing separator or final . or ..",
+                completion: ValueCompletion::FilePaths,
+            },
             LOG_FILE.id(),
             DEFAULT_LOG_FILE.id(),
             LOG_FILE_FIELD,

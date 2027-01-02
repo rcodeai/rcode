@@ -7,6 +7,7 @@ use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
     FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, InputSyntax,
+    ValueCompletion,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
     RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
@@ -142,7 +143,10 @@ impl OwnerBindings {
                 [DATA_DIR_VALUE.id(), DATA_DIR_DEFAULT.id()],
                 [DATA_DIR_FIELD],
             )
-            .with_syntax(InputSyntax::ConstrainedString("directory path; expands home"))
+            .with_syntax(InputSyntax::SuggestedString {
+                rule: "directory path; expands home",
+                completion: ValueCompletion::DirectoryPaths,
+            })
             .with_guide(DATA_DIR_GUIDE),
         )?;
         registration.register_presentation(

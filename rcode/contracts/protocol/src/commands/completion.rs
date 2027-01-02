@@ -1,11 +1,12 @@
 use super::lexer::{encode_word, next_word, raw_initial_slash_start, Word, WordMode};
 use super::parser::{self, validate_spec};
 use super::{
-    compact_branch_label_syntax, compact_hint_syntax, compact_usage_syntax,
+    compact_branch_label_syntax, compact_hint_syntax, compact_usage_syntax, safe_display_text,
     CommandArgCardinality, CommandArgKind, CommandAlternative, CommandCandidateSource,
-    CommandCompletionContext, CommandOptionArity, CommandRawSyntaxSource, CommandSpec,
-    CommandSyntax, CommandSyntaxRole, CommandSyntaxSpan, CompletionCandidate, CompletionResult,
-    ModelCatalogCompletionCandidates, RawSyntax, SegmentedCandidate, SegmentedSource,
+    CommandCandidateValue, CommandCompletionContext, CommandOptionArity, CommandRawSyntaxSource,
+    CommandSpec, CommandSyntax, CommandSyntaxRole, CommandSyntaxSpan, CompletionCandidate,
+    CompletionResult, ModelCatalogCompletionCandidates, RawSyntax, SegmentedCandidate,
+    SegmentedSource,
 };
 use std::borrow::Cow;
 use std::ops::Range;
@@ -1105,6 +1106,41 @@ fn push_quoted_enum_suggestions(
     }
 }
 
+fn push_quoted_dynamic_suggestions(
+    values: &[CommandCandidateValue],
+    prefix: &str,
+    out: &mut Vec<RawSuggestion>,
+) {
+    for candidate in values {
+        if !candidate.value.starts_with(prefix) || !raw_choice_display_safe(&candidate.value) {
+            continue;
+        }
+        let Some(quoted) = quote_toml_choice(&candidate.value) else {
+            continue;
+        };
+        let cursor_offset = candidate
+            .value
+            .ends_with('/')
+            .then(|| quoted.len().saturating_sub(1));
+        let label = if candidate.label.trim().is_empty() {
+            quoted.clone()
+        } else {
+            safe_display_text(&candidate.label).into_owned()
+        };
+        let description = if candidate.description.trim().is_empty() {
+            "Suggested value".to_string()
+        } else {
+            safe_display_text(&candidate.description).into_owned()
+        };
+        out.push(RawSuggestion {
+            insert_text: quoted,
+            label,
+            description,
+            cursor_offset,
+        });
+    }
+}
+
 
 fn raw_atom_suggestions(
     text: &str,
@@ -1121,6 +1157,9 @@ fn raw_atom_suggestions(
             match syntax {
                 RawSyntax::Bool => push_bool_suggestions(prefix, out),
                 RawSyntax::Enum(choices) => push_quoted_enum_suggestions(choices, prefix, out),
+                RawSyntax::DynamicString { values, .. } => {
+                    push_quoted_dynamic_suggestions(&values, prefix, out)
+                }
                 RawSyntax::String => {}
                 _ => {}
             }
@@ -1189,6 +1228,68 @@ fn raw_atom_suggestions(
                         });
                     }
                     if out.is_empty() {
+                        return None;
+                    }
+                    Some(inner_start..inner_end)
+                }
+                RawSyntax::DynamicString { values, .. } => {
+                    let prefix = if quote == '"' {
+                        decode_toml_basic_prefix(raw_prefix)?
+                    } else {
+                        raw_prefix.to_string()
+                    };
+                    for candidate in &values {
+                        if !candidate.value.starts_with(&prefix)
+                            || !raw_choice_display_safe(&candidate.value)
+                        {
+                            continue;
+                        }
+                        let content = if quote == '"' {
+                            encode_toml_basic_string_content(&candidate.value)
+                        } else {
+                            encode_toml_single_quoted_content(&candidate.value)
+                        };
+                        let Some(content) = content else {
+                            continue;
+                        };
+                        let Some(fallback_label) = quote_toml_choice(&candidate.value) else {
+                            continue;
+                        };
+                        let label = if candidate.label.trim().is_empty() {
+                            fallback_label
+                        } else {
+                            safe_display_text(&candidate.label).into_owned()
+                        };
+                        let description = if candidate.description.trim().is_empty() {
+                            "Suggested value".to_string()
+                        } else {
+                            safe_display_text(&candidate.description).into_owned()
+                        };
+                        let (insert_text, cursor_offset) = if closed {
+                            let offset = candidate.value.ends_with('/').then_some(content.len());
+                            (content, offset)
+                        } else {
+                            let offset = candidate.value.ends_with('/').then_some(content.len());
+                            (format!("{content}{quote}"), offset)
+                        };
+                        out.push(RawSuggestion {
+                            insert_text,
+                            label,
+                            description,
+                            cursor_offset,
+                        });
+                    }
+                    if out.is_empty() {
+                        if !closed && inner_start == inner_end {
+                            let insert_text = format!("{quote}{quote}");
+                            out.push(RawSuggestion {
+                                insert_text: insert_text.clone(),
+                                label: insert_text,
+                                description: "Quoted string value".to_string(),
+                                cursor_offset: Some(quote.len_utf8()),
+                            });
+                            return Some(token.start..token.end);
+                        }
                         return None;
                     }
                     Some(inner_start..inner_end)

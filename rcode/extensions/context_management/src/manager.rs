@@ -26,6 +26,10 @@ pub(crate) async fn status_for(execution: &dyn ContextExecution, agent: &AgentId
 
 #[async_trait::async_trait]
 impl ContextManager for Manager {
+    fn available_strategies(&self) -> Vec<String> {
+        crate::planner::strategy_names()
+    }
+
     fn normalize_images(&self, images: &[ImageInput]) -> CoreResult<Vec<ImageAttachment>> {
         images::normalize_images(images)
     }

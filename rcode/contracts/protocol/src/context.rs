@@ -181,6 +181,10 @@ pub trait ContextRuntime: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait ContextManager: Send + Sync {
+    /// Registered compaction strategy names available in this manager.
+    fn available_strategies(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn normalize_images(&self, images: &[ImageInput]) -> CoreResult<Vec<ImageAttachment>>;
     async fn status(&self, execution: &dyn ContextExecution) -> CoreResult<ContextStatus>;
     async fn before_dispatch(&self, execution: &dyn ContextExecution, request: &LlmRequest, target: &ModelSpec, effective_window: Option<u64>) -> CoreResult<ContextProjection>;

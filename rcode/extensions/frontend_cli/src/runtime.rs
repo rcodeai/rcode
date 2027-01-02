@@ -1471,7 +1471,7 @@ impl Ui {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = wake_tx.try_send(());
         });
-        let candidates = scope
+        let mut candidates = scope
             .service::<rcode_protocol::ProviderRegistry>()
             .map(|registry| {
                 registry.watch_model_catalog(&wake);
@@ -1480,6 +1480,10 @@ impl Ui {
                 )
             })
             .unwrap_or_default();
+        if let Some(controller) = scope.service::<dyn SessionController>() {
+            let presets = controller.available_model_presets();
+            rcode_protocol::append_model_preset_candidates(&mut candidates, &presets);
+        }
         (Arc::new(candidates), wake, wake_rx)
     }
 
@@ -1507,10 +1511,14 @@ impl Ui {
                     return;
                 }
             }
-            let candidates = snapshot
+            let mut candidates = snapshot
                 .as_ref()
                 .map(rcode_protocol::model_catalog_completion_candidates)
                 .unwrap_or_default();
+            if let Some(controller) = self.scope.service::<dyn SessionController>() {
+                let presets = controller.available_model_presets();
+                rcode_protocol::append_model_preset_candidates(&mut candidates, &presets);
+            }
             self.model_catalog = Arc::new(candidates);
         }
         #[cfg(not(feature = "tui"))]
@@ -3172,7 +3180,7 @@ impl Ui {
         self.refresh_command_view()?;
         if self
             .command_view
-            .registered_caller_for_input(input)
+            .registered_command_for_input(input)
             .is_some()
         {
             let completion_scope = self.scope.fork();
@@ -3192,6 +3200,7 @@ impl Ui {
     }
 
     async fn refresh_completion_after_reload(&mut self) -> CoreResult<()> {
+        self.refresh_model_catalog_projection(None);
         if let Some((input, cursor)) = self.surface.completion_draft() {
             self.update_completion_inputs(&input, cursor).await
         } else {
@@ -3819,7 +3828,7 @@ impl Ui {
             config: &state.config,
             command_specs: self.command_view.specs(),
             #[cfg(feature = "tui")]
-            registered_caller_spellings: self.command_view.registered_caller_spellings(),
+            registered_caller_spellings: self.command_view.completion_refresh_spellings(),
             #[cfg(feature = "tui")]
             model_catalog: Arc::clone(&self.model_catalog),
             #[cfg(feature = "tui")]
@@ -3985,7 +3994,7 @@ impl Ui {
             config: &state.config,
             command_specs: self.command_view.specs(),
             #[cfg(feature = "tui")]
-            registered_caller_spellings: self.command_view.registered_caller_spellings(),
+            registered_caller_spellings: self.command_view.completion_refresh_spellings(),
             #[cfg(feature = "tui")]
             model_catalog: Arc::clone(&self.model_catalog),
             #[cfg(feature = "tui")]
@@ -4082,10 +4091,7 @@ impl Ui {
             .find(|target| target.session_id == session_id && target.agent_id == root_agent);
         let pending_users: Vec<PendingInjection> = match root_target {
             Some(target) => match controller.list_injections(target).await {
-                Ok(entries) => entries
-                    .into_iter()
-                    .filter(|entry| entry.role == InjectionRole::User)
-                    .collect::<Vec<_>>(),
+                Ok(entries) => entries,
                 Err(error) => {
                     tracing::debug!(
                         error = %error.diagnostic(),

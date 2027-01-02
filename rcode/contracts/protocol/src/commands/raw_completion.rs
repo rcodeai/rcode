@@ -119,6 +119,13 @@ fn empty(syntax: &RawSyntax, out: &mut Vec<RawSuggestion>) {
     match syntax {
         RawSyntax::Bool => push_bool_suggestions("", out),
         RawSyntax::String | RawSyntax::ConstrainedString(_) => push_string_pair_suggestions(out),
+        RawSyntax::DynamicString { values, .. } => {
+            if values.is_empty() {
+                push_string_pair_suggestions(out);
+            } else {
+                push_quoted_dynamic_suggestions(values, "", out);
+            }
+        }
         RawSyntax::Enum(c) => push_quoted_enum_suggestions(c, "", out),
         RawSyntax::BoolArray | RawSyntax::StringArray | RawSyntax::EnumArray(_) | RawSyntax::Array(_) => pair("[]", "Empty array", out),
         RawSyntax::Object(_) | RawSyntax::Map(_) => pair("{}", "Empty inline table", out),
@@ -424,5 +431,67 @@ mod key_regressions {
         let input = "[\"{a=1,b=2}\", ]";
         let cursor = input.find(']').unwrap();
         assert!(complete(input, cursor, 0, &RawSyntax::StringArray, &[]).is_some());
+    }
+
+    // Spec: PROTO-API-08
+    #[test]
+    fn dynamic_string_completes_empty_bare_and_quoted_values_and_keeps_dir_cursor_inside() {
+        let syntax = RawSyntax::DynamicString {
+            rule: "model or dir",
+            values: vec![
+                CommandCandidateValue {
+                    value: "gpt-5".into(),
+                    label: "GPT-5".into(),
+                    description: "Provider: openai".into(),
+                },
+                CommandCandidateValue {
+                    value: "src/".into(),
+                    label: "src/".into(),
+                    description: "Directory".into(),
+                },
+            ],
+        };
+        let (_, empty_candidates) = complete("", 0, 0, &syntax, &[]).unwrap();
+        assert_eq!(empty_candidates.len(), 2);
+        assert_eq!(empty_candidates[0].insert_text, "\"gpt-5\"");
+        assert_eq!(empty_candidates[0].cursor_offset, None);
+        assert_eq!(empty_candidates[1].insert_text, "\"src/\"");
+        assert_eq!(empty_candidates[1].cursor_offset, Some(5));
+
+        let input = "\"gp";
+        let (range, quoted) = complete(input, input.len(), 0, &syntax, &[]).unwrap();
+        assert_eq!(&input[range], "gp");
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].insert_text, "gpt-5\"");
+        assert_eq!(quoted[0].label, "GPT-5");
+        assert_eq!(quoted[0].description, "Provider: openai");
+
+        let dir_input = "\"sr";
+        let (_, dir_quoted) = complete(dir_input, dir_input.len(), 0, &syntax, &[]).unwrap();
+        assert_eq!(dir_quoted[0].insert_text, "src/\"");
+        assert_eq!(dir_quoted[0].cursor_offset, Some(4));
+
+        let empty_syntax = RawSyntax::DynamicString {
+            rule: "none",
+            values: Vec::new(),
+        };
+        let (_, fallback) = complete("", 0, 0, &empty_syntax, &[]).unwrap();
+        assert_eq!(fallback[0].insert_text, "\"\"");
+        assert_eq!(fallback[0].cursor_offset, Some(1));
+    }
+
+    // Spec: PROTO-API-08, CMD-API-01
+    #[test]
+    fn append_model_preset_candidates_populates_specs_and_csv() {
+        let mut catalog = ModelCatalogCompletionCandidates::default();
+        crate::append_model_preset_candidates(
+            &mut catalog,
+            &[("fast".into(), "openai/gpt-5:low".into())],
+        );
+        assert_eq!(catalog.specs.len(), 1);
+        assert_eq!(catalog.specs[0].value, "@fast");
+        assert_eq!(catalog.specs[0].label, "@fast");
+        assert!(catalog.specs[0].description.contains("openai/gpt-5:low"));
+        assert_eq!(catalog.specs_csv, catalog.specs);
     }
 }

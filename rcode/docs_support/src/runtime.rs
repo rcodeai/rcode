@@ -600,7 +600,11 @@ fn format_syntax(syntax: Option<InputSyntax>) -> (Option<String>, Vec<String>) {
     let (label, values) = match syntax {
         None => return (None, Vec::new()),
         Some(InputSyntax::Bool) => ("bool", &[][..]),
-        Some(InputSyntax::String | InputSyntax::ConstrainedString(_)) => ("string", &[][..]),
+        Some(
+            InputSyntax::String
+            | InputSyntax::ConstrainedString(_)
+            | InputSyntax::SuggestedString { .. },
+        ) => ("string", &[][..]),
         Some(InputSyntax::Enum(values)) => ("enum", values),
         Some(InputSyntax::BoolArray) => ("bool[]", &[][..]),
         Some(InputSyntax::StringArray) => ("string[]", &[][..]),
@@ -625,6 +629,11 @@ fn syntax_json(syntax: InputSyntax) -> serde_json::Value {
         InputSyntax::StringArray => json!({"kind": "string_array"}),
         InputSyntax::EnumArray(values) => json!({"kind": "enum_array", "values": values}),
         InputSyntax::ConstrainedString(rule) => json!({"kind": "constrained_string", "rule": rule}),
+        InputSyntax::SuggestedString { rule, completion } => json!({
+            "kind": "suggested_string",
+            "rule": rule,
+            "completion": completion.as_str(),
+        }),
         InputSyntax::Integer(node) => json!({
             "kind": "integer", "min": node.min, "max": node.max, "rule": node.rule
         }),

@@ -1,7 +1,7 @@
 //! Owner-local configuration metadata and presentation (BAL-API-01).
 use std::sync::Arc;
 use rcode_config_contract::{ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, MemberScalar, MemberSelection, MemberValue, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
-use rcode_config_contract::{ArraySyntax, FloatSyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
+use rcode_config_contract::{ArraySyntax, FloatSyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, ValueCompletion};
 use rcode_core::{ConfigResolutionContext, CoreResult, CountResolver, HookOutcome, Scope};
 use crate::config::{self, Config};
 
@@ -80,10 +80,16 @@ limit = "example-limit-*"
 remaining_ratio_below = 0.1
 ```
 "#;
-const PATTERN: InputSyntax = InputSyntax::ConstrainedString("nonempty pattern without control characters");
+const PATTERN: InputSyntax = InputSyntax::SuggestedString {
+    rule: "nonempty pattern without control characters",
+    completion: ValueCompletion::PhysicalProviders,
+};
 const MAPPINGS: InputSyntax = InputSyntax::Map(&MapSyntax {
     key: MapKeySyntax { non_empty: true, rule: Some("member pattern without control characters") },
-    value: InputSyntax::ConstrainedString("nonempty physical model name without control characters"),
+    value: InputSyntax::SuggestedString {
+        rule: "nonempty physical model name without control characters",
+        completion: ValueCompletion::Models,
+    },
     key_completion: MapKeyCompletion::None, rule: Some("at least one member mapping is required"),
 });
 const GROUP_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {

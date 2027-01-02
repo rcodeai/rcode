@@ -6,6 +6,7 @@ use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure,
     DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull,
     FieldPath, FieldScope, GuideSource, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion,
+    ValueCompletion,
     MapKeySyntax, MapSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax,
     ObjectSyntax, OneOfSyntax, ArraySyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
     PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
@@ -68,9 +69,10 @@ static MAX_CHARS_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
 });
 
 static TRUSTED_ROOTS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
-    items: InputSyntax::ConstrainedString(
-        "directory path; leading ~ expands to home, relative paths resolve against DataRoot",
-    ),
+    items: InputSyntax::SuggestedString {
+        rule: "directory path; leading ~ expands to home, relative paths resolve against DataRoot",
+        completion: ValueCompletion::DirectoryPaths,
+    },
     min_items: None,
     max_items: None,
     unique: false,
@@ -86,7 +88,10 @@ static TAGS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
 };
 
 static ALLOWED_TOOLS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
-    items: InputSyntax::ConstrainedString("nonempty display-safe advisory tool name"),
+    items: InputSyntax::SuggestedString {
+        rule: "nonempty display-safe advisory tool name",
+        completion: ValueCompletion::Tools,
+    },
     min_items: None,
     max_items: None,
     unique: false,
@@ -112,9 +117,10 @@ static ITEM_FIELDS: &[ObjectFieldSyntax] = &[
     ObjectFieldSyntax {
         name: "resources_dir",
         required: false,
-        syntax: InputSyntax::ConstrainedString(
-            "directory path; leading ~ expands to home, relative paths resolve against DataRoot",
-        ),
+        syntax: InputSyntax::SuggestedString {
+            rule: "directory path; leading ~ expands to home, relative paths resolve against DataRoot",
+            completion: ValueCompletion::DirectoryPaths,
+        },
     },
     ObjectFieldSyntax {
         name: "enabled",
@@ -177,7 +183,7 @@ static ITEMS_MAP_SYNTAX: MapSyntax = MapSyntax {
         rule: Some("lowercase skill identifier matching [a-z0-9][a-z0-9_-]* of length 1 to 64"),
     },
     value: InputSyntax::Object(&ITEM_OBJECT_SYNTAX),
-    key_completion: MapKeyCompletion::None,
+    key_completion: MapKeyCompletion::ConfiguredIds,
     rule: Some("configured skill items keyed by skill identifier"),
 };
 

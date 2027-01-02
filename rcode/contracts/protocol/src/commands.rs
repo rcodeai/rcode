@@ -1380,6 +1380,10 @@ pub enum RawSyntax {
     Bool,
     String,
     ConstrainedString(&'static str),
+    DynamicString {
+        rule: &'static str,
+        values: Vec<CommandCandidateValue>,
+    },
     Enum(&'static [&'static str]),
     BoolArray,
     StringArray,
@@ -1813,6 +1817,38 @@ pub fn model_catalog_completion_candidates(
     }
     candidates.specs_csv = candidates.specs.clone();
     candidates
+}
+
+/// Appends display-safe `@<preset>` candidates into both `specs` and `specs_csv`.
+///
+/// Spec: PROTO-API-08, CMD-API-01
+pub fn append_model_preset_candidates(
+    catalog: &mut ModelCatalogCompletionCandidates,
+    presets: &[(String, String)],
+) {
+    for (name, summary) in presets {
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            continue;
+        }
+        let value = format!("@{name}");
+        if catalog.specs.iter().any(|existing| existing.value == value) {
+            continue;
+        }
+        let label = format!("@{}", safe_display_text(name));
+        let description = if summary.trim().is_empty() {
+            "Configured model preset".to_string()
+        } else {
+            format!("Model preset: {}", safe_display_text(summary))
+        };
+        let candidate = SegmentedCandidate {
+            value,
+            boundaries: Vec::new(),
+            label,
+            description,
+        };
+        catalog.specs.push(candidate.clone());
+        catalog.specs_csv.push(candidate);
+    }
 }
 
 

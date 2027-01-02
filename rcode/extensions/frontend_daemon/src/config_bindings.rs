@@ -8,6 +8,7 @@ use rcode_config_contract::{
     ApplyTiming, ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
     FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
+    ValueCompletion,
     IntegerSyntax, MemberSelection, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
@@ -130,7 +131,14 @@ const SCHEDULES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     items: InputSyntax::Object(&ObjectSyntax {
         fields: &[
             ObjectFieldSyntax { name: "id", required: true, syntax: InputSyntax::String },
-            ObjectFieldSyntax { name: "session_id", required: true, syntax: InputSyntax::String },
+            ObjectFieldSyntax {
+                name: "session_id",
+                required: true,
+                syntax: InputSyntax::SuggestedString {
+                    rule: "Target session identifier",
+                    completion: ValueCompletion::Sessions,
+                },
+            },
             ObjectFieldSyntax { name: "interval_secs", required: true, syntax: INTERVAL },
             ObjectFieldSyntax { name: "prompt", required: true, syntax: InputSyntax::String },
             ObjectFieldSyntax { name: "enabled", required: true, syntax: InputSyntax::Bool },

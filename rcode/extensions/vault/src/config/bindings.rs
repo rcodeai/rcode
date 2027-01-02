@@ -13,6 +13,7 @@ use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs,
     Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey,
     FieldNull, FieldPath, InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration,
+    ValueCompletion,
     PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey,
     PresentationRow, RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull,
     SourceFlags, UnknownFields,
@@ -226,7 +227,10 @@ pub(crate) fn register(
             [STORE_PATH_VALUE.id(), STORE_PATH_DEFAULT.id()],
             [STORE_PATH_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE))
+        .with_syntax(InputSyntax::SuggestedString {
+            rule: PATH_SYNTAX_RULE,
+            completion: ValueCompletion::FilePaths,
+        })
         .with_guide(PATHS_GUIDE),
     )?;
     owner.register_presentation(
@@ -236,7 +240,10 @@ pub(crate) fn register(
             [KEY_PATH_VALUE.id(), KEY_PATH_DEFAULT.id()],
             [KEY_PATH_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE))
+        .with_syntax(InputSyntax::SuggestedString {
+            rule: PATH_SYNTAX_RULE,
+            completion: ValueCompletion::FilePaths,
+        })
         .with_guide(PATHS_GUIDE),
     )?;
 
@@ -934,12 +941,18 @@ mod tests {
             (
                 STORE_PATH_FIELD,
                 STORE_PATH_DESCRIPTION,
-                InputSyntax::ConstrainedString(PATH_SYNTAX_RULE),
+                InputSyntax::SuggestedString {
+                    rule: PATH_SYNTAX_RULE,
+                    completion: ValueCompletion::FilePaths,
+                },
             ),
             (
                 KEY_PATH_FIELD,
                 KEY_PATH_DESCRIPTION,
-                InputSyntax::ConstrainedString(PATH_SYNTAX_RULE),
+                InputSyntax::SuggestedString {
+                    rule: PATH_SYNTAX_RULE,
+                    completion: ValueCompletion::FilePaths,
+                },
             ),
         ] {
             let path = ConfigPath::new([CONFIG_NAMESPACE, field]).expect("field path");

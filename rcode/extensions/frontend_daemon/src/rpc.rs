@@ -2286,7 +2286,7 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
             if !targets.is_empty() {
                 let root_agent = AgentId::new(format!("{}.agent-0", session_id.0));
                 let candidates = targets
-                    .into_iter()
+                    .iter()
                     .map(|target| {
                         let role = if target.agent_id == root_agent {
                             "root execution"
@@ -2302,7 +2302,7 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
                             rcode_protocol::completion_id_label(&target.agent_id.0, None)
                         );
                         CommandCandidateValue {
-                            value: target.execution_id,
+                            value: target.execution_id.clone(),
                             label,
                             description,
                         }
@@ -2311,6 +2311,52 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
                 context
                     .contextual_candidates
                     .insert("injection.targets".to_string(), candidates);
+
+                if command_uses_context_key(&registry, &input, "injection.ids") {
+                    let selected_exec = inject_selected_execution_id(&input);
+                    let mut id_candidates = Vec::new();
+                    let mut seen_ids = BTreeSet::new();
+                    for target in &targets {
+                        if let Some(exec_id) = selected_exec {
+                            if target.execution_id != exec_id {
+                                continue;
+                            }
+                        }
+                        if let Ok(entries) = controller.list_injections(target).await {
+                            for entry in entries {
+                                if seen_ids.insert(entry.id.clone()) {
+                                    let role = match entry.role {
+                                        rcode_protocol::InjectionRole::User => "user",
+                                        rcode_protocol::InjectionRole::System => "system",
+                                    };
+                                    let preview = entry
+                                        .content
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(48)
+                                        .collect::<String>();
+                                    let description = if preview.is_empty() {
+                                        format!("pending {role} injection")
+                                    } else {
+                                        format!("{role}: {preview}")
+                                    };
+                                    id_candidates.push(CommandCandidateValue {
+                                        label: rcode_protocol::completion_id_label(&entry.id, None),
+                                        value: entry.id,
+                                        description,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !id_candidates.is_empty() {
+                        context
+                            .contextual_candidates
+                            .insert("injection.ids".to_string(), id_candidates);
+                    }
+                }
             }
         }
     }
@@ -2353,12 +2399,32 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
     }
     let snapshot = model_catalog_snapshot(scope);
     let mut catalog = rcode_protocol::model_catalog_completion_candidates(&snapshot);
+    if let Some(controller) = controller.as_ref() {
+        let presets = controller.available_model_presets();
+        rcode_protocol::append_model_preset_candidates(&mut catalog, &presets);
+    }
     context.contextual_candidates.insert(
         "model.providers".to_string(),
         std::mem::take(&mut catalog.providers),
     );
     let cursor = cursor.unwrap_or(input.len());
-    let completion = if input_targets_caller(&registry, &input) {
+    if command_uses_context_key(&registry, &input, "fs.dirs") {
+        if let Some(prefix) = daemon_new_dir_prefix(&input, cursor) {
+            let base_dir = match (session_id.as_ref(), controller.as_ref()) {
+                (Some(sid), Some(ctrl)) => ctrl
+                    .live_status_paths(sid)
+                    .and_then(|paths| paths.directory),
+                _ => None,
+            };
+            let candidates = list_daemon_fs_dirs(base_dir.as_deref(), &prefix);
+            if !candidates.is_empty() {
+                context
+                    .contextual_candidates
+                    .insert("fs.dirs".to_string(), candidates);
+            }
+        }
+    }
+    let completion = if input_targets_registered_command(&registry, &input) {
         let completion_scope = scope.fork();
         completion_scope
             .register_service::<CommandContext>(Arc::new(CommandContext {
@@ -2388,6 +2454,140 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
     serde_json::to_value(completion).map_err(|_| RpcError::internal())
 }
 
+fn input_targets_registered_command(registry: &CommandRegistry, input: &str) -> bool {
+    classify_command_name(input)
+        .filter(|classification| !classification.ambiguous)
+        .and_then(|classification| registry.get(&classification.decoded_name))
+        .is_some()
+}
+
+fn inject_selected_execution_id(input: &str) -> Option<&str> {
+    let classification = classify_command_name(input)?;
+    let mut words = input.get(classification.raw_span.end..)?.split_whitespace();
+    if words.next() == Some("to") {
+        words.next()
+    } else {
+        None
+    }
+}
+
+fn daemon_new_dir_prefix(input: &str, cursor: usize) -> Option<String> {
+    let cursor = cursor.min(input.len());
+    let prefix = input.get(..cursor)?;
+    let classification = classify_command_name(prefix)?;
+    if classification.ambiguous || classification.decoded_name != "/new" {
+        return None;
+    }
+    let after_name = prefix.get(classification.raw_span.end..)?;
+    if after_name.is_empty() || !after_name.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let trailing_space = after_name.chars().last().is_some_and(char::is_whitespace);
+    let tokens: Vec<&str> = after_name.split_whitespace().collect();
+    let active_raw = if trailing_space {
+        ""
+    } else {
+        tokens.last().copied().unwrap_or("")
+    };
+    let completed = if trailing_space {
+        &tokens[..]
+    } else {
+        &tokens[..tokens.len().saturating_sub(1)]
+    };
+    if matches!(completed.last().copied(), Some("--dir" | "-d")) {
+        Some(
+            active_raw
+                .trim_start_matches(|ch| ch == '"' || ch == '\'')
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+fn list_daemon_fs_dirs(base_dir: Option<&std::path::Path>, raw_prefix: &str) -> Vec<CommandCandidateValue> {
+    use std::path::{Path, PathBuf};
+    const MAX_ENTRIES: usize = 256;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (display_dir_prefix, fs_dir, basename_prefix) =
+        if let Some(rest) = raw_prefix.strip_prefix("~/") {
+            let Some(home_dir) = home.as_ref() else {
+                return Vec::new();
+            };
+            match rest.rfind('/') {
+                Some(idx) => {
+                    let rel_dir = &rest[..=idx];
+                    (format!("~/{rel_dir}"), home_dir.join(rel_dir), &rest[idx + 1..])
+                }
+                None => ("~/".to_string(), home_dir.clone(), rest),
+            }
+        } else if raw_prefix == "~" {
+            if home.is_some() {
+                return vec![CommandCandidateValue {
+                    value: "~/".to_string(),
+                    label: "~/".to_string(),
+                    description: "Home directory".to_string(),
+                }];
+            }
+            return Vec::new();
+        } else if raw_prefix.starts_with('/') {
+            let idx = raw_prefix.rfind('/').unwrap_or(0);
+            let dir_str = &raw_prefix[..=idx];
+            (dir_str.to_string(), PathBuf::from(dir_str), &raw_prefix[idx + 1..])
+        } else {
+            let root = base_dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
+            let Some(root) = root else {
+                return Vec::new();
+            };
+            match raw_prefix.rfind('/') {
+                Some(idx) => {
+                    let rel_dir = &raw_prefix[..=idx];
+                    (rel_dir.to_string(), root.join(rel_dir), &raw_prefix[idx + 1..])
+                }
+                None => (String::new(), root, raw_prefix),
+            }
+        };
+
+    let Ok(read_dir) = std::fs::read_dir(&fs_dir) else {
+        return Vec::new();
+    };
+    let show_hidden = basename_prefix.starts_with('.');
+    let mut names: Vec<String> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            continue;
+        }
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !name.starts_with(basename_prefix) {
+            continue;
+        }
+        if !entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        names.push(name);
+    }
+    names.sort();
+    names.truncate(MAX_ENTRIES);
+    names
+        .into_iter()
+        .map(|name| {
+            let value = format!("{display_dir_prefix}{name}/");
+            CommandCandidateValue {
+                label: value.clone(),
+                value,
+                description: "Directory".to_string(),
+            }
+        })
+        .collect()
+}
+
 fn registered_caller_command_name(registry: &CommandRegistry, input: &str) -> Option<String> {
     classify_command_name(input)
         .filter(|classification| !classification.ambiguous)
@@ -2396,10 +2596,6 @@ fn registered_caller_command_name(registry: &CommandRegistry, input: &str) -> Op
             RegisteredCommand::Caller(command) => Some(command.spec().name.clone()),
             RegisteredCommand::Shared(_) => None,
         })
-}
-
-fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
-    registered_caller_command_name(registry, input).is_some()
 }
 
 fn workspace_trust_action(input: &str) -> PermissionCommandAction {
@@ -4532,5 +4728,114 @@ mod w10_preview_tests {
         }
         let fallback = serde_json::to_value(RpcError::operation_failed(None)).unwrap();
         assert_eq!(fallback, json!({"code": -32000, "message": "Operation failed"}));
+    }
+
+    #[tokio::test]
+    async fn command_complete_invokes_shared_command_completion_sources() {
+        struct FakeMcpShared {
+            spec: rcode_protocol::CommandSpec,
+        }
+        #[async_trait::async_trait]
+        impl rcode_protocol::SharedCommand for FakeMcpShared {
+            fn spec(&self) -> &rcode_protocol::CommandSpec {
+                &self.spec
+            }
+            fn kind(&self, _: &rcode_protocol::CommandInvocation) -> rcode_protocol::CommandKind {
+                rcode_protocol::CommandKind::Action
+            }
+            fn completion_sources(&self, scope: &Scope) -> Vec<rcode_protocol::CommandInputSource> {
+                let mut candidates = vec![rcode_protocol::SegmentedCandidate {
+                    value: "global-docs".into(),
+                    boundaries: Vec::new(),
+                    label: "global-docs".into(),
+                    description: "MCP server".into(),
+                }];
+                if scope
+                    .service::<CommandContext>()
+                    .and_then(|c| c.session_id.clone())
+                    .is_some_and(|s| s.0 == "sess-1")
+                {
+                    candidates.push(rcode_protocol::SegmentedCandidate {
+                        value: "ws-proj-db".into(),
+                        boundaries: Vec::new(),
+                        label: "ws-proj-db".into(),
+                        description: "MCP server".into(),
+                    });
+                }
+                vec![rcode_protocol::CommandInputSource {
+                    key: "mcp.servers",
+                    candidates,
+                    list_separator: None,
+                }]
+            }
+            async fn execute(
+                &self,
+                _: &Scope,
+                _: Option<OperationContext>,
+                _: &CommandContext,
+                _: &rcode_protocol::CommandInvocation,
+            ) -> CoreResult<rcode_protocol::CommandOutput> {
+                unreachable!()
+            }
+        }
+
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let registry = Arc::new(CommandRegistry::new());
+        registry
+            .register(Arc::new(FakeMcpShared {
+                spec: rcode_protocol::CommandSpec {
+                    name: "/mcp".into(),
+                    aliases: Vec::new(),
+                    summary: "mcp".into(),
+                    grammar: rcode_protocol::CommandGrammar {
+                        alternatives: vec![rcode_protocol::CommandAlternative {
+                            arguments: vec![
+                                rcode_protocol::CommandArgSpec {
+                                    name: "action".into(),
+                                    syntax_label: None,
+                                    kind: rcode_protocol::CommandArgKind::Literal {
+                                        value: "enable".into(),
+                                        description: "enable".into(),
+                                    },
+                                    cardinality: rcode_protocol::CommandArgCardinality::Required,
+                                    candidate_source: None,
+                                    raw_syntax: None,
+                                },
+                                rcode_protocol::CommandArgSpec {
+                                    name: "id".into(),
+                                    syntax_label: None,
+                                    kind: rcode_protocol::CommandArgKind::Token,
+                                    cardinality: rcode_protocol::CommandArgCardinality::Required,
+                                    candidate_source: Some(CommandCandidateSource::Context {
+                                        key: "mcp.servers".into(),
+                                    }),
+                                    raw_syntax: None,
+                                },
+                            ],
+                            options: Vec::new(),
+                            input_policy: None,
+                        }],
+                    },
+                    input_policy: Default::default(),
+                },
+            }))
+            .unwrap();
+        scope.register_service(registry).unwrap();
+
+        let result = command_complete(
+            &scope,
+            json!({ "input": "/mcp enable ", "session_id": "sess-1" }),
+        )
+        .await
+        .expect("command.complete succeeds for SharedCommand");
+        let inserts: Vec<&str> = result["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["insert_text"].as_str().unwrap())
+            .collect();
+        assert!(inserts.contains(&"global-docs"), "{inserts:?}");
+        assert!(inserts.contains(&"ws-proj-db"), "{inserts:?}");
+        assert!(scope.service::<CommandContext>().is_none());
     }
 }
