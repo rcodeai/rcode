@@ -7471,6 +7471,7 @@ fn base_test_recovery_record(
         },
         retry_links: Vec::new(),
         terminal_outcome: None,
+        explicit_model_snapshot: None,
     }
 }
 

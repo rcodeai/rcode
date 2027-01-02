@@ -54,6 +54,8 @@ The streaming idle timeout pinned in recovery settings carries across retry and 
 
 The retry budget recorded for a request comes from `agent_runtime.max_retries`; each input-free retry consumes one attempt, and `0` disables explicit interrupted-request retry as well as provider request retries.
 
+For root retries only, an explicit session model change can renew an exhausted budget and adopt the new model candidates when both the explicit model snapshot and effective candidate list changed since the last execution and `max_retries > 0`. All non-budget safety gates still apply. Config-only reloads, unchanged or reverted `A → B → A` selections, repeated retries without a new model change, legacy snapshot-less records, and child retries never refill budget.
+
 Use `/retry` in the chatbot CLI for the focused live session, or `turn.retry` on the daemon; both reject a missing, stored-only, or busy session without creating, attaching, or queueing work, and a rejected retry fabricates no prompt or turn events.
 
 A child conversation is continued explicitly with `resume_subagent`: supplying a task continues the same registered child, including after a completed turn, while omitting the task requests the same safe retry of its latest interrupted request.

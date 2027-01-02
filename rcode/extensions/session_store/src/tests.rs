@@ -9672,6 +9672,7 @@ fn sample_recovery(
             max_retries: 2,
             tool_batch_timeout_ms: 30_000,
         },
+        explicit_model_snapshot: None,
         ceiling: AgentRecoveryCeiling {
             allowed_tools: Some(vec!["read_file".to_string()]),
             max_iterations: 4,
@@ -10015,6 +10016,251 @@ async fn jsonl_recovery_records_are_atomic_validated_and_survive_reopen() {
         "deletion removes recovery records with the session"
     );
     recreated.release().await.expect("release recreated lease");
+}
+
+async fn assert_recovery_explicit_model_snapshot_roundtrip(
+    store: &dyn SessionStore,
+    session: &SessionId,
+    agent: &AgentId,
+) {
+    let fork_target = AgentId::new(format!("{}-fork", agent.0));
+    let lease = store.lease_session(session).await.expect("snapshot recovery lease");
+
+    let cfg = SessionModelConfig {
+        primary: Some(test_model("snapshot/primary:default")),
+        fallbacks: vec![test_model("snapshot/fallback:default")],
+    };
+    let mut record = sample_recovery(session, agent, true);
+    record.explicit_model_snapshot = Some(cfg.clone());
+    assert!(lease.store_agent_recovery(agent, &record).await.expect("store snapshot record"));
+    let loaded = lease.load_agent_recovery(agent).await.expect("load snapshot record").expect("present");
+    assert_eq!(loaded.version, 1);
+    assert_eq!(loaded, record);
+
+    let cfg_without_primary = SessionModelConfig {
+        primary: None,
+        fallbacks: vec![test_model("snapshot/fallback:default")],
+    };
+    record.explicit_model_snapshot = Some(cfg_without_primary.clone());
+    assert!(lease.store_agent_recovery(agent, &record).await.expect("store primary-less snapshot"));
+    let loaded = lease.load_agent_recovery(agent).await.expect("load primary-less snapshot").expect("present");
+    assert_eq!(loaded.explicit_model_snapshot, Some(cfg_without_primary.clone()));
+    assert_ne!(loaded.explicit_model_snapshot, None);
+
+    // Each concurrent operation acquires and releases its own session lease.
+    lease.release().await.expect("release before interleaved operations");
+    let (patch_outcome, stored_flag) = tokio::join!(
+        store.patch_session_model(session, SessionModelPatch {
+            primary: ModelFieldPatch::Set(test_model("patched/primary:default")),
+            fallbacks: ModelFieldPatch::Preserve,
+        }),
+        async {
+            let lease = store.lease_session(session).await.expect("interleaved recovery lease");
+            let stored = lease.store_agent_recovery(agent, &record).await;
+            lease.release().await.expect("release interleaved recovery lease");
+            stored
+        },
+    );
+    assert!(patch_outcome.expect("interleaved model patch").changed);
+    assert!(stored_flag.expect("interleaved recovery store"));
+    let lease = store.lease_session(session).await.expect("post-patch recovery lease");
+    let after_patch = lease.load_agent_recovery(agent).await.expect("load after model patch").expect("present");
+    assert_eq!(after_patch, record);
+    lease.release().await.expect("release before combined patch");
+    store
+        .patch_session_metadata_and_model(
+            session,
+            BTreeMap::from([("note".to_string(), Some("kept".to_string()))]),
+            SessionModelPatch { primary: ModelFieldPatch::Preserve, fallbacks: ModelFieldPatch::Preserve },
+        )
+        .await
+        .expect("metadata and model patch");
+    let lease = store.lease_session(session).await.expect("post-combined-patch lease");
+    assert_eq!(lease.load_agent_recovery(agent).await.expect("load after combined patch"), Some(record.clone()));
+
+    // A legacy-`None` snapshot stays `None` and never adopts current session model metadata.
+    record.explicit_model_snapshot = None;
+    assert!(lease.store_agent_recovery(agent, &record).await.expect("store absent snapshot"));
+    assert_eq!(
+        lease.load_agent_recovery(agent).await.expect("load absent snapshot").and_then(|r| r.explicit_model_snapshot),
+        None
+    );
+
+    lease.fork_messages(agent, &fork_target).await.expect("fork messages");
+    assert_eq!(lease.load_agent_recovery(&fork_target).await.expect("forked recovery"), None);
+    lease.release().await.expect("release snapshot lease");
+}
+
+async fn assert_recovery_retarget_replacement(
+    store: &dyn SessionStore,
+    session: &SessionId,
+    agent: &AgentId,
+    sidecar_path: Option<&Path>,
+) -> AgentRecovery {
+    let lease = store.lease_session(session).await.expect("retarget lease");
+    let mut original = sample_recovery(session, agent, true);
+    original.explicit_model_snapshot = Some(SessionModelConfig {
+        primary: Some(test_model("old/primary:default")),
+        fallbacks: Vec::new(),
+    });
+    assert!(lease.store_agent_recovery(agent, &original).await.expect("store original"));
+
+    // Exact PROTO-API-06 root model-retarget transition fields.
+    let mut retargeted = original.clone();
+    retargeted.settings.models = AgentModelSettings {
+        candidates: vec![test_model("new/primary:default"), test_model("new/fallback:default")],
+    };
+    retargeted.explicit_model_snapshot = Some(SessionModelConfig {
+        primary: Some(test_model("new/primary:default")),
+        fallbacks: vec![test_model("new/fallback:default")],
+    });
+    retargeted.retry.remaining_budget = retargeted.settings.max_retries - 1;
+    retargeted.retry.eligible = false;
+    retargeted.retry.block_reason = None;
+    retargeted.phase = AgentRecoveryPhase::Idle;
+    retargeted.terminal_outcome = None;
+
+    assert!(lease.store_agent_recovery(agent, &retargeted).await.expect("commit retarget"));
+    assert_eq!(lease.load_agent_recovery(agent).await.expect("load retarget"), Some(retargeted.clone()));
+    let committed_bytes = sidecar_path.map(|path| {
+        let bytes = std::fs::read(path).expect("read retarget bytes");
+        assert_eq!(
+            crate::jsonl::decode_agent_recovery_record(&bytes).expect("decode retarget sidecar"),
+            retargeted
+        );
+        bytes
+    });
+
+    let mut invalid = retargeted.clone();
+    invalid.retry.eligible = true;
+    invalid.retry.remaining_budget = 0;
+    assert!(lease.store_agent_recovery(agent, &invalid).await.is_err());
+    assert_eq!(
+        lease.load_agent_recovery(agent).await.expect("load after invalid retarget"),
+        Some(retargeted.clone())
+    );
+    if let (Some(path), Some(committed)) = (sidecar_path, committed_bytes) {
+        assert_eq!(std::fs::read(path).expect("read sidecar after rejection"), committed);
+    }
+    lease.release().await.expect("release retarget lease");
+    retargeted
+}
+
+// Spec: STR-ACC-31, PROTO-API-06
+#[tokio::test]
+async fn memory_recovery_explicit_model_snapshot_roundtrips_and_retargets() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+    assert_eq!(AGENT_RECOVERY_VERSION, 1);
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-snapshot-recovery");
+    harness.store.create_session(rich_meta(&session, 100)).await.expect("create session");
+    let agent = AgentId::new("memory-snapshot-agent");
+    assert_recovery_explicit_model_snapshot_roundtrip(harness.store.as_ref(), &session, &agent).await;
+    assert_recovery_retarget_replacement(harness.store.as_ref(), &session, &agent, None).await;
+    }).await.expect("memory recovery scenario timed out");
+}
+
+// Spec: STR-ACC-31, PROTO-API-06
+#[tokio::test]
+async fn jsonl_recovery_explicit_model_snapshot_roundtrips_retargets_and_preserves_legacy_bytes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+    assert_eq!(AGENT_RECOVERY_VERSION, 1);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = SessionStoreConfig { fsync_on_append: true, ..jsonl_config(temp.path()) };
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-snapshot-recovery");
+    harness.store.create_session(rich_meta(&session, 100)).await.expect("create session");
+    let agent = AgentId::new("jsonl-snapshot-agent");
+    let recovery_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("agents")
+        .join(format!("{}.recovery.json", agent.0));
+
+    assert_recovery_explicit_model_snapshot_roundtrip(harness.store.as_ref(), &session, &agent).await;
+    let retargeted = assert_recovery_retarget_replacement(
+        harness.store.as_ref(),
+        &session,
+        &agent,
+        Some(&recovery_path),
+    )
+    .await;
+    drop(harness);
+
+    let reopened = setup(config.clone()).await;
+    {
+        let lease = reopened.store.lease_session(&session).await.expect("reopened retarget lease");
+        let loaded = lease.load_agent_recovery(&agent).await.expect("reopened retarget load").expect("present");
+        if cfg!(unix) {
+            assert_eq!(loaded, retargeted);
+        } else {
+            assert_eq!(loaded.explicit_model_snapshot, retargeted.explicit_model_snapshot);
+        }
+        lease.release().await.expect("release reopened retarget lease");
+    }
+    let seed_bytes = std::fs::read(&recovery_path).expect("read retarget envelope");
+    drop(reopened);
+
+    // Legacy sidecar envelope and bare legacy JSON object omitting `explicit_model_snapshot`
+    // load as `None` and are never rewritten or backfilled on read or reopen.
+    let mut envelope: Value = serde_json::from_slice(&seed_bytes).expect("parse envelope");
+    assert!(envelope["recovery"]
+        .as_object_mut()
+        .expect("recovery object")
+        .remove("explicit_model_snapshot")
+        .is_some());
+    let envelope_legacy_bytes = serde_json::to_vec(&envelope).expect("encode legacy envelope");
+
+    let mut bare_container: Value = serde_json::from_slice(&seed_bytes).expect("parse envelope again");
+    let mut bare_object = bare_container["recovery"].take();
+    assert!(bare_object
+        .as_object_mut()
+        .expect("bare object")
+        .remove("explicit_model_snapshot")
+        .is_some());
+    assert!(bare_object.get("explicit_model_snapshot").is_none());
+    let bare_legacy_bytes = serde_json::to_vec(&bare_object).expect("encode bare legacy bytes");
+
+    for legacy_bytes in [envelope_legacy_bytes, bare_legacy_bytes] {
+        std::fs::write(&recovery_path, &legacy_bytes).expect("write legacy recovery");
+        let store_harness = setup(config.clone()).await;
+        {
+            let lease = store_harness.store.lease_session(&session).await.expect("legacy read lease");
+            let loaded = lease.load_agent_recovery(&agent).await.expect("load legacy").expect("legacy present");
+            assert_eq!(loaded.explicit_model_snapshot, None);
+            assert_eq!(loaded.version, 1);
+            lease.release().await.expect("release before legacy model patch");
+            store_harness
+                .store
+                .patch_session_model(&session, SessionModelPatch {
+                    primary: ModelFieldPatch::Set(test_model("legacy/primary:default")),
+                    fallbacks: ModelFieldPatch::Preserve,
+                })
+                .await
+                .expect("patch model on legacy session");
+            let lease = store_harness.store.lease_session(&session).await.expect("legacy reload lease");
+            assert_eq!(
+                lease.load_agent_recovery(&agent).await.expect("reload legacy").and_then(|r| r.explicit_model_snapshot),
+                None
+            );
+            lease.release().await.expect("release legacy lease");
+        }
+        assert_eq!(std::fs::read(&recovery_path).expect("read after legacy load"), legacy_bytes);
+        drop(store_harness);
+
+        let reopened_legacy = setup(config.clone()).await;
+        {
+            let lease = reopened_legacy.store.lease_session(&session).await.expect("reopened legacy lease");
+            assert_eq!(
+                lease.load_agent_recovery(&agent).await.expect("reopened legacy load").and_then(|r| r.explicit_model_snapshot),
+                None
+            );
+            lease.release().await.expect("release reopened legacy lease");
+        }
+        assert_eq!(std::fs::read(&recovery_path).expect("read after reopen"), legacy_bytes);
+    }
+    }).await.expect("JSONL recovery scenario timed out");
 }
 
 // Spec: STR-API-03, CTR-INV-13

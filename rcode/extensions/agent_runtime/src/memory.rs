@@ -613,6 +613,10 @@ impl SessionLease for InMemorySessionLease {
         &self.session_id
     }
 
+    async fn route_metadata(&self) -> CoreResult<SessionMeta> {
+        self.with_active(|| Ok(lock_or_recover(&self.slot.meta).clone()))
+    }
+
     async fn data_get(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str) -> CoreResult<Option<rcode_protocol::DataEntry>> {
         self.with_active(|| {
             data_owner_valid(owner)?;

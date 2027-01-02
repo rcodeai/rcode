@@ -116,6 +116,7 @@ fn recovery_fixture(session_id: &SessionId, agent_id: &AgentId) -> AgentRecovery
             max_retries: 2,
             tool_batch_timeout_ms: 120_000,
         },
+        explicit_model_snapshot: None,
         ceiling: AgentRecoveryCeiling {
             allowed_tools: Some(vec!["read_file".to_string()]),
             max_iterations: 4,

@@ -11,15 +11,15 @@ use crate::settlement::PendingInjectionDelivery;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::keys;
 use rcode_protocol::{
-    agent_history_binding_bytes, validate_agent_recovery_record, AgentArtifactSnapshot,
-    AgentContextState, AgentHistoryBinding, AgentId, AgentLaunchKind, AgentMailbox,
+    agent_history_binding_bytes, apply_root_retry_model_retarget, validate_agent_recovery_record,
+    AgentArtifactSnapshot, AgentContextState, AgentHistoryBinding, AgentId, AgentLaunchKind, AgentMailbox,
     AgentMailboxMessage, AgentMailboxSnapshot, AgentModelSettings, AgentRecovery,
     AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
     AgentRetryProvenance, AgentRetryState, AgentTerminalOutcome, ArtifactEntry, ArtifactStore,
     BgTaskAck, BgTaskReport, BgTaskStatus, ContextMode,
     DialogMessage, FiniteTemperature, InjectionRole, MessageAppendReceipt, ModelSpec,
-    PendingInjection, Role, SessionId, SessionLease, ToolCallRequest, TurnCompletionStatus,
-    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, WorkspaceCeiling,
+    PendingInjection, Role, SessionId, SessionLease, SessionModelConfig, ToolCallRequest,
+    TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, WorkspaceCeiling,
     AGENT_RECOVERY_VERSION, BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY,
 };
 use sha2::{Digest, Sha256};
@@ -880,6 +880,7 @@ fn placeholder_child_record(
         },
         retry_links: Vec::new(),
         terminal_outcome: None,
+        explicit_model_snapshot: None,
     };
     record.validate()?;
     Ok(record)
@@ -990,6 +991,7 @@ pub(crate) async fn register_child_recovery(
         },
         retry_links,
         terminal_outcome: None,
+        explicit_model_snapshot: None,
     };
     let _ = store_record(lease, session_id, child_agent_id, &record, existing.is_some()).await?;
     Ok(())
@@ -1127,83 +1129,44 @@ async fn reject_retry(
     Err(RetryConsumeError::Rejected(reason))
 }
 
-async fn consume_retry_inner(
+/// Verifies non-budget safety gates (links, provenance, anchor, tool history and history binding)
+/// without applying budget or phase rejection.
+async fn non_budget_mismatch_reason(
     lease: &Arc<dyn SessionLease>,
-    session_id: &SessionId,
-    agent_id: &AgentId,
-) -> Result<AgentRecovery, RetryConsumeError> {
-    let _owner_fence = lock_recovery_owner(session_id, agent_id).await;
-    let Some(record) = load_record(lease, session_id, agent_id).await? else {
-        return Err(recovery_error("missing recovery record for retry").into());
-    };
-    if let Some(reason) = reject_reason_for(&record) {
-        return reject_retry(lease, session_id, agent_id, record, reason).await;
-    }
-    if verified_retry_links(&record).is_err() {
-        return reject_retry(
-            lease,
-            session_id,
-            agent_id,
-            record,
-            AgentRetryBlockReason::Mismatch,
-        )
-        .await;
+    record: &AgentRecovery,
+) -> Result<Option<AgentRetryBlockReason>, RetryConsumeError> {
+    if verified_retry_links(record).is_err() {
+        return Ok(Some(AgentRetryBlockReason::Mismatch));
     }
     let Some(anchor) = record.latest_request_anchor.as_ref() else {
-        return reject_retry(
-            lease,
-            session_id,
-            agent_id,
-            record,
-            AgentRetryBlockReason::Mismatch,
-        )
-        .await;
+        return Ok(Some(AgentRetryBlockReason::Mismatch));
     };
     let Some(provenance) = record.retry.provenance.as_ref() else {
-        return reject_retry(
-            lease,
-            session_id,
-            agent_id,
-            record,
-            AgentRetryBlockReason::Mismatch,
-        )
-        .await;
+        return Ok(Some(AgentRetryBlockReason::Mismatch));
     };
-    if current_provenance_mismatch(&record, anchor, provenance) {
-        return reject_retry(
-            lease,
-            session_id,
-            agent_id,
-            record,
-            AgentRetryBlockReason::Mismatch,
-        )
-        .await;
+    if current_provenance_mismatch(record, anchor, provenance) {
+        return Ok(Some(AgentRetryBlockReason::Mismatch));
     }
-    let history = lease.load_messages(agent_id).await?;
+    let history = lease.load_messages(&record.agent_id).await?;
     if rcode_protocol::validate_tool_history(&history).is_err()
         || !history_contains_anchored_request(&history, anchor)
     {
-        return reject_retry(
-            lease,
-            session_id,
-            agent_id,
-            record,
-            AgentRetryBlockReason::Mismatch,
-        )
-        .await;
+        return Ok(Some(AgentRetryBlockReason::Mismatch));
     }
     let digest = history_digest(&history)?;
     if !record.history_binding.matches_history(&history, &digest) {
-        return reject_retry(
-            lease,
-            session_id,
-            agent_id,
-            record,
-            AgentRetryBlockReason::Mismatch,
-        )
-        .await;
+        return Ok(Some(AgentRetryBlockReason::Mismatch));
     }
+    Ok(None)
+}
 
+/// Persists ordinary budget consumption after gates without changing frozen settings or snapshot.
+async fn consume_remaining_budget(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    record: AgentRecovery,
+) -> Result<AgentRecovery, RetryConsumeError> {
     let mut consumed = record;
     let remaining = consumed.retry.remaining_budget.saturating_sub(1);
     consumed.retry.remaining_budget = remaining;
@@ -1218,6 +1181,24 @@ async fn consume_retry_inner(
     consumed.validate_for(session_id, agent_id)?;
     let _ = store_record(lease, session_id, agent_id, &consumed, true).await?;
     Ok(consumed)
+}
+
+async fn consume_retry_inner(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Result<AgentRecovery, RetryConsumeError> {
+    let _owner_fence = lock_recovery_owner(session_id, agent_id).await;
+    let Some(record) = load_record(lease, session_id, agent_id).await? else {
+        return Err(recovery_error("missing recovery record for retry").into());
+    };
+    if let Some(reason) = reject_reason_for(&record) {
+        return reject_retry(lease, session_id, agent_id, record, reason).await;
+    }
+    if let Some(reason) = non_budget_mismatch_reason(lease, &record).await? {
+        return reject_retry(lease, session_id, agent_id, record, reason).await;
+    }
+    consume_remaining_budget(lease, session_id, agent_id, record).await
 }
 
 /// Durably consumes old eligibility before an explicit child retry hook or dispatch.
@@ -1238,13 +1219,68 @@ pub(crate) async fn consume_child_retry(
     }
 }
 
+async fn consume_root_retry_inner(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Result<AgentRecovery, RetryConsumeError> {
+    let _owner_fence = lock_recovery_owner(session_id, agent_id).await;
+    let Some(original) = load_record(lease, session_id, agent_id).await? else {
+        return Err(recovery_error("missing recovery record for retry").into());
+    };
+    if original.launch_kind != AgentLaunchKind::Root {
+        return Err(recovery_error("root retry requires a root recovery record").into());
+    }
+
+    // Non-budget gates run before retarget admission; on non-retargeted fallback keep the
+    // existing ordinary rejection priority unchanged.
+    let non_budget_reason = non_budget_mismatch_reason(lease, &original).await?;
+    if non_budget_reason.is_none() {
+        match lease.route_metadata().await {
+            Ok(meta) => {
+                // Reserved model parse failure fails closed with zero consumption.
+                let current_explicit = SessionModelConfig::from_metadata(&meta.metadata)?;
+                let current_candidates = match current_explicit.primary.as_ref() {
+                    Some(primary) => std::iter::once(primary.clone())
+                        .chain(current_explicit.fallbacks.iter().cloned())
+                        .collect::<Vec<_>>(),
+                    None => Vec::new(),
+                };
+                let mut next = original.clone();
+                if apply_root_retry_model_retarget(
+                    &mut next,
+                    &current_explicit,
+                    &current_candidates,
+                ) {
+                    next.validate_progress_from(&original)?;
+                    next.validate_for(session_id, agent_id)?;
+                    // Persist once under the same lease with no second budget subtraction.
+                    let _ = store_record(lease, session_id, agent_id, &next, true).await?;
+                    return Ok(next);
+                }
+            }
+            Err(CoreError::Config(message))
+                if message == "route metadata is unsupported by this session lease" => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    if let Some(reason) = reject_reason_for(&original).or(non_budget_reason) {
+        return reject_retry(lease, session_id, agent_id, original, reason).await;
+    }
+    consume_remaining_budget(lease, session_id, agent_id, original).await
+}
+
 /// Durably consumes old eligibility before a root retry dispatch and returns the record.
+///
+/// Explicit root model-switch retarget (`AGT-API-04/05`, `PROTO-API-06`) runs here under the
+/// held lease after non-budget gates and before ordinary budget rejection.
 pub(crate) async fn consume_root_retry(
     lease: &Arc<dyn SessionLease>,
     session_id: &SessionId,
     agent_id: &AgentId,
 ) -> CoreResult<AgentRecovery> {
-    consume_retry_inner(lease, session_id, agent_id)
+    consume_root_retry_inner(lease, session_id, agent_id)
         .await
         .map_err(|error| match error {
             RetryConsumeError::Rejected(reason) => retry_rejected_error(reason),
@@ -2164,7 +2200,7 @@ impl RecoveryExecution {
                     "injection barrier requires an armed request anchor",
                 ));
             }
-            record.phase = AgentRecoveryPhase::Committed;
+            record.phase = AgentRecoveryPhase::Idle;
             record.terminal_outcome = None;
             record.history_binding = barrier_binding;
             record.mailbox = mailbox;
@@ -2483,7 +2519,9 @@ impl RecoveryExecution {
         self.persist_update(|record| {
             if is_sticky_block_reason(reason) {
                 apply_sticky_block(record, reason);
-            } else if record.retry.block_reason.is_none() {
+            } else if record.retry.block_reason.is_none()
+                || record.retry.block_reason == Some(AgentRetryBlockReason::BudgetExhausted)
+            {
                 record.retry.block_reason = Some(reason);
             }
             record.retry.eligible = false;
@@ -2580,7 +2618,9 @@ impl RecoveryExecution {
         let remaining_iterations = next.retry.remaining_iterations;
         let mut block_reason = next.retry.block_reason;
         let phase_before_terminal = next.phase;
-        if phase_before_terminal == AgentRecoveryPhase::ToolDispatching && block_reason.is_none() {
+        if phase_before_terminal == AgentRecoveryPhase::ToolDispatching
+            && block_reason.map_or(true, |reason| !is_sticky_block_reason(reason))
+        {
             block_reason = Some(AgentRetryBlockReason::UnknownOutcome);
         }
         let retryable = match status {
@@ -2591,7 +2631,9 @@ impl RecoveryExecution {
                 if settlement_failed {
                     block_reason = Some(AgentRetryBlockReason::UnknownOutcome);
                     false
-                } else if block_reason.is_some() {
+                } else if block_reason.is_some_and(|reason| {
+                    reason != AgentRetryBlockReason::BudgetExhausted
+                }) {
                     false
                 } else if !self.inner.interrupted.load(Ordering::SeqCst)
                     || next.latest_request_anchor.is_none()
@@ -2600,9 +2642,6 @@ impl RecoveryExecution {
                     false
                 } else if !history_matches_recorded {
                     block_reason = Some(AgentRetryBlockReason::UnsafePhase);
-                    false
-                } else if remaining_budget == 0 {
-                    block_reason = Some(AgentRetryBlockReason::BudgetExhausted);
                     false
                 } else if remaining_iterations == 0 {
                     block_reason = Some(AgentRetryBlockReason::MaxIterationsReached);
@@ -2625,7 +2664,9 @@ impl RecoveryExecution {
                 }
             }
             TurnCompletionStatus::Cancelled | TurnCompletionStatus::Failed => {
-                if retryable {
+                if retryable && remaining_budget == 0 {
+                    block_reason = Some(AgentRetryBlockReason::BudgetExhausted);
+                } else if retryable {
                     block_reason = None;
                 } else if block_reason.is_none() {
                     block_reason = Some(if remaining_budget == 0 {
@@ -2738,6 +2779,12 @@ pub(crate) async fn prepare_root_turn(
         .flatten()
         .as_ref()
         .map(WorkspaceCeiling::from);
+    let explicit_model_snapshot = match lease.route_metadata().await {
+        Ok(meta) => Some(SessionModelConfig::from_metadata(&meta.metadata)?),
+        Err(CoreError::Config(message))
+            if message == "route metadata is unsupported by this session lease" => None,
+        Err(error) => return Err(error),
+    };
     let record = AgentRecovery {
         version: AGENT_RECOVERY_VERSION,
         session_id: session_id.clone(),
@@ -2777,6 +2824,7 @@ pub(crate) async fn prepare_root_turn(
         },
         retry_links,
         terminal_outcome: None,
+        explicit_model_snapshot,
     };
     record.validate()?;
     let execution = RecoveryExecution::new(
@@ -2910,6 +2958,7 @@ pub(crate) async fn prepare_child_execution(
         },
         retry_links: Vec::new(),
         terminal_outcome: None,
+        explicit_model_snapshot: None,
     };
     record.validate()?;
     let execution = RecoveryExecution::new(
@@ -3706,6 +3755,8 @@ mod tests {
         children: StdMutex<Option<Vec<ChildConversation>>>,
         load_hold: StdMutex<Option<Arc<LoadHold>>>,
         data: StdMutex<HashMap<TestNamespaceKey, HashMap<String, rcode_protocol::DataEntry>>>,
+        route_meta: StdMutex<Option<rcode_protocol::SessionMeta>>,
+        fail_route: StdMutex<bool>,
     }
 
     fn test_data_key_valid(key: &str) -> CoreResult<()> {
@@ -3750,7 +3801,37 @@ mod tests {
                 children: StdMutex::new(None),
                 load_hold: StdMutex::new(None),
                 data: StdMutex::new(HashMap::new()),
+                route_meta: StdMutex::new(None),
+                fail_route: StdMutex::new(false),
             }
+        }
+
+        fn set_route_model(&self, primary: Option<ModelSpec>, fallbacks: Vec<ModelSpec>) {
+            let mut metadata = BTreeMap::new();
+            SessionModelConfig { primary, fallbacks }.apply_to_metadata(&mut metadata);
+            *self.route_meta.lock().unwrap() = Some(rcode_protocol::SessionMeta {
+                session_id: self.session_id.clone(),
+                directory: None,
+                title: None,
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata,
+                extra: serde_json::Map::new(),
+            });
+        }
+
+        fn set_route_metadata_raw(&self, metadata: BTreeMap<String, String>) {
+            let mut meta = self.route_meta.lock().unwrap();
+            let entry = meta.get_or_insert_with(|| rcode_protocol::SessionMeta {
+                session_id: self.session_id.clone(),
+                directory: None,
+                title: None,
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            });
+            entry.metadata = metadata;
         }
 
         fn recovery(&self) -> Option<AgentRecovery> {
@@ -3768,6 +3849,21 @@ mod tests {
     impl SessionLease for TestLease {
         fn session_id(&self) -> &SessionId {
             &self.session_id
+        }
+
+        async fn route_metadata(&self) -> CoreResult<rcode_protocol::SessionMeta> {
+            if *self.fail_route.lock().unwrap() {
+                return Err(CoreError::External {
+                    extension: "test".to_string(),
+                    message: "metadata read failed".to_string(),
+                });
+            }
+            match self.route_meta.lock().unwrap().clone() {
+                Some(meta) => Ok(meta),
+                None => Err(CoreError::Config(
+                    "route metadata is unsupported by this session lease".to_string(),
+                )),
+            }
         }
 
         async fn append_message(
@@ -4180,6 +4276,560 @@ mod tests {
         assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
             .await
             .is_err());
+    }
+
+    fn named_model(provider: &str, model: &str) -> ModelSpec {
+        ModelSpec {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            thinking_level: None,
+        }
+    }
+
+    /// Builds a fresh root execution with `max_retries` frozen and `armed_budget` armed on A,
+    /// leaving a retryable Terminal interruption ready for root retry admission.
+    async fn interrupted_root_on_model(
+        session_id: &str,
+        max_retries: u32,
+        armed_budget: u32,
+        model_a: &ModelSpec,
+    ) -> (Arc<TestLease>, Scope, RecoveryExecution) {
+        let session_id = SessionId::new(session_id);
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        lease.set_route_model(Some(model_a.clone()), Vec::new());
+        let lease_dyn = lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(&session_id);
+        let mailbox = Arc::new(AgentMailbox::new(4));
+        let execution = prepare_root_turn(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent,
+            vec![model_a.clone()],
+            Some("sys".to_string()),
+            None,
+            None,
+            120_000,
+            120_000,
+            max_retries,
+            120_000,
+            4,
+            mailbox,
+        )
+        .await
+        .unwrap();
+        let turn_id = TurnId::new("turn-1");
+        let anchor = root_anchor(&session_id, &agent.agent_id, &turn_id, "record-1");
+        lease
+            .append_message(&agent.agent_id, anchored_user(&anchor, "input"))
+            .await
+            .unwrap();
+        let history = lease.load_messages(&agent.agent_id).await.unwrap();
+        execution
+            .record_input_boundary(
+                &scope,
+                &anchor,
+                &provenance(&anchor, &turn_id, "record-1"),
+                &history,
+                armed_budget,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+            .prepare_boundary(
+                &history,
+                &anchor,
+                AgentRecoveryPhase::Prepared,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .unwrap();
+        (lease, scope, execution)
+    }
+
+    #[tokio::test]
+    async fn fresh_root_captures_explicit_model_snapshot_and_children_stay_none() {
+        let session_id = SessionId::new("session-snapshot-capture");
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let model_a = named_model("pa", "ma");
+        let fallback = named_model("pa", "fa");
+        lease.set_route_model(Some(model_a.clone()), vec![fallback.clone()]);
+        let lease_dyn = lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(&session_id);
+        let execution = prepare_root_turn(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent,
+            vec![model_a.clone()],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            2,
+            120_000,
+            4,
+            Arc::new(AgentMailbox::new(4)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lease.recovery().unwrap().explicit_model_snapshot,
+            Some(SessionModelConfig {
+                primary: Some(model_a.clone()),
+                fallbacks: vec![fallback],
+            })
+        );
+        drop(execution);
+
+        // Present explicit snapshot with no primary is still Some(...), distinct from legacy None.
+        let no_primary_id = SessionId::new("session-snapshot-no-primary");
+        let no_primary_lease = Arc::new(TestLease::new(no_primary_id.clone()));
+        no_primary_lease.set_route_model(None, Vec::new());
+        let no_primary_dyn = no_primary_lease.as_lease();
+        let no_primary_scope = Scope::new_root(ConfigDocument::new());
+        prepare_root_turn(
+            &no_primary_dyn,
+            &no_primary_scope,
+            &no_primary_id,
+            &root_agent(&no_primary_id),
+            vec![model_a],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            2,
+            120_000,
+            4,
+            Arc::new(AgentMailbox::new(4)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            no_primary_lease.recovery().unwrap().explicit_model_snapshot,
+            Some(SessionModelConfig {
+                primary: None,
+                fallbacks: Vec::new(),
+            })
+        );
+
+        // A custom lease without route_metadata support leaves the basis absent (legacy).
+        let legacy_id = SessionId::new("session-snapshot-legacy");
+        let legacy_lease = Arc::new(TestLease::new(legacy_id.clone()));
+        let legacy_dyn = legacy_lease.as_lease();
+        let legacy_scope = Scope::new_root(ConfigDocument::new());
+        prepare_root_turn(
+            &legacy_dyn,
+            &legacy_scope,
+            &legacy_id,
+            &root_agent(&legacy_id),
+            vec![named_model("pa", "ma")],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            2,
+            120_000,
+            4,
+            Arc::new(AgentMailbox::new(4)),
+        )
+        .await
+        .unwrap();
+        assert!(legacy_lease
+            .recovery()
+            .unwrap()
+            .explicit_model_snapshot
+            .is_none());
+
+        let child = placeholder_child_record(
+            &session_id,
+            &AgentId::new("child-1"),
+            &agent.agent_id,
+            1,
+            ContextMode::Isolated,
+            None,
+            AgentLaunchKind::Direct,
+        )
+        .unwrap();
+        assert!(child.explicit_model_snapshot.is_none());
+    }
+
+    #[tokio::test]
+    async fn exhausted_attempt_preserves_safe_interruption_for_model_retarget() {
+        let model_a = named_model("pa", "ma");
+        let model_b = named_model("pb", "mb");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("session-natural-exhaustion", 2, 1, &model_a).await;
+        let lease_dyn = lease.as_lease();
+        let sid = lease.session_id().clone();
+        let aid = root_agent(&sid).agent_id;
+        let consumed = consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+        let anchor = consumed.latest_request_anchor.clone().unwrap();
+        let history = lease.load_messages(&aid).await.unwrap();
+        let retry = prepare_retry_execution(
+            &lease_dyn, &scope, &sid, &aid, Arc::clone(&execution.inner.mailbox), consumed,
+        ).unwrap();
+        retry.record_retry_attempt(
+            &scope, &anchor, &provenance(&anchor, &TurnId::new("retry"), "retry-record"),
+            &history, AgentArtifactSnapshot::default(),
+        ).await.unwrap();
+        retry.prepare_boundary(
+            &history, &anchor, AgentRecoveryPhase::Prepared, AgentArtifactSnapshot::default(),
+        ).await.unwrap();
+        retry.begin_model_dispatch().await.unwrap();
+        retry.note_retryable_interruption().await;
+        retry.finalize(&scope, TurnCompletionStatus::Failed, false).await.unwrap();
+        let exhausted = lease.recovery().unwrap();
+        assert_eq!(exhausted.retry.remaining_budget, 0);
+        assert_eq!(exhausted.retry.block_reason, Some(AgentRetryBlockReason::BudgetExhausted));
+        assert!(!exhausted.retry.eligible);
+        assert!(exhausted.terminal_outcome.unwrap().retryable_interruption);
+        assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+        lease.set_route_model(Some(model_b.clone()), Vec::new());
+        let retargeted = consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+        assert_eq!(retargeted.settings.models.candidates, vec![model_b]);
+        assert_eq!(retargeted.retry.remaining_budget, 1);
+    }
+
+    #[tokio::test]
+    async fn exhausted_unsettled_tool_dispatch_cannot_retarget() {
+        let model_a = named_model("pa", "ma");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("session-exhausted-tool", 2, 1, &model_a).await;
+        let lease_dyn = lease.as_lease();
+        let sid = lease.session_id().clone();
+        let aid = root_agent(&sid).agent_id;
+        let consumed = consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+        let history = lease.load_messages(&aid).await.unwrap();
+        let retry = prepare_retry_execution(
+            &lease_dyn, &scope, &sid, &aid, Arc::clone(&execution.inner.mailbox), consumed,
+        ).unwrap();
+        retry.begin_tool_dispatch(&history, AgentArtifactSnapshot::default()).await.unwrap();
+        retry.note_retryable_interruption().await;
+        retry.finalize(&scope, TurnCompletionStatus::Failed, false).await.unwrap();
+        let blocked = lease.recovery().unwrap();
+        assert_eq!(blocked.retry.block_reason, Some(AgentRetryBlockReason::UnknownOutcome));
+        assert!(!blocked.terminal_outcome.unwrap().retryable_interruption);
+        lease.set_route_model(Some(named_model("pb", "mb")), Vec::new());
+        assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+        assert_eq!(lease.recovery().unwrap().settings.models.candidates, vec![model_a]);
+    }
+
+    async fn finish_exhausted_retry(
+        lease: &Arc<TestLease>, scope: &Scope, execution: &RecoveryExecution,
+    ) -> AgentRecovery {
+        let lease_dyn = lease.as_lease();
+        let sid = lease.session_id().clone();
+        let aid = root_agent(&sid).agent_id;
+        let consumed = consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+        let history = lease.load_messages(&aid).await.unwrap();
+        let anchor = consumed.latest_request_anchor.clone().unwrap();
+        let retry = prepare_retry_execution(
+            &lease_dyn, scope, &sid, &aid, Arc::clone(&execution.inner.mailbox), consumed,
+        ).unwrap();
+        retry.prepare_boundary(
+            &history, &anchor, AgentRecoveryPhase::Prepared, AgentArtifactSnapshot::default(),
+        ).await.unwrap();
+        retry.begin_model_dispatch().await.unwrap();
+        retry.note_retryable_interruption().await;
+        retry.finalize(scope, TurnCompletionStatus::Failed, false).await.unwrap();
+        lease.recovery().unwrap()
+    }
+
+    #[tokio::test]
+    async fn exhausted_unsafe_phase_blocks_model_retarget() {
+        let a = named_model("pa", "ma");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("unsafe-after-exhaustion", 2, 1, &a).await;
+        finish_exhausted_retry(&lease, &scope, &execution).await;
+        let current = RecoveryExecution::from_scope(&scope).unwrap();
+        current.mark_block_reason(AgentRetryBlockReason::UnsafePhase).await.unwrap();
+        lease.set_route_model(Some(named_model("pb", "mb")), Vec::new());
+        let sid = lease.session_id().clone();
+        let aid = root_agent(&sid).agent_id;
+        assert!(consume_root_retry(&lease.as_lease(), &sid, &aid).await.is_err());
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.retry.block_reason, Some(AgentRetryBlockReason::UnsafePhase));
+        assert_eq!(record.settings.models.candidates, vec![a]);
+    }
+
+    #[tokio::test]
+    async fn pending_injection_barrier_blocks_model_retarget() {
+        let a = named_model("pa", "ma");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("pending-injection-retarget", 2, 1, &a).await;
+        finish_exhausted_retry(&lease, &scope, &execution).await;
+        let current = RecoveryExecution::from_scope(&scope).unwrap();
+        current.begin_injection_commit(&[DialogMessage::user("injected", 2)]).await.unwrap();
+        assert_eq!(lease.recovery().unwrap().phase, AgentRecoveryPhase::Idle);
+        lease.set_route_model(Some(named_model("pb", "mb")), Vec::new());
+        let sid = lease.session_id().clone();
+        let aid = root_agent(&sid).agent_id;
+        assert!(consume_root_retry(&lease.as_lease(), &sid, &aid).await.is_err());
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.retry.remaining_budget, 0);
+        assert_eq!(record.settings.models.candidates, vec![a]);
+    }
+
+    #[tokio::test]
+    async fn route_metadata_failure_does_not_consume_retry_or_arm_root() {
+        let a = named_model("pa", "ma");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("route-metadata-failure", 2, 1, &a).await;
+        let before = finish_exhausted_retry(&lease, &scope, &execution).await;
+        *lease.fail_route.lock().unwrap() = true;
+        let sid = lease.session_id().clone();
+        let agent = root_agent(&sid);
+        let lease_dyn = lease.as_lease();
+        assert!(consume_root_retry(&lease_dyn, &sid, &agent.agent_id).await.is_err());
+        assert_eq!(lease.recovery().unwrap(), before);
+        assert!(prepare_root_turn(
+            &lease_dyn, &scope, &sid, &agent, vec![a], None, None, None,
+            120_000, 120_000, 2, 120_000, 4, Arc::new(AgentMailbox::new(4)),
+        ).await.is_err());
+        assert_eq!(lease.recovery().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn root_retry_retarget_refreshes_budget_once_with_new_candidates() {
+        let model_a = named_model("pa", "ma");
+        let model_b = named_model("pb", "mb");
+        let fallback_b = named_model("pb", "fb");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("session-retarget-once", 2, 1, &model_a).await;
+        let lease_dyn = lease.as_lease();
+        let session_id = lease.session_id().clone();
+        let agent_id = root_agent(&session_id).agent_id;
+
+        let exhausted = finish_exhausted_retry(&lease, &scope, &execution).await;
+        assert_eq!(exhausted.retry.remaining_budget, 0);
+        assert_eq!(
+            exhausted.retry.block_reason,
+            Some(AgentRetryBlockReason::BudgetExhausted)
+        );
+        assert_eq!(
+            exhausted.explicit_model_snapshot.as_ref().and_then(|s| s.primary.clone()),
+            Some(model_a.clone())
+        );
+
+        // No model change: ordinary rejection without refill, on frozen A candidates.
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        let still_a = lease.recovery().unwrap();
+        assert_eq!(still_a.retry.remaining_budget, 0);
+        assert_eq!(still_a.settings.models.candidates, vec![model_a.clone()]);
+
+        // Commit an explicit switch to B whose candidates also change.
+        lease.set_route_model(Some(model_b.clone()), vec![fallback_b.clone()]);
+        let retargeted = consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            retargeted.settings.models.candidates,
+            vec![model_b.clone(), fallback_b.clone()]
+        );
+        assert_eq!(retargeted.retry.remaining_budget, 1); // max_retries - 1, spent once
+        assert_eq!(retargeted.settings.max_retries, 2);
+        assert!(retargeted.retry.block_reason.is_none());
+        assert!(!retargeted.retry.eligible);
+        assert_eq!(retargeted.phase, AgentRecoveryPhase::Idle);
+        assert!(retargeted.terminal_outcome.is_none());
+        assert_eq!(
+            retargeted.explicit_model_snapshot,
+            Some(SessionModelConfig {
+                primary: Some(model_b.clone()),
+                fallbacks: vec![fallback_b.clone()],
+            })
+        );
+        assert_eq!(retargeted.settings.system_prompt, exhausted.settings.system_prompt);
+        assert_eq!(retargeted.settings.temperature, exhausted.settings.temperature);
+        assert_eq!(retargeted.settings.max_tokens, exhausted.settings.max_tokens);
+        assert_eq!(
+            retargeted.settings.request_timeout_ms,
+            exhausted.settings.request_timeout_ms
+        );
+        assert_eq!(
+            retargeted.settings.streaming_timeout_ms,
+            exhausted.settings.streaming_timeout_ms
+        );
+        assert_eq!(
+            retargeted.settings.tool_batch_timeout_ms,
+            exhausted.settings.tool_batch_timeout_ms
+        );
+        assert_eq!(retargeted.ceiling, exhausted.ceiling);
+        assert_eq!(
+            retargeted.retry.remaining_iterations,
+            exhausted.retry.remaining_iterations
+        );
+        assert_eq!(lease.recovery().unwrap(), retargeted);
+
+        // A second retry with no intervening model change never refills again.
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        let after_repeat = lease.recovery().unwrap();
+        assert_eq!(after_repeat.retry.remaining_budget, 1);
+        assert_eq!(
+            after_repeat.settings.models.candidates,
+            vec![model_b, fallback_b]
+        );
+        assert_eq!(
+            after_repeat.explicit_model_snapshot,
+            retargeted.explicit_model_snapshot
+        );
+    }
+
+    #[tokio::test]
+    async fn root_retry_retarget_max_retries_one_never_refills_twice() {
+        let model_a = named_model("pa", "ma");
+        let model_b = named_model("pb", "mb");
+        let (lease, scope, execution) =
+            interrupted_root_on_model("session-retarget-max-one", 1, 1, &model_a).await;
+        let lease_dyn = lease.as_lease();
+        let session_id = lease.session_id().clone();
+        let agent_id = root_agent(&session_id).agent_id;
+        finish_exhausted_retry(&lease, &scope, &execution).await;
+
+        lease.set_route_model(Some(model_b.clone()), Vec::new());
+        let retargeted = consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .unwrap();
+        assert_eq!(retargeted.settings.models.candidates, vec![model_b]);
+        assert_eq!(retargeted.retry.remaining_budget, 0);
+        assert_eq!(
+            retargeted.retry.block_reason,
+            Some(AgentRetryBlockReason::BudgetExhausted)
+        );
+
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        let persisted = lease.recovery().unwrap();
+        assert_eq!(persisted.retry.remaining_budget, 0);
+        assert_eq!(
+            persisted.retry.block_reason,
+            Some(AgentRetryBlockReason::BudgetExhausted)
+        );
+        assert_eq!(persisted.explicit_model_snapshot, retargeted.explicit_model_snapshot);
+    }
+
+    #[tokio::test]
+    async fn root_retry_retarget_ordinary_fallback_and_fail_closed_cases() {
+        let model_a = named_model("pa", "ma");
+        let model_b = named_model("pb", "mb");
+
+        // A->B->A back to last executed snapshot A and legacy None never retarget.
+        {
+            let (lease, _scope, _execution) =
+                interrupted_root_on_model("session-retarget-aba", 2, 1, &model_a).await;
+            let lease_dyn = lease.as_lease();
+            let sid = lease.session_id().clone();
+            let aid = root_agent(&sid).agent_id;
+            consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+            lease.set_route_model(Some(model_b.clone()), Vec::new());
+            lease.set_route_model(Some(model_a.clone()), Vec::new());
+            assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+            let rec = lease.recovery().unwrap();
+            assert_eq!(rec.settings.models.candidates, vec![model_a.clone()]);
+            assert_eq!(rec.retry.remaining_budget, 0);
+
+            // Legacy record lacking explicit_model_snapshot never qualifies even on a real switch.
+            lease.set_route_model(Some(model_b.clone()), Vec::new());
+            let mut legacy = rec.clone();
+            legacy.explicit_model_snapshot = None;
+            *lease.recovery.lock().unwrap() = Some(legacy);
+            assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+            let rec = lease.recovery().unwrap();
+            assert!(rec.explicit_model_snapshot.is_none());
+            assert_eq!(rec.settings.models.candidates, vec![model_a.clone()]);
+            assert_eq!(rec.retry.remaining_budget, 0);
+
+            // Candidate-only difference with an unchanged explicit snapshot never retargets.
+            let mut candidate_only = rec.clone();
+            candidate_only.explicit_model_snapshot = Some(SessionModelConfig {
+                primary: Some(model_b.clone()),
+                fallbacks: Vec::new(),
+            });
+            *lease.recovery.lock().unwrap() = Some(candidate_only);
+            assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+            assert_eq!(
+                lease.recovery().unwrap().settings.models.candidates,
+                vec![model_a.clone()]
+            );
+        }
+
+        // Sticky non-budget block reasons survive a model switch without refill.
+        {
+            let (lease, _scope, _execution) =
+                interrupted_root_on_model("session-retarget-sticky", 2, 1, &model_a).await;
+            let lease_dyn = lease.as_lease();
+            let sid = lease.session_id().clone();
+            let aid = root_agent(&sid).agent_id;
+            let mut blocked = consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+            blocked.retry.block_reason = Some(AgentRetryBlockReason::UnknownOutcome);
+            *lease.recovery.lock().unwrap() = Some(blocked);
+            lease.set_route_model(Some(model_b.clone()), Vec::new());
+            assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+            let rec = lease.recovery().unwrap();
+            assert_eq!(
+                rec.retry.block_reason,
+                Some(AgentRetryBlockReason::UnknownOutcome)
+            );
+            assert_eq!(rec.settings.models.candidates, vec![model_a.clone()]);
+            assert_eq!(rec.retry.remaining_budget, 0);
+        }
+
+        // Non-boundary Idle phase with remaining budget falls back to old candidates without refill.
+        {
+            let (lease, _scope, _execution) =
+                interrupted_root_on_model("session-retarget-unsafe-phase", 2, 2, &model_a).await;
+            let lease_dyn = lease.as_lease();
+            let sid = lease.session_id().clone();
+            let aid = root_agent(&sid).agent_id;
+            let consumed = consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+            assert_eq!(consumed.retry.remaining_budget, 1);
+            lease.set_route_model(Some(model_b.clone()), Vec::new());
+            assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+            let rec = lease.recovery().unwrap();
+            assert_eq!(rec.settings.models.candidates, vec![model_a.clone()]);
+            assert_eq!(rec.retry.remaining_budget, 1);
+            assert_eq!(
+                rec.explicit_model_snapshot.as_ref().and_then(|s| s.primary.clone()),
+                Some(model_a.clone())
+            );
+        }
+
+        // Malformed reserved model metadata fails closed with zero consumption.
+        {
+            let (lease, _scope, _execution) =
+                interrupted_root_on_model("session-retarget-bad-meta", 2, 1, &model_a).await;
+            let lease_dyn = lease.as_lease();
+            let sid = lease.session_id().clone();
+            let aid = root_agent(&sid).agent_id;
+            consume_root_retry(&lease_dyn, &sid, &aid).await.unwrap();
+            let mut raw = BTreeMap::new();
+            raw.insert(
+                rcode_protocol::session_metadata_keys::MODEL.to_string(),
+                "not-a-model-spec".to_string(),
+            );
+            lease.set_route_metadata_raw(raw);
+            let before = lease.recovery().unwrap();
+            assert!(consume_root_retry(&lease_dyn, &sid, &aid).await.is_err());
+            assert_eq!(lease.recovery().unwrap(), before);
+        }
     }
 
     #[tokio::test]

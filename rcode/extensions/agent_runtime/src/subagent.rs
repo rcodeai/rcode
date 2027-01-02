@@ -3850,6 +3850,7 @@ mod report_continuation_quota_tests {
                 status: TurnCompletionStatus::Completed,
                 retryable_interruption: false,
             }),
+            explicit_model_snapshot: None,
         };
         record.validate().expect("valid terminal child recovery");
         let registration = ChildConversation {

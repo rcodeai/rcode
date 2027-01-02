@@ -6,7 +6,7 @@
 
 use crate::{
     AgentId, AgentMailboxMessage, ArtifactEntry, ArtifactStore, ContextMode,
-    DialogMessage, ModelSpec, SessionId, TurnCompletionStatus, TurnDisplayAnchor,
+    DialogMessage, ModelSpec, SessionId, SessionModelConfig, TurnCompletionStatus, TurnDisplayAnchor,
     TurnDisplayAnchorKind, TurnId, WorkspaceCeiling,
 };
 use rcode_core::{CoreError, CoreResult};
@@ -516,6 +516,10 @@ pub struct AgentRecovery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     pub settings: AgentRecoverySettings,
+    /// Explicit session model configuration captured when the root request was armed; legacy
+    /// records without this field decode to `None` and never qualify for model retarget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_model_snapshot: Option<SessionModelConfig>,
     pub ceiling: AgentRecoveryCeiling,
     pub mailbox: AgentMailboxSnapshot,
     pub shared_artifacts: AgentArtifactSnapshot,
@@ -902,9 +906,30 @@ impl AgentRecovery {
             ));
         }
 
+        let retarget_transition = self
+            .explicit_model_snapshot
+            .as_ref()
+            .is_some_and(|current_explicit| {
+                if !root_retry_retarget_eligible(
+                    previous,
+                    current_explicit,
+                    &self.settings.models.candidates,
+                ) {
+                    return false;
+                }
+                let mut expected = previous.clone();
+                apply_root_retry_model_retarget(
+                    &mut expected,
+                    current_explicit,
+                    &self.settings.models.candidates,
+                );
+                self == &expected && expected.validate().is_ok()
+            });
+
         let same_request = self.latest_request_anchor == previous.latest_request_anchor;
         if (same_request || self.launch_kind != AgentLaunchKind::Root)
-            && (self.settings != previous.settings || self.ceiling != previous.ceiling)
+            && ((!retarget_transition && self.settings != previous.settings)
+                || self.ceiling != previous.ceiling)
         {
             return Err(recovery_error(
                 "recovery effective settings or ceilings changed",
@@ -932,7 +957,7 @@ impl AgentRecovery {
             .validate_progress_from(&previous.shared_artifacts)?;
 
         if same_request {
-            if self.retry.remaining_budget > previous.retry.remaining_budget {
+            if !retarget_transition && self.retry.remaining_budget > previous.retry.remaining_budget {
                 return Err(recovery_error(
                     "retry budget increased within the same logical request",
                 ));
@@ -1034,6 +1059,78 @@ impl AgentRecovery {
     }
 }
 
+/// Whether an explicit session model change qualifies to retarget and renew this root retry.
+///
+/// Spec: PROTO-API-06, AGT-API-04/05
+pub fn root_retry_retarget_eligible(
+    recovery: &AgentRecovery,
+    current_explicit: &SessionModelConfig,
+    current_candidates: &[ModelSpec],
+) -> bool {
+    if recovery.validate().is_err() || recovery.launch_kind != AgentLaunchKind::Root {
+        return false;
+    }
+    let snapshot_differs = recovery
+        .explicit_model_snapshot
+        .as_ref()
+        .is_some_and(|recorded| recorded != current_explicit);
+    if !snapshot_differs {
+        return false;
+    }
+    if current_candidates.is_empty()
+        || current_candidates == recovery.settings.models.candidates.as_slice()
+    {
+        return false;
+    }
+    if recovery.settings.max_retries == 0 || recovery.retry.remaining_iterations == 0 {
+        return false;
+    }
+    if !matches!(
+        recovery.retry.block_reason,
+        None | Some(AgentRetryBlockReason::BudgetExhausted)
+    ) {
+        return false;
+    }
+    if let Some(outcome) = recovery.terminal_outcome {
+        if !outcome.retryable_interruption {
+            return false;
+        }
+    }
+    recovery.phase.is_committed_boundary()
+        || (recovery.phase == AgentRecoveryPhase::Terminal
+            && recovery
+                .terminal_outcome
+                .is_some_and(|outcome| outcome.retryable_interruption))
+}
+
+/// Applies the deterministic root model-retarget transition when eligible, leaving the record
+/// unmodified and returning `false` otherwise.
+///
+/// Spec: PROTO-API-06, AGT-API-04/05
+pub fn apply_root_retry_model_retarget(
+    recovery: &mut AgentRecovery,
+    current_explicit: &SessionModelConfig,
+    current_candidates: &[ModelSpec],
+) -> bool {
+    if !root_retry_retarget_eligible(recovery, current_explicit, current_candidates) {
+        return false;
+    }
+    recovery.settings.models = AgentModelSettings {
+        candidates: current_candidates.to_vec(),
+    };
+    recovery.explicit_model_snapshot = Some(current_explicit.clone());
+    recovery.retry.remaining_budget = recovery.settings.max_retries - 1;
+    recovery.retry.eligible = false;
+    recovery.retry.block_reason = if recovery.retry.remaining_budget == 0 {
+        Some(AgentRetryBlockReason::BudgetExhausted)
+    } else {
+        None
+    };
+    recovery.phase = AgentRecoveryPhase::Idle;
+    recovery.terminal_outcome = None;
+    true
+}
+
 /// Validates a stored recovery record against expected session and agent identities.
 pub fn validate_agent_recovery_record(
     recovery: &AgentRecovery,
@@ -1095,6 +1192,7 @@ mod tests {
             },
             mailbox: AgentMailboxSnapshot::default(),
             shared_artifacts: AgentArtifactSnapshot::default(),
+            explicit_model_snapshot: None,
             latest_request_anchor: Some(TurnDisplayAnchor {
                 session_id,
                 agent_id,

@@ -54,6 +54,7 @@ fn child_recovery() -> AgentRecovery {
             max_retries: 3,
             tool_batch_timeout_ms: 90_000,
         },
+        explicit_model_snapshot: None,
         ceiling: AgentRecoveryCeiling {
             allowed_tools: Some(vec!["read_file".to_string(), "write_file".to_string()]),
             max_iterations: 8,
@@ -864,4 +865,490 @@ fn create_only_subagent_spec_has_no_resume_target_on_the_wire() {
     };
     let encoded = serde_json::to_value(&spec).expect("serialize spec");
     assert!(encoded.get("resume_agent_id").is_none());
+}
+
+fn alt_model() -> ModelSpec {
+    ModelSpec {
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-4".to_string(),
+        thinking_level: Some(ThinkingLevel::Medium),
+    }
+}
+
+fn root_retarget_record() -> AgentRecovery {
+    let session_id = SessionId::new("session-1");
+    let agent_id = AgentId::new("session-1.agent-0");
+    AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        launch_kind: AgentLaunchKind::Root,
+        parent_agent_id: None,
+        depth: 0,
+        context_mode: ContextMode::Isolated,
+        role: None,
+        settings: AgentRecoverySettings {
+            system_prompt: Some("root prompt".to_string()),
+            models: AgentModelSettings {
+                candidates: vec![model()],
+            },
+            temperature: None,
+            max_tokens: Some(4096),
+            request_timeout_ms: 45_000,
+            streaming_timeout_ms: None,
+            max_retries: 3,
+            tool_batch_timeout_ms: 90_000,
+        },
+        explicit_model_snapshot: Some(SessionModelConfig {
+            primary: Some(model()),
+            fallbacks: Vec::new(),
+        }),
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: None,
+            max_iterations: 8,
+            timeout_ms: None,
+            workspace_policy: None,
+        },
+        mailbox: AgentMailboxSnapshot::default(),
+        shared_artifacts: AgentArtifactSnapshot::default(),
+        latest_request_anchor: Some(TurnDisplayAnchor {
+            session_id,
+            agent_id,
+            turn_id: TurnId::new("turn-root-1"),
+            record_id: "root-record-1".to_string(),
+            root_record_id: "root-record-1".to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+            kind: TurnDisplayAnchorKind::ExecutionInput,
+            root_reply_ordinal: None,
+            interval_index: None,
+        }),
+        history_binding: AgentHistoryBinding {
+            message_count: 1,
+            digest: DIGEST_ONE.to_string(),
+        },
+        phase: AgentRecoveryPhase::Prepared,
+        retry: AgentRetryState {
+            remaining_budget: 0,
+            remaining_iterations: 6,
+            eligible: false,
+            block_reason: Some(AgentRetryBlockReason::BudgetExhausted),
+            provenance: None,
+        },
+        retry_links: Vec::new(),
+        terminal_outcome: None,
+    }
+}
+
+fn new_explicit() -> SessionModelConfig {
+    SessionModelConfig {
+        primary: Some(alt_model()),
+        fallbacks: Vec::new(),
+    }
+}
+
+#[test]
+fn explicit_model_snapshot_serde_and_legacy_decoding() {
+    let record = root_retarget_record();
+    record.validate().expect("valid root record");
+    let encoded = serde_json::to_value(&record).expect("serialize record");
+    assert_eq!(encoded["version"], json!(1));
+    assert_eq!(
+        encoded["explicit_model_snapshot"]["primary"]["model"],
+        json!("gpt-4o")
+    );
+    let mut legacy = encoded.clone();
+    legacy
+        .as_object_mut()
+        .expect("object")
+        .remove("explicit_model_snapshot");
+    let decoded_legacy: AgentRecovery =
+        serde_json::from_value(legacy).expect("decode legacy record");
+    assert_eq!(decoded_legacy.explicit_model_snapshot, None);
+    decoded_legacy.validate().expect("legacy record validates");
+    assert!(!root_retry_retarget_eligible(
+        &decoded_legacy,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    let mut no_snapshot = record.clone();
+    no_snapshot.explicit_model_snapshot = None;
+    let encoded_none = serde_json::to_value(&no_snapshot).expect("serialize None snapshot");
+    assert!(encoded_none.get("explicit_model_snapshot").is_none());
+
+    let mut none_primary = record.clone();
+    none_primary.explicit_model_snapshot = Some(SessionModelConfig {
+        primary: None,
+        fallbacks: Vec::new(),
+    });
+    let roundtrip: AgentRecovery = serde_json::from_value(
+        serde_json::to_value(&none_primary).expect("serialize Some(primary=None)"),
+    )
+    .expect("decode Some(primary=None)");
+    assert_eq!(roundtrip, none_primary);
+    assert!(roundtrip.explicit_model_snapshot.is_some());
+
+    let mut unknown = encoded;
+    unknown
+        .as_object_mut()
+        .expect("object")
+        .insert("unknown_field".to_string(), json!(true));
+    assert!(serde_json::from_value::<AgentRecovery>(unknown).is_err());
+}
+
+#[test]
+fn root_retry_retarget_eligibility_matrix() {
+    let base = root_retarget_record();
+    assert!(root_retry_retarget_eligible(
+        &base,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    // Same snapshot: even changed effective/default candidates never qualify.
+    let same_snapshot_explicit = base.explicit_model_snapshot.clone().unwrap();
+    assert!(!root_retry_retarget_eligible(
+        &base,
+        &same_snapshot_explicit,
+        &[alt_model()]
+    ));
+
+    // Switching back so recorded snapshot equals current_explicit is no difference even
+    // when effective candidates differ from the recorded settings candidates.
+    let mut switched_back = base.clone();
+    let other_explicit = SessionModelConfig {
+        primary: Some(alt_model()),
+        fallbacks: Vec::new(),
+    };
+    switched_back.explicit_model_snapshot = Some(other_explicit.clone());
+    assert!(!root_retry_retarget_eligible(
+        &switched_back,
+        &other_explicit,
+        &[alt_model()]
+    ));
+
+    // Unchanged or empty candidates never qualify despite snapshot difference.
+    assert!(!root_retry_retarget_eligible(
+        &base,
+        &new_explicit(),
+        &base.settings.models.candidates
+    ));
+    assert!(!root_retry_retarget_eligible(
+        &base,
+        &new_explicit(),
+        &[]
+    ));
+
+    // A present `primary = None` snapshot basis is distinct from legacy None.
+    let mut none_primary_basis = base.clone();
+    none_primary_basis.explicit_model_snapshot = Some(SessionModelConfig {
+        primary: None,
+        fallbacks: Vec::new(),
+    });
+    assert!(root_retry_retarget_eligible(
+        &none_primary_basis,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    // Zero max_retries never refills.
+    let mut zero_max = base.clone();
+    zero_max.settings.max_retries = 0;
+    assert!(zero_max.validate().is_ok());
+    assert!(!root_retry_retarget_eligible(
+        &zero_max,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    // Child launch never retargets even when fields otherwise differ.
+    let mut child = child_recovery();
+    child.explicit_model_snapshot = Some(SessionModelConfig {
+        primary: Some(model()),
+        fallbacks: Vec::new(),
+    });
+    assert!(child.validate().is_ok());
+    assert!(!root_retry_retarget_eligible(
+        &child,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    // Non-boundary phases and non-retryable terminal outcomes are excluded.
+    for phase in [
+        AgentRecoveryPhase::Idle,
+        AgentRecoveryPhase::ModelDispatching,
+        AgentRecoveryPhase::ToolDispatching,
+    ] {
+        let mut record = base.clone();
+        record.phase = phase;
+        assert!(record.validate().is_ok(), "{phase:?} fixture valid");
+        assert!(!root_retry_retarget_eligible(
+            &record,
+            &new_explicit(),
+            &[alt_model()]
+        ));
+    }
+    let mut non_retryable_terminal = base.clone();
+    non_retryable_terminal.phase = AgentRecoveryPhase::Terminal;
+    non_retryable_terminal.terminal_outcome = Some(AgentTerminalOutcome {
+        status: TurnCompletionStatus::Failed,
+        retryable_interruption: false,
+    });
+    assert!(non_retryable_terminal.validate().is_ok());
+    assert!(!root_retry_retarget_eligible(
+        &non_retryable_terminal,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    // Retryable terminal interruption qualifies and clears on apply.
+    let mut retryable_terminal = base.clone();
+    retryable_terminal.phase = AgentRecoveryPhase::Terminal;
+    retryable_terminal.terminal_outcome = Some(AgentTerminalOutcome {
+        status: TurnCompletionStatus::Failed,
+        retryable_interruption: true,
+    });
+    assert!(retryable_terminal.validate().is_ok());
+    assert!(root_retry_retarget_eligible(
+        &retryable_terminal,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+    let mut applied_terminal = retryable_terminal.clone();
+    assert!(apply_root_retry_model_retarget(
+        &mut applied_terminal,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+    assert_eq!(applied_terminal.phase, AgentRecoveryPhase::Idle);
+    assert_eq!(applied_terminal.terminal_outcome, None);
+    applied_terminal.validate().expect("valid after terminal retarget");
+
+    // Sticky and non-budget block reasons never clear.
+    for reason in [
+        AgentRetryBlockReason::UnknownOutcome,
+        AgentRetryBlockReason::DescendantUncertainty,
+        AgentRetryBlockReason::UnverifiedFreshness,
+        AgentRetryBlockReason::Mismatch,
+        AgentRetryBlockReason::Completed,
+        AgentRetryBlockReason::MaxIterationsReached,
+        AgentRetryBlockReason::UnsafePhase,
+    ] {
+        let mut record = base.clone();
+        record.retry.block_reason = Some(reason);
+        assert!(record.validate().is_ok(), "{reason:?} fixture valid");
+        assert!(!root_retry_retarget_eligible(
+            &record,
+            &new_explicit(),
+            &[alt_model()]
+        ));
+    }
+
+    // Zero remaining logical iterations never retarget.
+    let mut zero_iterations = base.clone();
+    zero_iterations.phase = AgentRecoveryPhase::Committed;
+    zero_iterations.retry.remaining_iterations = 0;
+    assert!(zero_iterations.validate().is_ok());
+    assert!(!root_retry_retarget_eligible(
+        &zero_iterations,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+}
+
+#[test]
+fn exhausted_interruption_retargets_without_weakening_safety_gates() {
+    for status in [TurnCompletionStatus::Failed, TurnCompletionStatus::Cancelled] {
+        let mut exhausted = root_retarget_record();
+        exhausted.phase = AgentRecoveryPhase::Terminal;
+        exhausted.terminal_outcome = Some(AgentTerminalOutcome {
+            status,
+            retryable_interruption: true,
+        });
+        exhausted.validate().expect("exhausted interruption is valid");
+        let mut retargeted = exhausted.clone();
+        assert!(apply_root_retry_model_retarget(
+            &mut retargeted,
+            &new_explicit(),
+            &[alt_model()]
+        ));
+        assert_eq!(retargeted.retry.remaining_budget, 2);
+        retargeted
+            .validate_progress_from(&exhausted)
+            .expect("exhausted interruption permits exact retarget");
+
+        for reason in [
+            AgentRetryBlockReason::UnknownOutcome,
+            AgentRetryBlockReason::DescendantUncertainty,
+            AgentRetryBlockReason::UnverifiedFreshness,
+            AgentRetryBlockReason::Mismatch,
+            AgentRetryBlockReason::UnsafePhase,
+        ] {
+            let mut blocked = exhausted.clone();
+            blocked.retry.block_reason = Some(reason);
+            let original = blocked.clone();
+            assert!(!apply_root_retry_model_retarget(
+                &mut blocked,
+                &new_explicit(),
+                &[alt_model()]
+            ));
+            assert_eq!(blocked, original);
+        }
+        let mut disabled = exhausted.clone();
+        disabled.settings.max_retries = 0;
+        assert!(!root_retry_retarget_eligible(&disabled, &new_explicit(), &[alt_model()]));
+        let mut non_retryable = exhausted;
+        non_retryable.terminal_outcome.as_mut().unwrap().retryable_interruption = false;
+        assert!(!root_retry_retarget_eligible(&non_retryable, &new_explicit(), &[alt_model()]));
+    }
+}
+
+#[test]
+fn apply_root_retry_model_retarget_mutates_exact_fields_and_budget() {
+    let base = root_retarget_record();
+    let mut applied = base.clone();
+    assert!(apply_root_retry_model_retarget(
+        &mut applied,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+
+    let mut expected = base.clone();
+    expected.settings.models = AgentModelSettings {
+        candidates: vec![alt_model()],
+    };
+    expected.explicit_model_snapshot = Some(new_explicit());
+    expected.retry.remaining_budget = 2; // max_retries (3) - 1
+    expected.retry.eligible = false;
+    expected.retry.block_reason = None;
+    expected.phase = AgentRecoveryPhase::Idle;
+    expected.terminal_outcome = None;
+    assert_eq!(applied, expected);
+    assert_eq!(applied.settings.max_retries, 3);
+    assert_eq!(applied.retry.remaining_iterations, 6);
+    applied
+        .validate_for(&base.session_id, &base.agent_id)
+        .expect("retargeted record validates for identity");
+
+    // Immediate second retry without another model change observes no snapshot difference.
+    let after_first = applied.clone();
+    assert!(!apply_root_retry_model_retarget(
+        &mut applied,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+    assert_eq!(applied, after_first);
+
+    // max_retries = 1 spends the single restored attempt immediately.
+    let mut single = base.clone();
+    single.settings.max_retries = 1;
+    assert!(apply_root_retry_model_retarget(
+        &mut single,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+    assert_eq!(single.retry.remaining_budget, 0);
+    assert_eq!(
+        single.retry.block_reason,
+        Some(AgentRetryBlockReason::BudgetExhausted)
+    );
+    single.validate().expect("valid single-budget retarget");
+
+    // Ineligible apply is a pure no-op.
+    let mut legacy = base.clone();
+    legacy.explicit_model_snapshot = None;
+    let before = legacy.clone();
+    assert!(!apply_root_retry_model_retarget(
+        &mut legacy,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+    assert_eq!(legacy, before);
+}
+
+#[test]
+fn validate_progress_from_admits_only_deterministic_retarget() {
+    let previous = root_retarget_record();
+    let mut next = previous.clone();
+    assert!(apply_root_retry_model_retarget(
+        &mut next,
+        &new_explicit(),
+        &[alt_model()]
+    ));
+    next.validate_progress_from(&previous)
+        .expect("exact retarget transition is admitted");
+    next.validate_for(&previous.session_id, &previous.agent_id)
+        .expect("retarget candidate validates for identity");
+
+    // Collateral non-model settings change.
+    let mut bad_settings = next.clone();
+    bad_settings.settings.request_timeout_ms = 60_000;
+    assert!(bad_settings.validate().is_ok());
+    assert!(bad_settings.validate_progress_from(&previous).is_err());
+
+    // Collateral max_retries change.
+    let mut bad_max_retries = next.clone();
+    bad_max_retries.settings.max_retries = 5;
+    assert!(bad_max_retries.validate().is_ok());
+    assert!(bad_max_retries.validate_progress_from(&previous).is_err());
+
+    // Collateral ceiling change.
+    let mut bad_ceiling = next.clone();
+    bad_ceiling.ceiling.max_iterations = 9;
+    assert!(bad_ceiling.validate().is_ok());
+    assert!(bad_ceiling.validate_progress_from(&previous).is_err());
+
+    // Collateral remaining_iterations decrease (would otherwise pass monotonicity).
+    let mut bad_iterations = next.clone();
+    bad_iterations.retry.remaining_iterations = 5;
+    assert!(bad_iterations.validate().is_ok());
+    assert!(bad_iterations.validate_progress_from(&previous).is_err());
+
+    // Collateral appended retry_links entry (would otherwise pass prefix check).
+    let mut bad_links = next.clone();
+    let anchor = previous.latest_request_anchor.clone().unwrap();
+    bad_links.retry_links.push(AgentRetryProvenance {
+        original_input_anchor: anchor,
+        attempt_turn_id: TurnId::new("turn-attempt-extra"),
+        attempt_record_id: "attempt-record-extra".to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+    });
+    assert!(bad_links.validate().is_ok());
+    assert!(bad_links.validate_progress_from(&previous).is_err());
+
+    // Collateral history_binding advance (would otherwise pass count monotonicity).
+    let mut bad_binding = next.clone();
+    bad_binding.history_binding =
+        AgentHistoryBinding::new(2, "cd".repeat(32)).expect("valid digest");
+    assert!(bad_binding.validate().is_ok());
+    assert!(bad_binding.validate_progress_from(&previous).is_err());
+
+    // Invalid latest_request_anchor collateral mutation.
+    let mut bad_anchor = next.clone();
+    bad_anchor
+        .latest_request_anchor
+        .as_mut()
+        .expect("anchor")
+        .record_id = "other-record".to_string();
+    assert!(bad_anchor.validate_progress_from(&previous).is_err());
+
+    // Non-exact phase or block_reason diverges from deterministic expected state.
+    let mut bad_block = next.clone();
+    bad_block.retry.block_reason = Some(AgentRetryBlockReason::Mismatch);
+    assert!(bad_block.validate_progress_from(&previous).is_err());
+
+    // Ordinary non-retarget transitions keep rejecting settings/budget growth.
+    let mut ordinary = previous.clone();
+    ordinary.retry.remaining_budget = 1;
+    assert!(ordinary.validate().is_ok());
+    assert!(ordinary.validate_progress_from(&previous).is_err());
+    let mut ordinary_settings = previous.clone();
+    ordinary_settings.phase = AgentRecoveryPhase::Idle;
+    ordinary_settings.retry.block_reason = None;
+    ordinary_settings.settings.request_timeout_ms = 60_000;
+    assert!(ordinary_settings.validate().is_ok());
+    assert!(ordinary_settings.validate_progress_from(&previous).is_err());
 }

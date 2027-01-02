@@ -611,6 +611,7 @@ pub fn direct_child_recovery(
         },
         retry_links: Vec::new(),
         terminal_outcome: None,
+        explicit_model_snapshot: None,
     }
 }
 

@@ -251,7 +251,7 @@ If explicitly subscribed, a client may separately receive the actual `session.tu
 
 `turn.retry` returns the same direct terminal result using a fresh turn ID and no new input, and rejects ineligible requests without creating, attaching, queueing, or dispatching work. It is never invoked automatically on startup, cancellation, or process loss.
 
-Like `/retry` in the CLI, it appends no duplicate user input, replays committed history without re-executing previously dispatched tool calls, and preserves pending mailbox and shared artifact state.
+Like `/retry` in the CLI, it appends no duplicate user input, replays committed history without re-executing previously dispatched tool calls, and preserves pending mailbox and shared artifact state. It also shares the root-only model-switch retarget rule: an explicit model change that alters both the explicit model snapshot and effective candidates can admit a retry with `max_retries > 0` despite prior budget exhaustion, spending one fresh budget and using the new candidates while keeping all non-budget safety gates unchanged.
 
 Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, and replay. Caller `turn_id` values, including legacy and repeated labels, remain valid; `record_id` identifies each new retry or resume execution, and each displayed turn keeps its own response interval and anchor.
 

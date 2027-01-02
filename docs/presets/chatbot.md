@@ -693,6 +693,8 @@ It succeeds only when the request is proven retryable. Each of the following is 
 
 `/retry` takes no input, appends no duplicate user message, never reruns previously dispatched tool calls, and starts a new execution with a fresh turn ID and journal record under normal turn lifecycle, cancellation, and source correlation.
 
+Exception to retry-budget exhaustion: after an explicit session model change, `/retry` can still admit a root retry with `max_retries > 0` and remaining iterations when both the explicit model snapshot and effective candidate list differ from the last execution and all non-budget safety gates pass. It dispatches with the new candidates and sets remaining budget to `max_retries - 1`. Config-only reloads, candidate-only changes, `A → B → A` reversions, immediate repeat `/retry` calls, snapshot-less legacy records, and child retries never refill budget (`AGT-API-04/05`).
+
 Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, and replay. `turn_id` remains a caller correlation label, including legacy or repeated values; `record_id` identifies each execution.
 
 Rejection is reported as private feedback without changing the conversation transcript; CLI input recall is separate from conversation history.

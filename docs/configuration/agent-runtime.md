@@ -327,6 +327,12 @@ Requests in the following cases are rejected before dispatch, hook execution, or
 
 The retry consumes its budget and clears old eligibility before any new attempt or side effect. It never reruns input hooks, replays committed history without re-executing previously dispatched tool calls, appends no duplicate user input, and fails closed if recovery state cannot be persisted.
 
+One narrow exception refreshes budget and replaces candidates: a manual root retry (`/retry` or `turn.retry`) after an explicit session model change. Both the recorded explicit model snapshot and the resolved effective candidate list (`primary` then `fallbacks`) must differ from the last execution, and `max_retries` must be greater than `0`. All non-budget safety gates must still pass: safe boundary or retryable terminal phase, intact history and provenance bindings, remaining iterations, and no block reason other than budget exhaustion.
+
+On an admitted retarget, the attempt runs with the new candidates and a budget of `max_retries - 1` (so `max_retries = 1` leaves budget immediately exhausted). Other settings, the `max_retries` setting itself, and the iteration ceiling stay frozen. Retargeting does not bypass provider availability, native continuation or pin compatibility, or prompt-cache binding, and never falls back to the old target if the new one is unavailable or incompatible.
+
+Budget is not refilled by pure configuration reloads, candidate-only drift without an explicit model change, switching `A → B → A` back to the last executed model, or repeating `/retry` without another explicit model change. Legacy records without a snapshot, zero-`max_retries` requests, sticky non-budget blocks, and all child retries keep ordinary consume/reject behavior.
+
 Pending inbox messages and the one session-wide artifact store are preserved; live claims, quota permits, active turns, and leases are not restored.
 
 No retry runs automatically on startup, cancellation, or process loss. Each input-free retry records trusted provenance linking the attempt to the original input anchor and its own parent lineage.
