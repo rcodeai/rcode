@@ -243,6 +243,7 @@ impl TrustStore {
         *self.store.write().unwrap_or_else(|p| p.into_inner()) = Some(store);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_storage_enabled(&self, enabled: bool) {
         self.storage_enabled.store(enabled, Ordering::Release);
     }
