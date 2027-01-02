@@ -136,7 +136,35 @@ pub(crate) fn render_compact_detail(
     out
 }
 
-fn render_full_schema(context_server: &str, entry: &PublishedTool) -> String {
+#[derive(Serialize)]
+struct InstructionsJson<'a> {
+    source: &'a str,
+    text: &'a str,
+}
+
+/// Appends the whole `"instructions"` object before the closing brace of an already-rendered JSON object.
+fn append_instructions(base: &str, source: &str, text: &str) -> String {
+    let mut out = String::with_capacity(base.len() + 64 + text.len());
+    if let Some(head) = base.strip_suffix('}') {
+        out.push_str(head);
+    } else {
+        out.push_str(base);
+    }
+    out.push_str(",\"instructions\":");
+    if let Ok(encoded) = serde_json::to_string(&InstructionsJson { source, text }) {
+        out.push_str(&encoded);
+    } else {
+        out.push_str("{\"source\":\"\",\"text\":\"\"}");
+    }
+    out.push('}');
+    out
+}
+
+fn render_full_schema(
+    context_server: &str,
+    entry: &PublishedTool,
+    instructions: Option<(&str, &str)>,
+) -> String {
     let include_description = entry.description.chars().count() <= MAX_DESCRIPTION_SCALARS;
     let mut out = String::new();
     out.push_str("{\"server\":");
@@ -158,7 +186,10 @@ fn render_full_schema(context_server: &str, entry: &PublishedTool) -> String {
         out.push_str(&encoded);
     }
     out.push('}');
-    out
+    match instructions {
+        Some((source, text)) => append_instructions(&out, source, text),
+        None => out,
+    }
 }
 
 #[derive(Serialize)]
@@ -256,6 +287,18 @@ impl McpVirtualFiles {
         Self { discovery, shared }
     }
 
+    /// Resolves instructions bound to the verified map context; `None` outer value refuses
+    /// a stale read whose owner/generation/attempt/pin binding changed (`MCP-API-04`).
+    fn bound_instructions(
+        &self,
+        context: &MapContext,
+    ) -> Option<Option<(&'static str, String)>> {
+        match self.shared.bound_instructions_for_context(context) {
+            crate::state::BoundInstructions::Bound(value) => Some(value),
+            crate::state::BoundInstructions::Mismatch => None,
+        }
+    }
+
     fn detail_read(
         &self,
         scope: &Scope,
@@ -273,9 +316,13 @@ impl McpVirtualFiles {
         if !allowlist_and_overlay_pass(scope, agent, &entry.tool_name)? {
             return Ok(None);
         }
+        let Some(effective) = self.bound_instructions(&context) else {
+            return Ok(None);
+        };
         let schema_value = entry.declaration.definition().raw_json_schema.as_ref();
         let schema_uri = entry.schema_ref_uri();
-        let text = if discovery.shared.always_show_schema() {
+        // Existing schema decision runs first, independent of instructions.
+        let base_text = if discovery.shared.always_show_schema() {
             let candidate = render_compact_detail(
                 &entry.tool_name,
                 schema_value,
@@ -302,6 +349,18 @@ impl McpVirtualFiles {
                 &schema_uri,
                 DETAIL_GENERIC_HINT,
             )
+        };
+        // Append instructions whole only if they fit; never displace schema or flip truncated.
+        let text = match effective {
+            Some((source, value)) => {
+                let with_instructions = append_instructions(&base_text, source, &value);
+                if fits_detail_with_schema(&with_instructions, request.detail_max_chars) {
+                    with_instructions
+                } else {
+                    base_text
+                }
+            }
+            None => base_text,
         };
         let excerpt_nonempty = !text.trim().is_empty();
         let version = VirtualFileVersion(format!("mcp-{}", fresh_hex_id()));
@@ -521,7 +580,13 @@ impl VirtualFileProvider for McpVirtualFiles {
                     return Ok(None);
                 }
                 // Complete nonselecting snapshot: detail_max_chars ignored, never evidence-recorded.
-                let text = render_full_schema(&context.server_id, &entry);
+                let Some(effective) = self.bound_instructions(&context) else {
+                    return Ok(None);
+                };
+                let instructions = effective
+                    .as_ref()
+                    .map(|(source, text)| (*source, text.as_str()));
+                let text = render_full_schema(&context.server_id, &entry, instructions);
                 Ok(Some(VirtualFileSnapshot {
                     text,
                     version: VirtualFileVersion(format!("mcp-{}", fresh_hex_id())),
@@ -751,6 +816,8 @@ mod tests {
                     tool_mode: None,
                     timeout_ms: 1_000,
                     protocol_version: McpProtocolVersion::default(),
+                    instructions: crate::config::InstructionMode::Disabled,
+                    custom_instructions: None,
                 },
             );
             let shared = Arc::new(crate::state::McpShared::new(config, 1));
@@ -1119,6 +1186,8 @@ mod w08_workspace_tests {
             tool_mode: None,
             timeout_ms: 1_000,
             protocol_version: McpProtocolVersion::default(),
+            instructions: crate::config::InstructionMode::Disabled,
+            custom_instructions: None,
         }
     }
 
@@ -1379,5 +1448,641 @@ mod w08_workspace_tests {
         let a_index = provider.read(&scope_a, &request(&agent_a, &turn_a, "index")).await.unwrap().unwrap();
         assert!(a_index.text.contains("ws-keep"));
         assert!(!a_index.text.contains("ws-b_keep"));
+    }
+}
+
+#[cfg(test)]
+mod mcp_instr_tests {
+    use super::*;
+    use crate::config::{InstructionMode, McpConfig, McpProtocolVersion, McpServerConfig, McpServerId, McpServerTransport, ToolPolicy};
+    use crate::transport::{CancellationToken, HttpConfig, McpConnection, Revision, TransportConfig};
+    use rcode_protocol::{AgentId, ContextMode, DeferredToolSet, NativeToolSelections, SessionId, ToolRegistry, TurnId};
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct LoopbackServer {
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl LoopbackServer {
+        async fn start(tool_name: &str, instructions: Option<&str>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+            let port = listener.local_addr().unwrap().port();
+            let tool_name = tool_name.to_owned();
+            let instructions = instructions.map(str::to_owned);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let tool_name = tool_name.clone();
+                    let instructions = instructions.clone();
+                    tokio::spawn(async move {
+                        handle_http(&mut stream, &tool_name, instructions.as_deref()).await;
+                    });
+                }
+            });
+            Self { port, task }
+        }
+
+        async fn shutdown(self) {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let first = head.lines().next().unwrap_or("").to_owned();
+                let mut len = 0usize;
+                for line in head.lines().skip(1) {
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.trim().eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse::<usize>().ok()?;
+                        }
+                    }
+                }
+                let mut body = buf[pos + 4..].to_vec();
+                while body.len() < len {
+                    let n = stream.read(&mut tmp).await.ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(len);
+                return Some((first, body));
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn write_status(stream: &mut TcpStream, status: &str, extra_headers: &str, body: &str) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        if !body.is_empty() {
+            let _ = stream.write_all(body.as_bytes()).await;
+        }
+        let _ = stream.shutdown().await;
+    }
+
+    async fn handle_http(stream: &mut TcpStream, tool_name: &str, instructions: Option<&str>) {
+        let Some((first, raw)) = read_http_request(stream).await else {
+            return;
+        };
+        if !first.starts_with("POST ") {
+            write_status(stream, "405 Method Not Allowed", "", "").await;
+            return;
+        }
+        let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "initialize" => {
+                let mut result = json!({"protocolVersion":"2025-11-25","capabilities":{}});
+                if let Some(text) = instructions {
+                    result["instructions"] = json!(text);
+                }
+                let res = json!({"jsonrpc":"2.0","id":body["id"],"result":result});
+                write_status(stream, "200 OK", "Mcp-Session-Id: sess-mcp-instr\r\n", &res.to_string()).await;
+            }
+            m if m.starts_with("notifications/") => {
+                write_status(stream, "202 Accepted", "", "").await;
+            }
+            "tools/list" => {
+                let res = json!({
+                    "jsonrpc":"2.0",
+                    "id":body["id"],
+                    "result":{"tools":[{
+                        "name":tool_name,
+                        "description":"instr tool description",
+                        "inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}
+                    }]}
+                });
+                write_status(stream, "200 OK", "", &res.to_string()).await;
+            }
+            _ => {
+                let res = json!({"jsonrpc":"2.0","id":body["id"],"result":{}});
+                write_status(stream, "200 OK", "", &res.to_string()).await;
+            }
+        }
+    }
+
+    fn server_cfg(port: u16, version: McpProtocolVersion) -> McpServerConfig {
+        McpServerConfig {
+            transport: McpServerTransport::StreamableHttp {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                headers: BTreeMap::new(),
+                auth: None,
+            },
+            tool_policy: ToolPolicy::Allow,
+            tool_mode: None,
+            timeout_ms: 5_000,
+            protocol_version: version,
+            instructions: InstructionMode::Disabled,
+            custom_instructions: None,
+        }
+    }
+
+    struct Harness {
+        shared: Arc<crate::state::McpShared>,
+        discovery: Arc<Discovery>,
+        provider: McpVirtualFiles,
+        scope: Scope,
+        agent: AgentContextState,
+        turn: TurnState,
+        selections: NativeToolSelections,
+    }
+
+    impl Harness {
+        fn new(config: McpConfig) -> Self {
+            let scope = Scope::new_root(serde_json::Map::new());
+            let agent = AgentContextState {
+                session_id: SessionId("sess-mcp-instr".into()),
+                agent_id: AgentId("agent-mcp-instr".into()),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+                role: None,
+            };
+            let turn = TurnState {
+                session_id: agent.session_id.clone(),
+                agent_id: agent.agent_id.clone(),
+                turn_id: TurnId("turn-mcp-instr".into()),
+                iteration: 0,
+                provider: String::new(),
+                model: String::new(),
+                started_at_ms: 0,
+            };
+            let selections = NativeToolSelections::new(agent.session_id.clone());
+            scope.set_local(&keys::AGENT_CONTEXT, agent.clone());
+            scope.set_local(&keys::TURN_STATE, turn.clone());
+            scope.set_local(&keys::NATIVE_TOOL_SELECTIONS, selections.clone());
+            let shared = Arc::new(crate::state::McpShared::new(config, 1));
+            let discovery = Discovery::new(
+                Arc::clone(&shared),
+                DeferredToolSet::new(),
+                Arc::new(ToolRegistry::new()),
+                scope.clone(),
+            );
+            let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+            Self { shared, discovery, provider, scope, agent, turn, selections }
+        }
+
+        fn req(&self, path: String, budget: Option<usize>) -> VirtualFileRequest {
+            VirtualFileRequest {
+                agent: self.agent.clone(),
+                turn: self.turn.clone(),
+                intent: FileOperation::Read,
+                path,
+                detail_max_chars: budget,
+            }
+        }
+
+        async fn read_detail(&self, tool_name: &str, budget: Option<usize>) -> (VirtualFileSnapshot, Value) {
+            let (_, entry) = self.discovery.find_server_tool_for_scope(&self.scope, "s1", tool_name).unwrap();
+            let snap = self.provider.read(&self.scope, &self.req(format!("tools/{}", entry.ref_id), budget)).await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(&snap.text).unwrap();
+            (snap, value)
+        }
+
+        async fn read_schema(&self, tool_name: &str, budget: Option<usize>) -> Value {
+            let (_, entry) = self.discovery.find_server_tool_for_scope(&self.scope, "s1", tool_name).unwrap();
+            let snap = self.provider.read(&self.scope, &self.req(format!("schemas/{}", entry.ref_id), budget)).await.unwrap().unwrap();
+            serde_json::from_str(&snap.text).unwrap()
+        }
+
+        fn set_instructions(&self, server_id: &str, mode: InstructionMode, custom: Option<&str>) -> bool {
+            let mut next = self.shared.config_snapshot().1.as_ref().clone();
+            let entry = next.servers.get_mut(&McpServerId::parse(server_id).unwrap()).unwrap();
+            entry.instructions = mode;
+            entry.custom_instructions = custom.map(str::to_owned);
+            self.shared.apply_config(next)
+        }
+
+        async fn connect_and_publish(&self, server_id: &str, port: u16, revision: Revision) -> Arc<McpConnection> {
+            let digest = self.shared.server_identity_digest(server_id).unwrap();
+            self.shared.confirm_local_enable(server_id, &digest);
+            let generation = self.shared.config_generation();
+            let attempt_id = self.shared.next_attempt_id();
+            let conn = McpConnection::connect(
+                TransportConfig::Http(HttpConfig {
+                    url: format!("http://127.0.0.1:{port}/mcp"),
+                    headers: BTreeMap::new(),
+                    auth: None,
+                    timeout_ms: 5_000,
+                }),
+                revision,
+                generation,
+                attempt_id,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect loopback server");
+            assert!(self.shared.install_live_connection(server_id, generation, attempt_id, conn.clone(), CancellationToken::new()));
+            assert!(self.discovery.discover_and_publish(server_id, &digest, generation, attempt_id, conn.as_ref(), CancellationToken::new()).await.unwrap());
+            conn
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_instr_modes_provenance_schema_first_fit_and_live_reload() {
+        const SERVER_TEXT: &str = "SRV_TXT";
+        const CUSTOM_TEXT: &str = "CUSTOM_CONFIGURED_INSTRUCTIONS";
+        let server = LoopbackServer::start("alpha", Some(SERVER_TEXT)).await;
+        let mut config = McpConfig::default();
+        config.servers.insert(McpServerId::parse("s1").unwrap(), server_cfg(server.port, McpProtocolVersion::V2025_11_25));
+        let h = Harness::new(config);
+        let conn = h.connect_and_publish("s1", server.port, Revision::R2025).await;
+        assert_eq!(conn.server_instructions(), Some(SERVER_TEXT));
+        assert!(!format!("{conn:?}").contains(SERVER_TEXT));
+
+        // Default disabled: neither detail nor schema exposes instructions; index stays body-free.
+        let (_, disabled_detail) = h.read_detail("alpha", None).await;
+        assert!(disabled_detail.get("instructions").is_none());
+        assert!(h.read_schema("alpha", None).await.get("instructions").is_none());
+
+        // Live switch to server mode: same connection (no reconnect), provenance source=server.
+        assert!(h.set_instructions("s1", InstructionMode::Server, None));
+        let (snap_server, detail_server) = h.read_detail("alpha", None).await;
+        assert_eq!(detail_server["instructions"], json!({"source":"server","text":SERVER_TEXT}));
+        assert_eq!(h.read_schema("alpha", None).await["instructions"], json!({"source":"server","text":SERVER_TEXT}));
+        assert!(h.provider.confirm_detail_read(&h.scope, &h.req(format!("tools/{}", h.discovery.find_server_tool("s1", "alpha").unwrap().1.ref_id), None), &snap_server.version).unwrap());
+        assert!(h.selections.snapshot().get("alpha").is_some());
+        let index = h.provider.read(&h.scope, &h.req("index".to_owned(), None)).await.unwrap().unwrap();
+        assert!(!index.text.contains(SERVER_TEXT));
+        assert!(!index.text.contains("instructions"));
+
+        // Schema decision first: schema fits alone, instructions only appended if whole object fits.
+        assert!(h.shared.apply_config({
+            let mut next = h.shared.config_snapshot().1.as_ref().clone();
+            next.always_show_schema = true;
+            next
+        }));
+        let (_, full) = h.read_detail("alpha", None).await;
+        assert!(full.get("schema").is_some());
+        assert_eq!(full["truncated"], false);
+        let schema_uri = h.discovery.find_server_tool("s1", "alpha").unwrap().1.schema_ref_uri();
+        let schema_ref = h.discovery.find_server_tool("s1", "alpha").unwrap().1.declaration.definition().raw_json_schema.clone();
+        let base_with_schema = render_compact_detail("alpha", schema_ref.as_ref(), false, &schema_uri, DETAIL_GENERIC_HINT);
+        let budget = base_with_schema.chars().count();
+        let (_, tight) = h.read_detail("alpha", Some(budget)).await;
+        assert!(tight.get("schema").is_some(), "instructions never displace schema");
+        assert_eq!(tight["truncated"], false, "instructions never mark schema truncated");
+        assert!(tight.get("instructions").is_none());
+        // schemas/<ref> includes complete effective object regardless of compact omission.
+        assert_eq!(h.read_schema("alpha", Some(budget)).await["instructions"], json!({"source":"server","text":SERVER_TEXT}));
+
+        // Schema already omitted under tiny budget: instructions never flip truncated to false,
+        // and fit whole when only the omitted-schema base + instructions budget is available.
+        let omitted_base = render_compact_detail("alpha", None, true, &schema_uri, DETAIL_GENERIC_HINT);
+        let omitted_with_instr_budget = append_instructions(&omitted_base, "server", SERVER_TEXT).chars().count();
+        assert!(omitted_with_instr_budget < budget);
+        let (_, tiny) = h.read_detail("alpha", Some(omitted_with_instr_budget)).await;
+        assert!(tiny.get("schema").is_none());
+        assert_eq!(tiny["truncated"], true);
+        assert!(tiny.get("instructions").is_some());
+        let (_, no_fit) = h.read_detail("alpha", Some(budget - 1)).await;
+        assert_eq!(no_fit["truncated"], true);
+
+        // Custom mode uses ONLY configured text, never handshake text; live text edit applies immediately.
+        assert!(h.set_instructions("s1", InstructionMode::Custom, Some(CUSTOM_TEXT)));
+        let (_, custom_detail) = h.read_detail("alpha", None).await;
+        assert_eq!(custom_detail["instructions"], json!({"source":"custom","text":CUSTOM_TEXT}));
+        assert_eq!(h.read_schema("alpha", None).await["instructions"], json!({"source":"custom","text":CUSTOM_TEXT}));
+        assert!(h.set_instructions("s1", InstructionMode::Custom, Some("SECOND_CUSTOM")));
+        let (_, custom2) = h.read_detail("alpha", None).await;
+        assert_eq!(custom2["instructions"]["text"], "SECOND_CUSTOM");
+
+        // Removing the current live connection never reuses stale handshake text in server mode.
+        assert!(h.set_instructions("s1", InstructionMode::Server, None));
+        let taken = h.shared.take_live_connection("s1");
+        assert!(taken.is_some());
+        let (_, after_disconnect) = h.read_detail("alpha", None).await;
+        assert!(after_disconnect.get("instructions").is_none());
+
+        drop(taken);
+        drop(conn);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_instr_2026_and_missing_handshake_text_omit_server_source() {
+        let server2025_missing = LoopbackServer::start("alpha", None).await;
+        let server2026 = LoopbackServer::start("beta", None).await;
+        let mut config = McpConfig::default();
+        config.servers.insert(McpServerId::parse("s1").unwrap(), server_cfg(server2025_missing.port, McpProtocolVersion::V2025_11_25));
+        config.servers.insert(McpServerId::parse("s2").unwrap(), server_cfg(server2026.port, McpProtocolVersion::default()));
+        let h = Harness::new(config);
+
+        let conn25 = h.connect_and_publish("s1", server2025_missing.port, Revision::R2025).await;
+        assert_eq!(conn25.server_instructions(), None);
+        assert!(h.set_instructions("s1", InstructionMode::Server, None));
+        let (_, d25) = h.read_detail("alpha", None).await;
+        assert!(d25.get("instructions").is_none(), "2025 missing text yields no server source");
+
+        // 2026 connection never captures handshake text, even if a server would supply it.
+        let conn26 = h.connect_and_publish("s2", server2026.port, Revision::R2026).await;
+        assert_eq!(conn26.server_instructions(), None);
+        assert!(h.set_instructions("s2", InstructionMode::Server, None));
+        let (_, entry26) = h.discovery.find_server_tool("s2", "beta").unwrap();
+        let snap26 = h.provider.read(&h.scope, &h.req(format!("tools/{}", entry26.ref_id), None)).await.unwrap().unwrap();
+        let d26: Value = serde_json::from_str(&snap26.text).unwrap();
+        assert!(d26.get("instructions").is_none(), "2026 has no handshake instructions");
+        // Custom mode still works on 2026 and carries custom provenance.
+        assert!(h.set_instructions("s2", InstructionMode::Custom, Some("C2026")));
+        let snap26c = h.provider.read(&h.scope, &h.req(format!("tools/{}", entry26.ref_id), None)).await.unwrap().unwrap();
+        let d26c: Value = serde_json::from_str(&snap26c.text).unwrap();
+        assert_eq!(d26c["instructions"], json!({"source":"custom","text":"C2026"}));
+
+        conn25.close().await;
+        conn26.close().await;
+        server2025_missing.shutdown().await;
+        server2026.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_instr_closed_or_cancelled_slot_never_leaks_server_text() {
+        const SECRET: &str = "SLOT_ONLY_HANDSHAKE_SECRET";
+        let server = LoopbackServer::start("alpha", Some(SECRET)).await;
+        let mut config = McpConfig::default();
+        config.servers.insert(McpServerId::parse("s1").unwrap(), server_cfg(server.port, McpProtocolVersion::V2025_11_25));
+        let h = Harness::new(config);
+        let conn = h.connect_and_publish("s1", server.port, Revision::R2025).await;
+        assert!(h.set_instructions("s1", InstructionMode::Server, None));
+
+        let (snap0, _) = h.read_detail("alpha", None).await;
+        assert_eq!(serde_json::from_str::<Value>(&snap0.text).unwrap()["instructions"]["text"], SECRET);
+        assert!(h.read_schema("alpha", None).await.to_string().contains(SECRET));
+
+        // Close connection WITHOUT removing the live slot: slot still present but closed.
+        conn.close().await;
+        assert!(conn.is_closed());
+        assert!(h.shared.current_connection("s1").is_some(), "slot intentionally still installed");
+        let (snap_closed, _) = h.read_detail("alpha", None).await;
+        assert!(!snap_closed.text.contains(SECRET));
+        assert_eq!(serde_json::from_str::<Value>(&snap_closed.text).unwrap().get("instructions"), None);
+        let schema_closed = h.read_schema("alpha", None).await;
+        assert!(!schema_closed.to_string().contains(SECRET));
+        assert!(schema_closed.get("instructions").is_none());
+
+        // Rebind fresh open connection to map attempt, then cancel ONLY the slot token.
+        let generation = h.shared.config_generation();
+        let attempt_id2 = h.shared.next_attempt_id();
+        let conn2 = McpConnection::connect(
+            TransportConfig::Http(HttpConfig {
+                url: format!("http://127.0.0.1:{}/mcp", server.port),
+                headers: BTreeMap::new(),
+                auth: None,
+                timeout_ms: 5_000,
+            }),
+            Revision::R2025,
+            generation,
+            attempt_id2,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("connect second loopback connection");
+        let slot_token = CancellationToken::new();
+        assert!(h.shared.install_live_connection("s1", generation, attempt_id2, conn2.clone(), slot_token.clone()));
+        let digest = h.shared.server_identity_digest("s1").unwrap();
+        assert!(h.discovery.discover_and_publish("s1", &digest, generation, attempt_id2, conn2.as_ref(), CancellationToken::new()).await.unwrap());
+        assert!(h.read_schema("alpha", None).await.to_string().contains(SECRET));
+        slot_token.cancel();
+        assert!(!conn2.is_closed());
+        assert!(h.shared.current_connection("s1").is_some(), "cancelled slot still installed");
+        let (snap_cancel, _) = h.read_detail("alpha", None).await;
+        assert!(!snap_cancel.text.contains(SECRET));
+        assert_eq!(serde_json::from_str::<Value>(&snap_cancel.text).unwrap().get("instructions"), None);
+        let schema_cancel = h.read_schema("alpha", None).await;
+        assert!(!schema_cancel.to_string().contains(SECRET));
+        assert!(schema_cancel.get("instructions").is_none());
+
+        conn2.close().await;
+        drop(conn);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_instr_generation_attempt_binding_mismatch_refuses_both_routes() {
+        let server = LoopbackServer::start("alpha", Some("GEN_SECRET")).await;
+        let mut config = McpConfig::default();
+        config.servers.insert(McpServerId::parse("s1").unwrap(), server_cfg(server.port, McpProtocolVersion::V2025_11_25));
+        let h = Harness::new(config);
+        let _conn = h.connect_and_publish("s1", server.port, Revision::R2025).await;
+        assert!(h.set_instructions("s1", InstructionMode::Server, None));
+        assert!(h.read_detail("alpha", None).await.0.text.contains("GEN_SECRET"));
+        assert!(h.read_schema("alpha", None).await.to_string().contains("GEN_SECRET"));
+
+        // Install a different attempt into the slot without republishing the map context.
+        let generation = h.shared.config_generation();
+        let other_attempt = h.shared.next_attempt_id();
+        let conn_other = McpConnection::connect(
+            TransportConfig::Http(HttpConfig {
+                url: format!("http://127.0.0.1:{}/mcp", server.port),
+                headers: BTreeMap::new(),
+                auth: None,
+                timeout_ms: 5_000,
+            }),
+            Revision::R2025,
+            generation,
+            other_attempt,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("connect other attempt");
+        assert!(h.shared.install_live_connection("s1", generation, other_attempt, conn_other.clone(), CancellationToken::new()));
+        let (_, entry) = h.discovery.find_server_tool("s1", "alpha").unwrap();
+        // Map context still matches tool liveness; slot attempt drift must refuse BOTH reads whole.
+        assert!(h.provider.read(&h.scope, &h.req(format!("tools/{}", entry.ref_id), None)).await.unwrap().is_none());
+        assert!(h.provider.read(&h.scope, &h.req(format!("schemas/{}", entry.ref_id), None)).await.unwrap().is_none());
+        conn_other.close().await;
+        server.shutdown().await;
+    }
+
+    struct WsOwnerSource {
+        read: Arc<rcode_config_contract::SourcedConfigRead>,
+    }
+
+    impl rcode_config_contract::WorkspaceProjectionSource for WsOwnerSource {
+        fn read(&self) -> Option<Arc<rcode_config_contract::SourcedConfigRead>> {
+            Some(self.read.clone())
+        }
+        fn snapshot_read(&self) -> (u64, Option<Arc<rcode_config_contract::SourcedConfigRead>>) {
+            (1, Some(self.read.clone()))
+        }
+        fn current_revision(&self) -> u64 {
+            1
+        }
+        fn changed(&self) -> rcode_config_contract::WorkspaceRevisionFuture<'_> {
+            Box::pin(std::future::ready(1))
+        }
+        fn release_lease(&self) {}
+    }
+
+    struct WsOwnerGate;
+
+    impl rcode_workspace_trust_contract::WorkspaceTrustGate for WsOwnerGate {
+        fn snapshot(&self, _w: &std::path::Path) -> rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+            rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+                generation: 7,
+                permission_version: 1,
+                permissions: BTreeSet::from([rcode_workspace_trust_contract::PERMISSION_CONFIG_SHARED_MCP.to_owned()]),
+                revocation_generations: BTreeMap::new(),
+                revocations_known: true,
+            }
+        }
+        fn load<'a>(&'a self, w: &'a std::path::Path) -> rcode_workspace_trust_contract::WorkspaceTrustFuture<'a, rcode_workspace_trust_contract::WorkspaceTrustSnapshot> {
+            Box::pin(async move { Ok(self.snapshot(w)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_instr_workspace_stale_generation_and_global_shadow_never_cross_sources() {
+        use rcode_config_contract::{ConfigScope, ConfigSourceLayer, Disclosure, SourceFlags, SourcedConfigRead, SourcedConfigReadInput, WorkspaceProjectionSubscription};
+        use rcode_protocol::SessionMeta;
+        use crate::state::WorkspaceServerEntry;
+
+        let shared = Arc::new(crate::state::McpShared::new(McpConfig::default(), 1));
+        shared.set_trust_gate(Some(Arc::new(WsOwnerGate)));
+        let cwd = std::path::PathBuf::from("/tmp/mcp-instr-owner-ws");
+        let layer_snap = rcode_core::ConfigSnapshot::detached(serde_json::Map::new(), 1, 1);
+        let pin = crate::discovery::WorkspaceToolPin {
+            canonical_cwd: cwd.clone(),
+            layer: ConfigSourceLayer::ProjectShared,
+            pinned_revision: 1,
+            pinned_layer: layer_snap.clone(),
+            pinned_trust_generation: 7,
+        };
+        let read = Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+            scope: ConfigScope::Workspace { canonical_cwd: cwd.clone() },
+            snapshot: layer_snap.clone(),
+            global_layer: None,
+            project_shared: Some(layer_snap.clone()),
+            project_local: None,
+            aggregate_source: Disclosure::Known(SourceFlags::default()),
+            field_sources: Vec::new(),
+            trust_generation: Some(7),
+            global_fallback: false,
+        }));
+        let cursor = Arc::new(std::sync::Mutex::new(WorkspaceProjectionSubscription::from_source(Arc::new(WsOwnerSource { read }))));
+        shared.register_workspace_cursor(&cwd, cursor);
+
+        let mut ws_cfg = server_cfg(9, McpProtocolVersion::default());
+        ws_cfg.instructions = InstructionMode::Custom;
+        ws_cfg.custom_instructions = Some("WS_BOUND_TEXT".to_owned());
+        let digest_ws = "ws-owner-digest".to_owned();
+        shared.apply_workspace_servers(&cwd, BTreeMap::from([(
+            "ws-own".to_owned(),
+            WorkspaceServerEntry {
+                local_id: "own".to_owned(),
+                config: ws_cfg.clone(),
+                identity_digest: digest_ws.clone(),
+                pin: pin.clone(),
+            },
+        )]));
+        let epoch = shared.workspace_server_fence_epoch(&cwd, "ws-own");
+        assert!(shared.confirm_workspace_local_enable_if_current(&cwd, "ws-own", &digest_ws, epoch));
+
+        let discovery = Discovery::new(Arc::clone(&shared), DeferredToolSet::new(), Arc::new(ToolRegistry::new()), Scope::new_root(serde_json::Map::new()));
+        discovery.seed_test_workspace_publication(&cwd, "ws-own", &pin, &[("t", "ws desc")]);
+        let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+
+        let scope = Scope::new_root(serde_json::Map::new());
+        let agent = AgentContextState {
+            session_id: SessionId("sess-ws-own".into()),
+            agent_id: AgentId("agent-ws-own".into()),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        };
+        let turn = TurnState {
+            session_id: agent.session_id.clone(),
+            agent_id: agent.agent_id.clone(),
+            turn_id: TurnId("turn-ws-own".into()),
+            iteration: 0,
+            provider: String::new(),
+            model: String::new(),
+            started_at_ms: 0,
+        };
+        scope.set_local(&keys::AGENT_CONTEXT, agent.clone());
+        scope.set_local(&keys::TURN_STATE, turn.clone());
+        scope.set_local(&keys::SESSION_META, SessionMeta {
+            session_id: agent.session_id.clone(),
+            title: None,
+            directory: Some(cwd.clone()),
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        });
+        let req = |path: String| VirtualFileRequest { agent: agent.clone(), turn: turn.clone(), intent: FileOperation::Read, path, detail_max_chars: None };
+
+        let (context, entry) = discovery.find_server_tool_for_scope(&scope, "ws-own", "ws-t").unwrap();
+        let detail_path = format!("tools/{}", entry.ref_id);
+        let schema_path = format!("schemas/{}", entry.ref_id);
+        assert!(provider.read(&scope, &req(detail_path.clone())).await.unwrap().unwrap().text.contains("WS_BOUND_TEXT"));
+        assert!(provider.read(&scope, &req(schema_path.clone())).await.unwrap().unwrap().text.contains("WS_BOUND_TEXT"));
+
+        // Instructions-only workspace edit bumps stored generation before map republish: old map context refuses BOTH reads.
+        let mut ws_cfg_v2 = ws_cfg.clone();
+        ws_cfg_v2.custom_instructions = Some("WS_V2_UNPUBLISHED".to_owned());
+        shared.apply_workspace_servers(&cwd, BTreeMap::from([(
+            "ws-own".to_owned(),
+            WorkspaceServerEntry { local_id: "own".to_owned(), config: ws_cfg_v2, identity_digest: digest_ws.clone(), pin: pin.clone() },
+        )]));
+        assert!(matches!(shared.bound_instructions_for_context(&context), crate::state::BoundInstructions::Mismatch));
+        assert!(provider.read(&scope, &req(detail_path.clone())).await.unwrap().is_none());
+        assert!(provider.read(&scope, &req(schema_path.clone())).await.unwrap().is_none());
+        // Unbound refusal records no selecting evidence for the stale generation.
+        assert!(discovery.live_tool_for_scope(&scope, "ws-t").is_some());
+
+        // Refresh map context to the current generation, then verify binding works again.
+        discovery.seed_test_workspace_publication(&cwd, "ws-own", &pin, &[("t", "ws desc")]);
+        let (fresh_ctx, fresh_entry) = discovery.find_server_tool_for_scope(&scope, "ws-own", "ws-t").unwrap();
+        assert!(provider.read(&scope, &req(format!("tools/{}", fresh_entry.ref_id))).await.unwrap().unwrap().text.contains("WS_V2_UNPUBLISHED"));
+
+        // Same-ID global config in global live config must never supply custom text to a workspace context.
+        let mut global_cfg = McpConfig::default();
+        let mut global_entry_cfg = server_cfg(10, McpProtocolVersion::default());
+        global_entry_cfg.instructions = InstructionMode::Custom;
+        global_entry_cfg.custom_instructions = Some("GLOBAL_SAME_ID_EVIL".to_owned());
+        global_cfg.servers.insert(McpServerId::parse("ws-own").unwrap(), global_entry_cfg);
+        assert!(shared.apply_config(global_cfg));
+        // Naive scoped_server_config now prefers global by ID; context-bound lookup must not.
+        assert_eq!(
+            shared.scoped_server_config(Some(&cwd), "ws-own").and_then(|c| c.custom_instructions).as_deref(),
+            Some("GLOBAL_SAME_ID_EVIL")
+        );
+        match shared.bound_instructions_for_context(&fresh_ctx) {
+            crate::state::BoundInstructions::Bound(Some(("custom", text))) => assert_eq!(text, "WS_V2_UNPUBLISHED"),
+            crate::state::BoundInstructions::Mismatch => {}
+            _ => panic!("workspace context must never bind to global shadow text"),
+        }
+        for path in [format!("tools/{}", fresh_entry.ref_id), format!("schemas/{}", fresh_entry.ref_id)] {
+            if let Some(snap) = provider.read(&scope, &req(path)).await.unwrap() {
+                assert!(!snap.text.contains("GLOBAL_SAME_ID_EVIL"));
+                assert!(snap.text.contains("WS_V2_UNPUBLISHED"));
+            }
+        }
     }
 }

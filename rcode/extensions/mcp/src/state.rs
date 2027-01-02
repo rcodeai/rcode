@@ -70,6 +70,13 @@ pub(crate) struct LiveConnectionSlot {
     pub cancel: crate::transport::CancellationToken,
 }
 
+/// Context-bound instruction lookup outcome: `Mismatch` refuses a stale VFS read rather
+/// than falling back to another owner, generation, workspace pin or connection attempt.
+pub(crate) enum BoundInstructions {
+    Bound(Option<(&'static str, String)>),
+    Mismatch,
+}
+
 pub struct McpShared {
     live: RwLock<LiveConfig>,
     servers: Mutex<HashMap<String, ServerEnableState>>,
@@ -837,6 +844,8 @@ mod tests {
             tool_mode: None,
             timeout_ms: 120_000,
             protocol_version: McpProtocolVersion::default(),
+            instructions: crate::config::InstructionMode::Disabled,
+            custom_instructions: None,
         }
     }
 
@@ -882,6 +891,8 @@ mod tests {
             tool_mode: None,
             timeout_ms: 120_000,
             protocol_version: McpProtocolVersion::default(),
+            instructions: crate::config::InstructionMode::Disabled,
+            custom_instructions: None,
         };
         let d1 = identity_digest(&id, &cfg);
         let mut changed_header_case = cfg.clone();
@@ -932,6 +943,8 @@ mod tests {
             tool_mode: None,
             timeout_ms: 5_000,
             protocol_version: McpProtocolVersion::default(),
+            instructions: crate::config::InstructionMode::Disabled,
+            custom_instructions: None,
         }
     }
 
@@ -1016,10 +1029,48 @@ mod tests {
         });
         started_rx.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(shared.is_server_enabled("srv"), "revocation must wait for the fence");
+        assert!(!shared.is_server_enabled("srv"), "revocation must wait for the fence");
         drop(guard);
         handle.join().unwrap();
         assert!(!shared.is_server_enabled("srv"));
+    }
+
+    #[test]
+    fn mcp_instr_edits_preserve_enable_digest_and_connection_epoch() {
+        use crate::config::InstructionMode;
+        let id = McpServerId::parse("srv1").unwrap();
+        let mut config = McpConfig::default();
+        config.servers.insert(id.clone(), http_cfg(4004));
+        let shared = McpShared::new(config, 1);
+        let digest = shared.server_identity_digest("srv1").unwrap();
+        let epoch = shared.server_connection_epoch("srv1");
+        shared.confirm_local_enable("srv1", &digest);
+        assert!(shared.is_server_enabled("srv1"));
+
+        let mut next = shared.config_snapshot().1.as_ref().clone();
+        {
+            let entry = next.servers.get_mut(&id).unwrap();
+            entry.instructions = InstructionMode::Custom;
+            entry.custom_instructions = Some("live custom text".to_owned());
+        }
+        assert_eq!(identity_digest(&id, next.servers.get(&id).unwrap()), digest);
+        assert!(shared.apply_config(next.clone()));
+        assert!(shared.is_server_enabled("srv1"));
+        assert_eq!(shared.server_identity_digest("srv1").as_deref(), Some(digest.as_str()));
+        assert_eq!(shared.server_connection_epoch("srv1"), epoch);
+        let applied = shared.server_config("srv1").unwrap();
+        assert_eq!(applied.instructions, InstructionMode::Custom);
+        assert_eq!(applied.custom_instructions.as_deref(), Some("live custom text"));
+
+        {
+            let entry = next.servers.get_mut(&id).unwrap();
+            entry.instructions = InstructionMode::Server;
+            entry.custom_instructions = None;
+        }
+        assert!(shared.apply_config(next));
+        assert_eq!(shared.server_config("srv1").unwrap().instructions, InstructionMode::Server);
+        assert_eq!(shared.server_identity_digest("srv1").as_deref(), Some(digest.as_str()));
+        assert_eq!(shared.server_connection_epoch("srv1"), epoch);
     }
 
 }

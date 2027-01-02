@@ -559,6 +559,7 @@ pub struct McpConnection {
     inner: Arc<ConnectionInner>,
     permit_token: Arc<()>,
     revision: Revision,
+    server_instructions: Option<String>,
     config_generation: u64,
     attempt_id: u64,
     timeout_ms: u64,
@@ -623,13 +624,16 @@ impl McpConnection {
                 )
                 .map_err(|_| TransportError::Closed)?;
                 let inner = Arc::new(ConnectionInner::Stdio(transport));
-                if revision == Revision::R2025 {
-                    run_handshake(&inner, &cancel).await?;
-                }
+                let server_instructions = if revision == Revision::R2025 {
+                    run_handshake(&inner, &cancel).await?
+                } else {
+                    None
+                };
                 Ok(Arc::new(Self {
                     inner,
                     permit_token: Arc::new(()),
                     revision,
+                    server_instructions,
                     config_generation,
                     attempt_id,
                     timeout_ms,
@@ -652,9 +656,11 @@ impl McpConnection {
                 .await?;
                 let credential_digest = transport.credential_digest();
                 let inner = Arc::new(ConnectionInner::Http(transport));
-                if revision == Revision::R2025 {
-                    run_handshake(&inner, &cancel).await?;
-                }
+                let server_instructions = if revision == Revision::R2025 {
+                    run_handshake(&inner, &cancel).await?
+                } else {
+                    None
+                };
                 if let ConnectionInner::Http(http) = inner.as_ref() {
                     http.start_background_streams();
                 }
@@ -662,6 +668,7 @@ impl McpConnection {
                     inner,
                     permit_token: Arc::new(()),
                     revision,
+                    server_instructions,
                     config_generation,
                     attempt_id,
                     timeout_ms,
@@ -686,6 +693,13 @@ impl McpConnection {
 
     pub fn timeout_ms(&self) -> u64 {
         self.timeout_ms
+    }
+
+    /// Nonblank `instructions` text captured from this connection's own
+    /// `2025-11-25` initialize result. Always `None` on `2026-07-28` or when
+    /// the handshake omitted it or carried blank/non-string data.
+    pub fn server_instructions(&self) -> Option<&str> {
+        self.server_instructions.as_deref()
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -925,7 +939,10 @@ impl Drop for McpConnection {
     }
 }
 
-async fn run_handshake(inner: &ConnectionInner, cancel: &CancellationToken) -> Result<(), TransportError> {
+async fn run_handshake(
+    inner: &ConnectionInner,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, TransportError> {
     let params = initialize_params();
     let result = match inner {
         ConnectionInner::Stdio(s) => {
@@ -940,6 +957,11 @@ async fn run_handshake(inner: &ConnectionInner, cancel: &CancellationToken) -> R
     if result.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_2025) {
         return Err(TransportError::UnsupportedVersion);
     }
+    let instructions = result
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned);
     if let ConnectionInner::Http(h) = inner {
         h.mark_post_init();
     }
@@ -969,7 +991,7 @@ async fn run_handshake(inner: &ConnectionInner, cancel: &CancellationToken) -> R
         }
     };
     initialized.map_err(map_connect_err)?;
-    Ok(())
+    Ok(instructions)
 }
 
 pub(crate) fn mark_closed(closed: &AtomicBool, closed_tx: &watch::Sender<bool>) {

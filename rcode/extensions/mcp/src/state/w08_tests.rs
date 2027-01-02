@@ -92,6 +92,8 @@ fn project_config(port: u16) -> McpServerConfig {
         tool_mode: None,
         timeout_ms: 5_000,
         protocol_version: McpProtocolVersion::default(),
+        instructions: crate::config::InstructionMode::Disabled,
+        custom_instructions: None,
     }
 }
 

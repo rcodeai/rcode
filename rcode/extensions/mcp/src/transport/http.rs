@@ -1359,4 +1359,111 @@ mod tests {
                 .is_some_and(|name| name.starts_with("ws-")));
         }
     }
+
+    async fn spawn_instr_http(instructions: Option<Value>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let instructions = instructions.clone();
+                tokio::spawn(async move {
+                    let Some((http_method, _headers, raw_body)) = read_one_http(&mut stream).await else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match (http_method.as_str(), method) {
+                        (_, "initialize") => {
+                            let mut result = json!({"protocolVersion":"2025-11-25","capabilities":{}});
+                            if let Some(text) = instructions {
+                                result["instructions"] = text;
+                            }
+                            let res = json!({"jsonrpc":"2.0","id":body["id"],"result":result});
+                            let text = res.to_string();
+                            let head = response_head("200 OK", "application/json", "", text.len());
+                            let _ = stream.write_all(format!("{head}{text}").as_bytes()).await;
+                        }
+                        (_, "notifications/initialized") => {
+                            let head = response_head("202 Accepted", "application/json", "", 0);
+                            let _ = stream.write_all(head.as_bytes()).await;
+                        }
+                        ("GET", _) => {
+                            let head = response_head("405 Method Not Allowed", "application/json", "", 0);
+                            let _ = stream.write_all(head.as_bytes()).await;
+                        }
+                        _ => {
+                            let head = response_head("200 OK", "application/json", "", 0);
+                            let _ = stream.write_all(head.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    async fn connect_instr_http(url: String, revision: Revision) -> std::sync::Arc<McpConnection> {
+        McpConnection::connect(
+            TransportConfig::Http(HttpConfig {
+                url,
+                headers: BTreeMap::new(),
+                auth: None,
+                timeout_ms: 4_000,
+            }),
+            revision,
+            1,
+            1,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("connect instr mock http")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_instr_2025_captures_nonblank_text_per_connection_without_debug_leak() {
+        let text_a = "Use weather tools carefully. INSTR_SECRET_A";
+        let url_a = spawn_instr_http(Some(json!(text_a))).await;
+        let conn_a = connect_instr_http(url_a, Revision::R2025).await;
+        assert_eq!(conn_a.server_instructions(), Some(text_a));
+        assert!(!format!("{conn_a:?}").contains("INSTR_SECRET_A"));
+
+        let url_b = spawn_instr_http(Some(json!("Second server text"))).await;
+        let conn_b = connect_instr_http(url_b, Revision::R2025).await;
+        assert_eq!(conn_b.server_instructions(), Some("Second server text"));
+        assert_eq!(conn_a.server_instructions(), Some(text_a), "connections never share handshake text");
+        conn_b.close().await;
+        conn_a.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_instr_2025_missing_blank_or_malformed_yields_none() {
+        for bad in [
+            None,
+            Some(json!("")),
+            Some(json!(" \n\t  ")),
+            Some(json!(true)),
+            Some(json!(false)),
+            Some(json!(42)),
+            Some(json!(["instructions"])),
+            Some(json!({"text": "nested"})),
+            Some(Value::Null),
+        ] {
+            let url = spawn_instr_http(bad.clone()).await;
+            let conn = connect_instr_http(url, Revision::R2025).await;
+            assert_eq!(conn.server_instructions(), None, "unexpected text for {bad:?}");
+            conn.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_instr_2026_never_exposes_server_instructions() {
+        let url = spawn_instr_http(Some(json!("must not be used"))).await;
+        let conn = connect_instr_http(url, Revision::R2026).await;
+        assert_eq!(conn.server_instructions(), None);
+        conn.close().await;
+    }
 }

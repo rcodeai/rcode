@@ -1095,6 +1095,156 @@ impl McpShared {
         self.current_workspace_connection(workspace.expect("checked above"), server_id)
     }
 
+    /// Resolves effective instructions bound to the exact already-verified `MapContext`
+    /// owner kind (global vs workspace, never cross-falling back by ID), binding identity
+    /// digest, config generation, workspace pin and connection `(generation, attempt_id)`.
+    /// Closed or cancelled connections never supply handshake instructions; slot generation
+    /// or attempt drift yields `Mismatch` so the VFS read is refused whole.
+    pub(crate) fn bound_instructions_for_context(
+        &self,
+        context: &crate::discovery::MapContext,
+    ) -> super::BoundInstructions {
+        use crate::config::InstructionMode;
+        use super::BoundInstructions::{Bound, Mismatch};
+
+        if self.is_stop_ingress() {
+            return Mismatch;
+        }
+        let _fence = self.mutation_fence();
+        match &context.workspace {
+            None => {
+                let (mode, custom) = {
+                    let live = read(&self.live);
+                    if live.generation != context.config_generation
+                        || live.digests.get(&context.server_id).map(String::as_str)
+                            != Some(context.binding_identity_digest.as_str())
+                    {
+                        return Mismatch;
+                    }
+                    let Some((_, cfg)) = live
+                        .config
+                        .servers
+                        .iter()
+                        .find(|(id, _)| id.as_str() == context.server_id)
+                    else {
+                        return Mismatch;
+                    };
+                    (cfg.instructions, cfg.custom_instructions.clone())
+                };
+                if !self.is_server_enabled(&context.server_id) {
+                    return Mismatch;
+                }
+                match mode {
+                    InstructionMode::Disabled => Bound(None),
+                    InstructionMode::Custom => {
+                        Bound(custom.map(|text| ("custom", text)))
+                    }
+                    InstructionMode::Server => {
+                        let slots = lock(&self.connections);
+                        let Some(slot) = slots.get(&context.server_id) else {
+                            return Bound(None);
+                        };
+                        if slot.config_generation != context.config_generation
+                            || slot.attempt_id != context.attempt_id
+                        {
+                            return Mismatch;
+                        }
+                        if slot.cancel.is_cancelled() || slot.connection.is_closed() {
+                            return Bound(None);
+                        }
+                        Bound(
+                            slot.connection
+                                .server_instructions()
+                                .map(|text| ("server", text.to_owned())),
+                        )
+                    }
+                }
+            }
+            Some(pin) => {
+                let (mode, custom) = {
+                    let slots = lock(&self.workspace_slots);
+                    let Some(stored) = slots
+                        .get(&pin.canonical_cwd)
+                        .and_then(|slot| slot.servers.get(&context.server_id))
+                    else {
+                        return Mismatch;
+                    };
+                    if stored.identity_digest != context.binding_identity_digest
+                        || stored.config_generation != context.config_generation
+                        || !crate::discovery::pin_matches(Some(&stored.pin), pin)
+                    {
+                        return Mismatch;
+                    }
+                    (stored.config.instructions, stored.config.custom_instructions.clone())
+                };
+                if !self.is_workspace_server_enabled(&pin.canonical_cwd, &context.server_id) {
+                    return Mismatch;
+                }
+                match mode {
+                    InstructionMode::Disabled => Bound(None),
+                    InstructionMode::Custom => {
+                        Bound(custom.map(|text| ("custom", text)))
+                    }
+                    InstructionMode::Server => {
+                        let conns = lock(&self.workspace_connections);
+                        let Some(slot) =
+                            conns.get(&(pin.canonical_cwd.clone(), context.server_id.clone()))
+                        else {
+                            return Bound(None);
+                        };
+                        if slot.config_generation != context.config_generation
+                            || slot.attempt_id != context.attempt_id
+                        {
+                            return Mismatch;
+                        }
+                        if slot.cancel.is_cancelled() || slot.connection.is_closed() {
+                            return Bound(None);
+                        }
+                        Bound(
+                            slot.connection
+                                .server_instructions()
+                                .map(|text| ("server", text.to_owned())),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// Current workspace connection rebinding stamp for an unchanged live attempt across
+    /// policy/mode/instructions-only generation restamps (`MCP-API-01`, `MCP-API-03`).
+    pub fn workspace_connection_rebind(
+        &self,
+        cwd: &Path,
+        server_id: &str,
+        connection_epoch: u64,
+        expected_digest: &str,
+    ) -> Option<(u64, WorkspaceToolPin, Arc<McpConnection>)> {
+        if !self.is_workspace_server_enabled(cwd, server_id) {
+            return None;
+        }
+        let _fence = self.mutation_fence();
+        let (generation, pin) = {
+            let slots = lock(&self.workspace_slots);
+            let stored = slots.get(cwd)?.servers.get(server_id)?;
+            if stored.connection_epoch != connection_epoch
+                || stored.identity_digest != expected_digest
+            {
+                return None;
+            }
+            (stored.config_generation, stored.pin.clone())
+        };
+        let conns = lock(&self.workspace_connections);
+        let slot = conns.get(&(cwd.to_path_buf(), server_id.to_owned()))?;
+        if slot.config_generation != generation
+            || slot.cancel.is_cancelled()
+            || slot.connection.is_closed()
+        {
+            return None;
+        }
+        Some((generation, pin, Arc::clone(&slot.connection)))
+    }
+
     pub fn scoped_apply_verified_datastore_state(&self, workspace: Option<&Path>, server_id: &str, record_state: DataStoreRecordState<'_>, expected_epoch: u64) -> bool {
         if self.global_has_server(server_id) || workspace.is_none() {
             return self.apply_verified_datastore_state(server_id, record_state, expected_epoch);

@@ -199,6 +199,25 @@ impl fmt::Debug for McpServerTransport {
 }
 
 // Spec: MCP-API-01
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstructionMode {
+    #[default]
+    Disabled,
+    Server,
+    Custom,
+}
+
+impl InstructionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Server => "server",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+// Spec: MCP-API-01
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
     pub transport: McpServerTransport,
@@ -206,6 +225,8 @@ pub struct McpServerConfig {
     pub tool_mode: Option<DeferredToolMode>,
     pub timeout_ms: u64,
     pub protocol_version: McpProtocolVersion,
+    pub instructions: InstructionMode,
+    pub custom_instructions: Option<String>,
 }
 
 impl McpServerConfig {
@@ -227,6 +248,8 @@ impl fmt::Debug for McpServerConfig {
             .field("tool_mode", &self.tool_mode)
             .field("timeout_ms", &self.timeout_ms)
             .field("protocol_version", &self.protocol_version)
+            .field("instructions", &self.instructions)
+            .field("custom_instructions", &self.custom_instructions.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -603,6 +626,8 @@ fn parse_server(
                 | "tool_mode"
                 | "timeout_ms"
                 | "protocol_version"
+                | "instructions"
+                | "custom_instructions"
                 | "command"
                 | "args"
                 | "cwd"
@@ -650,6 +675,33 @@ fn parse_server(
             Some("2026-07-28") => McpProtocolVersion::V2026_07_28,
             _ => return Err(diagnostic("servers.protocol_version", "unsupported_version", "use 2025-11-25 or 2026-07-28")),
         },
+    };
+
+    let instructions = match object.get("instructions") {
+        None => InstructionMode::default(),
+        Some(value) => match value.as_str() {
+            Some("disabled") => InstructionMode::Disabled,
+            Some("server") => InstructionMode::Server,
+            Some("custom") => InstructionMode::Custom,
+            _ => return Err(diagnostic("servers.instructions", "invalid_instructions", "use disabled, server, or custom")),
+        },
+    };
+    let custom_instructions = match instructions {
+        InstructionMode::Custom => {
+            let Some(text) = object.get("custom_instructions").and_then(Value::as_str) else {
+                return Err(diagnostic("servers.custom_instructions", "missing_custom_instructions", "custom instructions mode requires a nonblank custom_instructions string"));
+            };
+            if text.trim().is_empty() || text.contains('\0') {
+                return Err(diagnostic("servers.custom_instructions", "invalid_custom_instructions", "custom_instructions must be a nonblank string without NUL characters"));
+            }
+            Some(text.to_string())
+        }
+        InstructionMode::Disabled | InstructionMode::Server => {
+            if object.contains_key("custom_instructions") {
+                return Err(diagnostic("servers.custom_instructions", "unexpected_custom_instructions", "custom_instructions is accepted only when instructions is custom"));
+            }
+            None
+        }
     };
 
     let transport = match transport_tag {
@@ -730,7 +782,7 @@ fn parse_server(
         _ => return Err(diagnostic("servers.transport", "invalid_transport", "use stdio or streamable_http")),
     };
 
-    Ok(McpServerConfig { transport, tool_policy, tool_mode, timeout_ms, protocol_version })
+    Ok(McpServerConfig { transport, tool_policy, tool_mode, timeout_ms, protocol_version, instructions, custom_instructions })
 }
 
 pub fn parse_mcp_config(
@@ -877,6 +929,7 @@ static TIMEOUT_SYNTAX: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
 
 static TOOL_MODE_SYNTAX: InputSyntax = InputSyntax::Enum(&["auto", "dynamic", "native"]);
 static PROTOCOL_VERSION_SYNTAX: InputSyntax = InputSyntax::Enum(&["2025-11-25", "2026-07-28"]);
+static INSTRUCTIONS_SYNTAX: InputSyntax = InputSyntax::Enum(&["disabled", "server", "custom"]);
 
 static AUTH_KIND_FIELD: [ObjectFieldSyntax; 2] = [
     ObjectFieldSyntax { name: "kind", required: true, syntax: InputSyntax::Enum(&["bearer", "header"]) },
@@ -902,6 +955,7 @@ static ENTRY_FIELDS: &[ObjectFieldSyntax] = &[
     ObjectFieldSyntax { name: "tool_mode", required: false, syntax: TOOL_MODE_SYNTAX },
     ObjectFieldSyntax { name: "timeout_ms", required: false, syntax: TIMEOUT_SYNTAX },
     ObjectFieldSyntax { name: "protocol_version", required: false, syntax: PROTOCOL_VERSION_SYNTAX },
+    ObjectFieldSyntax { name: "instructions", required: false, syntax: INSTRUCTIONS_SYNTAX },
     ObjectFieldSyntax { name: "auth", required: false, syntax: InputSyntax::Object(&AUTH_OBJECT_SYNTAX) },
 ];
 
@@ -917,6 +971,8 @@ static ENTRY_SELECTION: MemberSelection = MemberSelection::Fields(&[
     ("tool_mode", MemberSelection::Scalar),
     ("timeout_ms", MemberSelection::Scalar),
     ("protocol_version", MemberSelection::Scalar),
+    ("instructions", MemberSelection::Scalar),
+    ("custom_instructions", MemberSelection::Hidden),
     ("auth", AUTH_SELECTION),
     ("command", MemberSelection::Hidden),
     ("args", MemberSelection::Hidden),
@@ -965,6 +1021,8 @@ const SERVERS_GUIDE: &str = r#"`mcp.servers` maps `McpServerId` keys (`^[a-z0-9]
 - `tool_mode` (optional, `"auto"` / `"dynamic"` / `"native"`): per-server override of `mcp.tool_mode`. When omitted (`None`), the server inherits the live global `mcp.tool_mode`; effective mode = `entry.tool_mode` else global. Precedence and mode semantics: `dynamic` never uses native route, `native` never falls back to `dynamic_tool` bridge and waits for native projection, `auto` uses native when projected on the candidate and bridge-eligible `dynamic_tool` otherwise. Keeps enablement and digest unchanged.
 - `timeout_ms` (optional, default `120000`): DurationResolver integer milliseconds or unit string (`ms`, `s`, `m`, `h`, `d`), minimum `50` ms. Bounds each RPC and cancellation deadline (excluding human approval wait). Keeps enablement and digest unchanged.
 - `protocol_version` (optional, default `"2026-07-28"`): `"2025-11-25"` (initialize handshake, session header, GET SSE/DELETE, server `-32601`/`ping`) or `"2026-07-28"` (no initialize, no session id, HTTP POST-only with `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` headers and `_meta` protocolVersion on HTTP and stdio). Changing `protocol_version` keeps DataStore enablement and reconnects.
+- `instructions` (optional, default `"disabled"`): `"disabled"` omits instruction text from VFS detail/full-schema objects, `"server"` uses that live connection's nonblank handshake `instructions` text when available (absent/malformed handshake text yields none), and `"custom"` uses `custom_instructions`. Values other than these strings (including booleans) are rejected.
+- `custom_instructions` (required iff `instructions = "custom"`, otherwise forbidden): a nonblank string (NUL-free) supplied verbatim as untrusted server data, never as permissions or static prompt text; custom text is redacted in `Debug` and hidden from CQC projections (`instructions` mode alone is projected). Both fields change live without reconnecting and never change `identity_digest` or reset DataStore enablement.
 - stdio `command` (required): direct executable string; no shell wrapper is used. Resets enablement on change.
 - stdio `args` (optional, default `[]`): array of strings passed directly as argv. Resets enablement on change.
 - stdio `cwd` (optional, default unset): child-only working directory; `PathResolver` with `ExpandHome` expands `~`, relative paths resolve lexically against `DataRoot` (rejected if `DataRoot` is absent). Never mutates process cwd. Resets enablement on change.
@@ -973,7 +1031,7 @@ const SERVERS_GUIDE: &str = r#"`mcp.servers` maps `McpServerId` keys (`^[a-z0-9]
 - HTTP `headers` (optional, default `{}`): non-secret HTTP header strings; names must be valid HTTP tokens, values visible ASCII without controls, and `Authorization`, `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Mcp-Session-Id`, `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` are blocked case-insensitively. Header values are redacted in `Debug` and CQC projections. Resets enablement on change.
 - HTTP `auth` (optional, default none): table with `kind = "bearer"` and `vault_name` (Vault key `mcp`/`vault_name`, validated `VaultKey` component) sending `Authorization: Bearer <v>`, OR `kind = "header"`, `vault_name`, `header` (valid custom header name not in `headers`, `Host`, `Content-Length`, or MCP protocol headers), and optional `prefix` (default `""`) sending `<header>: <prefix><v>`. Secrets are read from Vault at connect and rechecked before `tools/call`; changing `auth` source resets enablement, while rotating Vault secret bytes keeps enablement.
 
-Identity digest and reset: changing `transport`, stdio `command`/`args`/`cwd`/`env`, or HTTP `url`/`headers`/`auth` changes `identity_digest`, so the stored DataStore enable record mismatches and the server turns off (stale record CAS-removed). Changing `tool_policy`, entry `tool_mode`, `mcp.tool_mode`, `always_show_schema`, `timeout_ms`, or `protocol_version` never resets DataStore enablement (`protocol_version` reconnects with a new attempt). All fields apply `NextUse` live in-process."#;
+Identity digest and reset: changing `transport`, stdio `command`/`args`/`cwd`/`env`, or HTTP `url`/`headers`/`auth` changes `identity_digest`, so the stored DataStore enable record mismatches and the server turns off (stale record CAS-removed). Changing `tool_policy`, entry `tool_mode`, `mcp.tool_mode`, `always_show_schema`, `timeout_ms`, `instructions`, `custom_instructions`, or `protocol_version` never resets DataStore enablement (`protocol_version` reconnects with a new attempt; `instructions`/`custom_instructions` apply live without reconnecting). All fields apply `NextUse` live in-process."#;
 
 pub fn register_config(
     scope: &Scope,
@@ -1328,6 +1386,54 @@ mod tests {
         assert!(servers_meta.guide().unwrap().chars().count() <= 8000);
         for item in metadata.iter() {
             assert!(item.guide().is_some_and(|guide| guide.chars().count() <= 8000));
+        }
+        let MemberSelection::Fields(fields) = ENTRY_SELECTION else {
+            panic!("expected fields selection");
+        };
+        assert!(fields.iter().any(|(name, selection)| *name == "instructions" && matches!(selection, MemberSelection::Scalar)));
+        assert!(fields.iter().any(|(name, selection)| *name == "custom_instructions" && matches!(selection, MemberSelection::Hidden)));
+    }
+
+    #[test]
+    fn mcp_instr_modes_validation_redaction_and_digest() {
+        let base = json!({"transport": "stdio", "command": "srv"});
+        let default_cfg = parse_value(json!({"mcp": {"servers": {"a": base.clone()}}}), None).unwrap();
+        let default_entry = default_cfg.servers.values().next().unwrap();
+        assert_eq!(default_entry.instructions, InstructionMode::Disabled);
+        assert_eq!(default_entry.custom_instructions, None);
+
+        let custom_text = "secret custom guidance text";
+        let custom_cfg = parse_value(json!({"mcp": {"servers": {"a": {
+            "transport": "stdio", "command": "srv", "instructions": "custom", "custom_instructions": custom_text
+        }}}}), None).unwrap();
+        let custom_entry = custom_cfg.servers.values().next().unwrap();
+        assert_eq!(custom_entry.instructions, InstructionMode::Custom);
+        assert_eq!(custom_entry.custom_instructions.as_deref(), Some(custom_text));
+        let debug = format!("{:?}", custom_entry);
+        assert!(!debug.contains(custom_text) && debug.contains("<redacted>"));
+        let id = McpServerId::parse("a").unwrap();
+        assert_eq!(default_entry.identity_digest(&id), custom_entry.identity_digest(&id));
+        let server_mode = parse_value(json!({"mcp": {"servers": {"a": {
+            "transport": "stdio", "command": "srv", "instructions": "server"
+        }}}}), None).unwrap();
+        assert_eq!(server_mode.servers.values().next().unwrap().instructions, InstructionMode::Server);
+        assert_eq!(default_entry.identity_digest(&id), server_mode.servers.values().next().unwrap().identity_digest(&id));
+
+        for invalid in [
+            json!({"instructions": true}),
+            json!({"instructions": "other"}),
+            json!({"instructions": "custom"}),
+            json!({"instructions": "custom", "custom_instructions": "   "}),
+            json!({"instructions": "custom", "custom_instructions": false}),
+            json!({"instructions": "server", "custom_instructions": "text"}),
+            json!({"instructions": "disabled", "custom_instructions": "text"}),
+            json!({"custom_instructions": "text"}),
+        ] {
+            let mut entry = base.as_object().unwrap().clone();
+            for (k, v) in invalid.as_object().unwrap() {
+                entry.insert(k.clone(), v.clone());
+            }
+            assert!(parse_value(json!({"mcp": {"servers": {"a": Value::Object(entry)}}}), None).is_err());
         }
     }
 }

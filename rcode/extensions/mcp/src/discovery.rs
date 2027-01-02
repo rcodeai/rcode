@@ -2815,6 +2815,8 @@ mod tests {
             tool_mode: None,
             timeout_ms,
             protocol_version: McpProtocolVersion::default(),
+            instructions: crate::config::InstructionMode::Disabled,
+            custom_instructions: None,
         }
     }
 

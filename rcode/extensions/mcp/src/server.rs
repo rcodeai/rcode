@@ -835,18 +835,16 @@ fn workspace_attempt_stale(
     shared: &McpShared,
     cwd: &Path,
     server_id: &str,
-    generation: u64,
     connection_epoch: u64,
     digest: &str,
 ) -> bool {
+    // Config-only reloads (such as instructions edits) restamp config_generation and the
+    // projection pin without changing the connection epoch; the live session rebinds in place.
+    // Only trust/enablement loss, connection-epoch changes or identity changes stale the session.
     shared.is_stop_ingress()
         || !shared.is_workspace_server_enabled(cwd, server_id)
         || shared.workspace_connection_epoch(cwd, server_id) != connection_epoch
         || shared.workspace_server_identity_digest(cwd, server_id).as_deref() != Some(digest)
-        || shared
-            .workspace_server_connect_snapshot(cwd, server_id)
-            .map(|(current_generation, _, _, _)| current_generation)
-            != Some(generation)
 }
 
 // Spec: MCP-API-02, MCP-API-03 — supervised per-(workspace, server_id) worker.
@@ -951,7 +949,7 @@ async fn run_project_server_worker(
                         break 'worker;
                     }
                     reconcile_workspace_datastore_entry(&shared, &scope, cwd, &server_id).await;
-                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                    if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest) {
                         attempt_cancel.cancel();
                         continue 'worker;
                     }
@@ -1008,7 +1006,7 @@ async fn run_project_server_worker(
             if worker_cancel.is_cancelled() || *stop_rx.borrow() || shared.is_stop_ingress() {
                 break 'worker;
             }
-            if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+            if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest) {
                 continue 'worker;
             }
             backoff_sleep(backoff_secs, &scope, &worker_cancel, &mut stop_rx, &mut wake_rx).await;
@@ -1019,12 +1017,14 @@ async fn run_project_server_worker(
         backoff_secs = 1;
         let mut closed_rx = conn.subscribe_closed();
         let mut clean_restart = false;
+        let mut session_generation = generation;
+        let mut session_pin = pin;
 
         'session: loop {
             if conn.is_closed() || *closed_rx.borrow_and_update() {
                 break 'session;
             }
-            if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+            if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest) {
                 clean_restart = true;
                 break 'session;
             }
@@ -1046,7 +1046,7 @@ async fn run_project_server_worker(
                         clean_restart = true;
                         break 'session;
                     }
-                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                    if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest) {
                         clean_restart = true;
                         break 'session;
                     }
@@ -1060,14 +1060,75 @@ async fn run_project_server_worker(
                     if changed.is_err() {
                         break 'session;
                     }
-                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                    if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest) {
                         clean_restart = true;
                         break 'session;
                     }
                     reconcile_workspace_datastore_entry(&shared, &scope, cwd, &server_id).await;
-                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                    if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest) {
                         clean_restart = true;
                         break 'session;
+                    }
+                    let rebound = shared.workspace_connection_rebind(
+                        cwd,
+                        &server_id,
+                        connection_epoch,
+                        &digest,
+                    );
+                    let Some((latest_generation, latest_pin, live_conn)) = rebound else {
+                        clean_restart = true;
+                        break 'session;
+                    };
+                    if !Arc::ptr_eq(&live_conn, &conn) {
+                        clean_restart = true;
+                        break 'session;
+                    }
+                    if latest_generation != session_generation {
+                        session_generation = latest_generation;
+                        session_pin = latest_pin;
+                        // Re-validate the current workspace projection and rebind the published
+                        // map to the restamped generation on the existing live connection.
+                        let refresh = discovery.discover_workspace_and_publish(
+                            cwd,
+                            &server_id,
+                            &digest,
+                            session_generation,
+                            attempt_id,
+                            session_pin.clone(),
+                            conn.as_ref(),
+                            attempt_cancel.clone(),
+                        );
+                        tokio::pin!(refresh);
+                        let refreshed = loop {
+                            tokio::select! {
+                                result = &mut refresh => break result.unwrap_or(false),
+                                _ = worker_cancel.cancelled() => {
+                                    attempt_cancel.cancel();
+                                    break false;
+                                }
+                                _ = attempt_cancel.cancelled() => break false,
+                                _ = scope.cancellation().cancelled() => {
+                                    attempt_cancel.cancel();
+                                    break false;
+                                }
+                                changed = stop_rx.changed() => {
+                                    if changed.is_err() || *stop_rx.borrow_and_update() {
+                                        attempt_cancel.cancel();
+                                        break false;
+                                    }
+                                }
+                            }
+                        };
+                        if !refreshed
+                            && (workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest)
+                                || attempt_cancel.is_cancelled()
+                                || worker_cancel.is_cancelled()
+                                || *stop_rx.borrow()
+                                || scope.cancellation().is_cancelled())
+                        {
+                            clean_restart = true;
+                            break 'session;
+                        }
                     }
                 }
                 changed = list_rx.changed() => {
@@ -1078,9 +1139,9 @@ async fn run_project_server_worker(
                         cwd,
                         &server_id,
                         &digest,
-                        generation,
+                        session_generation,
                         attempt_id,
-                        pin.clone(),
+                        session_pin.clone(),
                         conn.as_ref(),
                         attempt_cancel.clone(),
                     );
@@ -1106,7 +1167,7 @@ async fn run_project_server_worker(
                         }
                     };
                     if !refreshed {
-                        if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest)
+                        if workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest)
                             || attempt_cancel.is_cancelled()
                             || worker_cancel.is_cancelled()
                             || *stop_rx.borrow()
@@ -1133,7 +1194,7 @@ async fn run_project_server_worker(
             break 'worker;
         }
         if clean_restart
-            || workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest)
+            || workspace_attempt_stale(&shared, cwd, &server_id, connection_epoch, &digest)
         {
             continue 'worker;
         }

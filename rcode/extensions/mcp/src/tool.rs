@@ -1463,6 +1463,8 @@ mod e2e_tests {
             tool_mode: None,
             timeout_ms,
             protocol_version: McpProtocolVersion::V2026_07_28,
+            instructions: crate::config::InstructionMode::Disabled,
+            custom_instructions: None,
         };
         McpConfig {
             servers: BTreeMap::from([(id, server)]),
@@ -2902,6 +2904,8 @@ mod e2e_tests {
                 tool_mode: None,
                 timeout_ms: 4_000,
                 protocol_version: McpProtocolVersion::V2026_07_28,
+                instructions: crate::config::InstructionMode::Disabled,
+                custom_instructions: None,
             };
             let pin = WorkspaceToolPin {
                 canonical_cwd: cwd.clone(),

@@ -923,4 +923,394 @@ mod tests {
         root.cancel();
         assert!(run_handle.await.expect("run task joined").is_ok());
     }
+
+    #[test]
+    fn mcp_instr_workspace_projection_live_reload_and_validation() {
+        use crate::config::InstructionMode;
+
+        let cwd = PathBuf::from("/tmp/mcp-instr-ws-live");
+        let gate = Arc::new(StubGate { generation: 7, shared_mcp: true, local_mcp: false });
+        let root = Scope::new_root(doc(json!({})));
+        root.register_service::<dyn WorkspaceTrustGate>(gate.clone())
+            .expect("register trust gate");
+        let shared = Arc::new(McpShared::new(McpConfig::default(), 1));
+        shared.set_trust_gate(Some(gate.clone()));
+
+        let shared_layer1 = layer(json!({
+            "srv": {"transport":"stdio","command":"srv-bin","instructions":"custom","custom_instructions":"ws v1"}
+        }));
+        let read1 = sourced_read(&cwd, Some(shared_layer1), None, 7, false);
+        let proj = Arc::new(StubProjection::new(1, Some(read1)));
+        let cursor = Arc::new(Mutex::new(WorkspaceProjectionSubscription::from_source(proj.clone())));
+        shared.register_workspace_cursor(&cwd, cursor.clone());
+        apply_cursor_snapshot(&shared, &root, &cwd, &cursor, &ConfigResolutionContext::new(None));
+
+        assert_eq!(shared.workspace_server_ids(&cwd), vec!["ws-srv".to_owned()]);
+        let cfg1 = shared.scoped_server_config(Some(&cwd), "ws-srv").unwrap();
+        assert_eq!(cfg1.instructions, InstructionMode::Custom);
+        assert_eq!(cfg1.custom_instructions.as_deref(), Some("ws v1"));
+        let digest = shared.workspace_server_identity_digest(&cwd, "ws-srv").unwrap();
+        let conn_epoch = shared.workspace_connection_epoch(&cwd, "ws-srv");
+        let fence_epoch = shared.workspace_server_fence_epoch(&cwd, "ws-srv");
+        assert!(shared.confirm_workspace_local_enable_if_current(&cwd, "ws-srv", &digest, fence_epoch));
+        assert!(shared.is_workspace_server_enabled(&cwd, "ws-srv"));
+
+        // Live mode/text reload through the projection cursor: no reconnect, digest or enable reset.
+        let shared_layer2 = layer(json!({
+            "srv": {"transport":"stdio","command":"srv-bin","instructions":"server"}
+        }));
+        let read2 = sourced_read(&cwd, Some(shared_layer2), None, 7, false);
+        *lock(&proj.pair) = (2, Some(read2));
+        apply_cursor_snapshot(&shared, &root, &cwd, &cursor, &ConfigResolutionContext::new(None));
+        let cfg2 = shared.scoped_server_config(Some(&cwd), "ws-srv").unwrap();
+        assert_eq!(cfg2.instructions, InstructionMode::Server);
+        assert_eq!(cfg2.custom_instructions, None);
+        assert_eq!(shared.workspace_connection_epoch(&cwd, "ws-srv"), conn_epoch);
+        assert_eq!(shared.workspace_server_identity_digest(&cwd, "ws-srv").as_deref(), Some(digest.as_str()));
+        assert!(shared.is_workspace_server_enabled(&cwd, "ws-srv"));
+
+        let ctx = ConfigResolutionContext::new(None);
+        let global = shared.config_snapshot().1;
+        for bad in [
+            json!({"transport":"stdio","command":"srv-bin","instructions":true}),
+            json!({"transport":"stdio","command":"srv-bin","instructions":"custom"}),
+            json!({"transport":"stdio","command":"srv-bin","instructions":"disabled","custom_instructions":"x"}),
+        ] {
+            let snap = layer(json!({"srv": bad}));
+            let read = sourced_read(&cwd, Some(snap), None, 7, false);
+            let gate_dyn: &dyn WorkspaceTrustGate = gate.as_ref();
+            let entries = build_workspace_entries(&cwd, 3, &read, Some(gate_dyn), global.as_ref(), &ctx);
+            assert!(entries.is_empty(), "invalid instructions entry must be rejected: {bad}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_instr_running_workspace_worker_reloads_vfs_without_second_handshake() {
+        use crate::discovery::Discovery;
+        use crate::server::McpSupervisor;
+        use crate::state::{
+            enable_namespace, enable_value, workspace_storage_fixture::TestWorkspaceStorage,
+        };
+        use crate::vfs::McpVirtualFiles;
+        use rcode_protocol::{
+            keys, AgentContextState, AgentId, ContextMode, DataExpectation, DeferredToolSet,
+            FileOperation, NativeToolSelections, ToolRegistry, TurnId, TurnState,
+            VirtualFileProvider, VirtualFileRequest, WorkspaceStorage,
+        };
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_http_body(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                    let first = head.lines().next().unwrap_or("").to_owned();
+                    let mut len = 0usize;
+                    for line in head.lines().skip(1) {
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.trim().eq_ignore_ascii_case("content-length") {
+                                len = value.trim().parse::<usize>().ok()?;
+                            }
+                        }
+                    }
+                    let mut body = buf[pos + 4..].to_vec();
+                    while body.len() < len {
+                        let n = stream.read(&mut tmp).await.ok()?;
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(len);
+                    return Some((first, body));
+                }
+                let n = stream.read(&mut tmp).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        async fn write_http(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            if !body.is_empty() {
+                let _ = stream.write_all(body.as_bytes()).await;
+            }
+            let _ = stream.shutdown().await;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_task = tokio::spawn({
+            let handshakes = Arc::clone(&handshakes);
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let handshakes = Arc::clone(&handshakes);
+                    tokio::spawn(async move {
+                        let Some((first, raw)) = read_http_body(&mut stream).await else {
+                            return;
+                        };
+                        if !first.starts_with("POST ") {
+                            write_http(&mut stream, "405 Method Not Allowed", "", "").await;
+                            return;
+                        }
+                        let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                        match body.get("method").and_then(Value::as_str).unwrap_or("") {
+                            "initialize" => {
+                                handshakes.fetch_add(1, Ordering::SeqCst);
+                                let res = json!({
+                                    "jsonrpc":"2.0",
+                                    "id":body["id"],
+                                    "result":{"protocolVersion":"2025-11-25","capabilities":{},"instructions":"HANDSHAKE_SERVER_TEXT"}
+                                });
+                                write_http(&mut stream, "200 OK", "Mcp-Session-Id: sess-instr-ws\r\n", &res.to_string()).await;
+                            }
+                            m if m.starts_with("notifications/") => {
+                                write_http(&mut stream, "202 Accepted", "", "").await;
+                            }
+                            "tools/list" => {
+                                let res = json!({
+                                    "jsonrpc":"2.0",
+                                    "id":body["id"],
+                                    "result":{"tools":[{
+                                        "name":"alpha",
+                                        "description":"instr tool",
+                                        "inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}
+                                    }]}
+                                });
+                                write_http(&mut stream, "200 OK", "", &res.to_string()).await;
+                            }
+                            _ => {
+                                let res = json!({"jsonrpc":"2.0","id":body["id"],"result":{}});
+                                write_http(&mut stream, "200 OK", "", &res.to_string()).await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let cwd = PathBuf::from("/tmp/mcp-instr-running-ws-worker");
+        let project_servers = |custom: &str| {
+            json!({
+                "srv": {
+                    "transport": "streamable_http",
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "protocol_version": "2025-11-25",
+                    "timeout_ms": 5000,
+                    "instructions": "custom",
+                    "custom_instructions": custom
+                }
+            })
+        };
+        let read1 = sourced_read(&cwd, Some(layer(project_servers("ws v1"))), None, 7, false);
+        let proj = Arc::new(StubProjection::new(1, Some(read1)));
+        let reader = Arc::new(StubReader {
+            projection: Mutex::new(Some(proj.clone())),
+            acquires: Mutex::new(Vec::new()),
+        });
+        let gate = Arc::new(StubGate { generation: 7, shared_mcp: true, local_mcp: false });
+        let store = Arc::new(TestWorkspaceStorage::default());
+        let session_id = SessionId::new("s-instr-ws");
+        let meta = rcode_protocol::SessionMeta {
+            session_id: session_id.clone(),
+            title: None,
+            directory: Some(cwd.clone()),
+            created_at_ms: 1,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+
+        let root = Scope::new_root(doc(json!({"mcp": {"servers": {}}})));
+        root.register_service::<dyn WorkspaceTrustGate>(gate.clone()).expect("register gate");
+        root.register_service::<dyn rcode_config_contract::SourcedConfigReader>(reader)
+            .expect("register reader");
+        root.register_service::<dyn WorkspaceStorage>(store.clone()).expect("register storage");
+        root.register_service::<dyn SessionController>(Arc::new(LiveSessions {
+            live: Mutex::new(vec![meta.clone()]),
+        }))
+        .expect("register sessions");
+
+        let shared = Arc::new(McpShared::new(McpConfig::default(), 1));
+        shared.set_trust_gate(Some(gate.clone()));
+        let runtime = Arc::new(WorkspaceRuntime::new());
+        let run_handle = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let scope = root.clone();
+            async move {
+                run_supervised(shared, ConfigResolutionContext::new(None), scope, runtime).await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shared.workspace_server_ids(&cwd) != vec!["ws-srv".to_string()] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("workspace server admitted by run_supervised");
+
+        let digest = shared.workspace_server_identity_digest(&cwd, "ws-srv").expect("digest");
+        let ws_entry = WorkspaceStorage::ensure(store.as_ref(), &cwd).await.expect("ensure ws store");
+        let ns = store.workspace_namespaces(&ws_entry).expect("namespaces");
+        ns.set(
+            &enable_namespace(),
+            "srv",
+            DataExpectation::Any,
+            enable_value(&digest),
+        )
+        .await
+        .expect("seed datastore enable record");
+        assert!(shared.confirm_workspace_local_enable_if_current(
+            &cwd,
+            "ws-srv",
+            &digest,
+            shared.workspace_server_fence_epoch(&cwd, "ws-srv"),
+        ));
+
+        let discovery = Arc::new(Discovery::new(
+            Arc::clone(&shared),
+            DeferredToolSet::new(),
+            Arc::new(ToolRegistry::new()),
+            root.clone(),
+        ));
+        let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+        let supervisor = McpSupervisor::new(Arc::clone(&shared), Arc::clone(&discovery));
+        let sup_handle = tokio::spawn({
+            let supervisor = Arc::clone(&supervisor);
+            let scope = root.clone();
+            async move { supervisor.run(scope).await }
+        });
+
+        let vfs_scope = Scope::new_root(serde_json::Map::new());
+        let agent = AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: AgentId("agent-instr-ws".into()),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        };
+        let turn = TurnState {
+            session_id: session_id.clone(),
+            agent_id: agent.agent_id.clone(),
+            turn_id: TurnId("turn-instr-ws".into()),
+            iteration: 0,
+            provider: String::new(),
+            model: String::new(),
+            started_at_ms: 0,
+        };
+        vfs_scope.set_local(&keys::SESSION_META, meta);
+        vfs_scope.set_local(&keys::AGENT_CONTEXT, agent.clone());
+        vfs_scope.set_local(&keys::TURN_STATE, turn.clone());
+        vfs_scope.set_local(
+            &keys::NATIVE_TOOL_SELECTIONS,
+            NativeToolSelections::new(session_id.clone()),
+        );
+
+        let read_both = |expected_text: &'static str| {
+            let provider = &provider;
+            let discovery = &discovery;
+            let scope = &vfs_scope;
+            let agent = &agent;
+            let turn = &turn;
+            async move {
+                let Some((_, entry)) =
+                    discovery.find_server_tool_for_scope(scope, "ws-srv", "ws-alpha")
+                else {
+                    return false;
+                };
+                let req = |path: String| VirtualFileRequest {
+                    agent: agent.clone(),
+                    turn: turn.clone(),
+                    intent: FileOperation::Read,
+                    path,
+                    detail_max_chars: None,
+                };
+                let detail = VirtualFileProvider::read(
+                    provider,
+                    scope,
+                    &req(format!("tools/{}", entry.ref_id)),
+                )
+                .await
+                .ok()
+                .flatten();
+                let schema = VirtualFileProvider::read(
+                    provider,
+                    scope,
+                    &req(format!("schemas/{}", entry.ref_id)),
+                )
+                .await
+                .ok()
+                .flatten();
+                let (Some(detail), Some(schema)) = (detail, schema) else {
+                    return false;
+                };
+                let detail_json: Value = serde_json::from_str(&detail.text).unwrap();
+                let schema_json: Value = serde_json::from_str(&schema.text).unwrap();
+                let expected = json!({"source":"custom","text":expected_text});
+                detail_json["instructions"] == expected && schema_json["instructions"] == expected
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_both("ws v1").await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both VFS modes expose initial custom instructions");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1, "exactly one initial handshake");
+
+        let (gen_before, attempt_before, conn_before) = shared
+            .current_workspace_connection(&cwd, "ws-srv")
+            .expect("live workspace connection before edit");
+        let epoch_before = shared.workspace_connection_epoch(&cwd, "ws-srv");
+
+        // Publish instruction-only projection edit through the real cursor source and wake path.
+        let read2 = sourced_read(&cwd, Some(layer(project_servers("ws v2"))), None, 7, false);
+        *lock(&proj.pair) = (2, Some(read2));
+        proj.wakes.send_replace(2);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_both("ws v2").await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both VFS modes observe new custom instructions without reconnect");
+
+        // Give any erroneous reconnect a chance to run its handshake before counting.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1, "instruction-only edit must not re-handshake");
+        assert_eq!(shared.workspace_connection_epoch(&cwd, "ws-srv"), epoch_before);
+        let (gen_after, attempt_after, conn_after) = shared
+            .current_workspace_connection(&cwd, "ws-srv")
+            .expect("live connection remains installed and generation-rebound");
+        assert!(gen_after != gen_before, "config generation advances for the instruction edit");
+        assert_eq!(attempt_after, attempt_before, "same live attempt stays bound");
+        assert!(Arc::ptr_eq(&conn_before, &conn_after), "worker kept the same MCP connection");
+
+        root.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), supervisor.drain_producers()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), sup_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
+        server_task.abort();
+    }
 }
