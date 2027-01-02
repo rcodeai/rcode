@@ -264,10 +264,10 @@ impl McpVirtualFiles {
         agent: &AgentContextState,
         discovery: &Arc<Discovery>,
     ) -> CoreResult<Option<VirtualFileSnapshot>> {
-        let Some((context, entry)) = discovery.find_by_ref(ref_id) else {
+        let Some((context, entry)) = discovery.find_by_ref_for_scope(scope, ref_id) else {
             return Ok(None);
         };
-        if entry.tool_name.is_empty() || !self.is_live_entry(&context, &entry, ref_id) {
+        if entry.tool_name.is_empty() || !self.is_live_entry(scope, &context, &entry, ref_id) {
             return Ok(None);
         }
         if !allowlist_and_overlay_pass(scope, agent, &entry.tool_name)? {
@@ -319,6 +319,7 @@ impl McpVirtualFiles {
                 canonical_request_path: request.path.clone(),
                 detail_max_chars: request.detail_max_chars,
                 excerpt_nonempty,
+                workspace: context.workspace.clone(),
             },
         );
         Ok(Some(VirtualFileSnapshot {
@@ -345,7 +346,7 @@ impl McpVirtualFiles {
             }
             !overlay.is_hidden(tool_name)
         };
-        let snapshot = discovery.index_snapshot(cursor, &caller_allows)?;
+        let snapshot = discovery.index_snapshot(scope, cursor, &caller_allows)?;
         let is_page_one = cursor.is_none();
         let items = &snapshot.items;
         let page_size = snapshot.page_size;
@@ -454,22 +455,29 @@ impl McpVirtualFiles {
         })
     }
 
-    fn is_live_entry(&self, context: &MapContext, entry: &PublishedTool, ref_id: &str) -> bool {
+    fn is_live_entry(&self, scope: &Scope, context: &MapContext, entry: &PublishedTool, ref_id: &str) -> bool {
         let Some(discovery) = self.discovery.upgrade() else {
             return false;
         };
-        discovery.live_context_valid(context)
+        let policy_ok = match &context.workspace {
+            Some(pin) => self
+                .shared
+                .workspace_server_tool_policy(&pin.canonical_cwd, &context.server_id)
+                .is_some_and(|policy| policy != crate::config::ToolPolicy::Deny),
+            None => self
+                .shared
+                .server_tool_policy(&context.server_id)
+                .is_some_and(|policy| policy != crate::config::ToolPolicy::Deny),
+        };
+        discovery.live_entry_for_scope(scope, context, entry)
             && discovery
-                .live_tool(&entry.tool_name)
+                .live_tool_for_scope(scope, &entry.tool_name)
                 .is_some_and(|live| {
                     live.context.server_id == context.server_id
                         && live.entry.ref_id == ref_id
                         && live.entry.declaration.version() == entry.declaration.version()
                 })
-            && self
-                .shared
-                .server_tool_policy(&context.server_id)
-                .is_some_and(|policy| policy != crate::config::ToolPolicy::Deny)
+            && policy_ok
     }
 }
 
@@ -503,10 +511,10 @@ impl VirtualFileProvider for McpVirtualFiles {
             }
             VfsRoute::Tool(ref_id) => self.detail_read(scope, request, ref_id, &agent, &discovery),
             VfsRoute::Schema(ref_id) => {
-                let Some((context, entry)) = discovery.find_by_ref(ref_id) else {
+                let Some((context, entry)) = discovery.find_by_ref_for_scope(scope, ref_id) else {
                     return Ok(None);
                 };
-                if !self.is_live_entry(&context, &entry, ref_id) {
+                if !self.is_live_entry(scope, &context, &entry, ref_id) {
                     return Ok(None);
                 }
                 if !allowlist_and_overlay_pass(scope, &agent, &entry.tool_name)? {
@@ -603,21 +611,34 @@ impl DeferredToolSelectionAuthority for McpVirtualFiles {
             return Ok(false);
         }
 
-        // 3. Live published map entry still matches evidence and Live(tool_name) passes.
-        let Some((context, entry)) = discovery.find_server_tool(&evidence.server_id, &evidence.tool_name)
-        else {
+        // 3. Live published map entry still matches evidence and scoped Live passes.
+        let Some((context, entry)) = discovery.find_server_tool_for_scope(
+            scope,
+            &evidence.server_id,
+            &evidence.tool_name,
+        ) else {
             return Ok(false);
+        };
+        let workspace_pin_matches = match (&context.workspace, &evidence.workspace) {
+            (None, None) => true,
+            (Some(current), Some(expected)) => {
+                crate::discovery::pin_matches(Some(expected), current)
+            }
+            _ => false,
         };
         if context.binding_identity_digest != evidence.binding_identity_digest
             || context.config_generation != evidence.config_generation
             || entry.declaration.version() != evidence.declaration_version
             || entry.reference != evidence.reference
-            || !discovery.live_context_valid(&context)
-            || !self.is_live_entry(&context, &entry, &evidence.ref_id)
+            || !workspace_pin_matches
+            || !discovery.live_context_valid_for_scope(scope, &context)
+            || !self.is_live_entry(scope, &context, &entry, &evidence.ref_id)
+            || !allowlist_and_overlay_pass(scope, &scope_agent, &entry.tool_name).unwrap_or(false)
         {
             return Ok(false);
         }
-        let Some(root_declaration) = discovery.deferred.get(&evidence.tool_name) else {
+        let Some(root_declaration) = discovery.deferred.get_for_scope(scope, &evidence.tool_name)
+        else {
             return Ok(false);
         };
         if root_declaration.version() != evidence.declaration_version {
@@ -1011,5 +1032,352 @@ mod tests {
             assert_eq!(total_skips, 10, "each oversized item charged exactly once across pages");
             assert_eq!(emitted_names, vec!["a".to_owned(), "zz_tail".to_owned()]);
         }
+    }
+}
+
+#[cfg(test)]
+mod w08_workspace_tests {
+    use super::*;
+    use crate::config::{
+        McpConfig, McpProtocolVersion, McpServerConfig, McpServerId, McpServerTransport, ToolPolicy,
+    };
+    use crate::discovery::{Discovery, OmissionCounts, WorkspaceToolPin};
+    use crate::state::{McpShared, WorkspaceServerEntry};
+    use rcode_config_contract::{
+        ConfigScope, ConfigSourceLayer, SourcedConfigRead, SourcedConfigReadInput,
+        WorkspaceProjectionSource, WorkspaceProjectionSubscription, WorkspaceRevisionFuture,
+    };
+    use rcode_core::ConfigSnapshot;
+    use rcode_protocol::{
+        AgentId, ContextMode, DeferredToolSelectionAuthority, DeferredToolSet, NativeToolSelections,
+        SessionId, SessionMeta, ToolRegistry, TurnId, VirtualFileProvider,
+    };
+    use rcode_workspace_trust_contract::{
+        WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustSnapshot,
+        PERMISSION_CONFIG_SHARED_MCP,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex as StdMutex;
+
+    struct TestGate {
+        state: StdMutex<(u64, BTreeSet<String>)>,
+    }
+
+    impl WorkspaceTrustGate for TestGate {
+        fn snapshot(&self, _w: &Path) -> WorkspaceTrustSnapshot {
+            let (generation, permissions) = self.state.lock().unwrap().clone();
+            WorkspaceTrustSnapshot {
+                generation,
+                permission_version: 1,
+                permissions,
+                revocation_generations: BTreeMap::new(),
+                revocations_known: true,
+            }
+        }
+
+        fn load<'a>(&'a self, w: &'a Path) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
+            let snapshot = self.snapshot(w);
+            Box::pin(async move { Ok(snapshot) })
+        }
+    }
+
+    struct TestSource {
+        published: StdMutex<(u64, Option<Arc<SourcedConfigRead>>)>,
+    }
+
+    impl WorkspaceProjectionSource for TestSource {
+        fn read(&self) -> Option<Arc<SourcedConfigRead>> {
+            self.published.lock().unwrap().1.clone()
+        }
+
+        fn snapshot_read(&self) -> (u64, Option<Arc<SourcedConfigRead>>) {
+            let guard = self.published.lock().unwrap();
+            (guard.0, guard.1.clone())
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.published.lock().unwrap().0
+        }
+
+        fn changed(&self) -> WorkspaceRevisionFuture<'_> {
+            let revision = self.current_revision();
+            Box::pin(std::future::ready(revision))
+        }
+
+        fn release_lease(&self) {}
+    }
+
+    fn http_server_cfg() -> McpServerConfig {
+        McpServerConfig {
+            transport: McpServerTransport::StreamableHttp {
+                url: "http://127.0.0.1:9/mcp".into(),
+                headers: BTreeMap::new(),
+                auth: None,
+            },
+            tool_policy: ToolPolicy::Allow,
+            tool_mode: None,
+            timeout_ms: 1_000,
+            protocol_version: McpProtocolVersion::default(),
+        }
+    }
+
+    fn global_mcp_config() -> McpConfig {
+        let mut config = McpConfig::default();
+        config
+            .servers
+            .insert(McpServerId::parse("g1").unwrap(), http_server_cfg());
+        config
+    }
+
+    fn sourced_read(
+        cwd: &Path,
+        snapshot: Arc<ConfigSnapshot>,
+        project_shared: Option<Arc<ConfigSnapshot>>,
+        trust_generation: u64,
+        fallback: bool,
+    ) -> Arc<SourcedConfigRead> {
+        Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+            scope: ConfigScope::Workspace { canonical_cwd: cwd.to_path_buf() },
+            snapshot,
+            global_layer: None,
+            project_shared,
+            project_local: None,
+            aggregate_source: rcode_config_contract::Disclosure::Withheld,
+            field_sources: Vec::new(),
+            trust_generation: Some(trust_generation),
+            global_fallback: fallback,
+        }))
+    }
+
+    fn admit_project(
+        shared: &Arc<McpShared>,
+        cwd: &Path,
+        local_id: &str,
+    ) -> (WorkspaceToolPin, String, Arc<TestSource>) {
+        let layer_snap = ConfigSnapshot::detached(serde_json::Map::new(), 1, 1);
+        let pin = WorkspaceToolPin {
+            canonical_cwd: cwd.to_path_buf(),
+            layer: ConfigSourceLayer::ProjectShared,
+            pinned_revision: 1,
+            pinned_layer: layer_snap.clone(),
+            pinned_trust_generation: 7,
+        };
+        let read = sourced_read(cwd, layer_snap, Some(pin.pinned_layer.clone()), 7, false);
+        let source = Arc::new(TestSource { published: StdMutex::new((1, Some(read))) });
+        let cursor = Arc::new(StdMutex::new(WorkspaceProjectionSubscription::from_source(
+            source.clone(),
+        )));
+        shared.register_workspace_cursor(cwd, cursor);
+        let effective_id = format!("ws-{local_id}");
+        let digest = format!("digest-{local_id}-{}", cwd.to_string_lossy());
+        shared.apply_workspace_servers(
+            cwd,
+            BTreeMap::from([(
+                effective_id.clone(),
+                WorkspaceServerEntry {
+                    local_id: local_id.to_owned(),
+                    config: http_server_cfg(),
+                    identity_digest: digest.clone(),
+                    pin: pin.clone(),
+                },
+            )]),
+        );
+        let epoch = shared.workspace_server_fence_epoch(cwd, &effective_id);
+        assert!(shared.confirm_workspace_local_enable_if_current(
+            cwd,
+            &effective_id,
+            &digest,
+            epoch,
+        ));
+        (pin, effective_id, source)
+    }
+
+    fn session_scope(
+        cwd: &Path,
+        suffix: &str,
+    ) -> (Scope, AgentContextState, TurnState, NativeToolSelections) {
+        let scope = Scope::new_root(serde_json::Map::new());
+        let session_id = SessionId(format!("sess-{suffix}"));
+        let agent_id = AgentId(format!("agent-{suffix}"));
+        let agent = AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        };
+        let turn = TurnState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: TurnId(format!("turn-{suffix}")),
+            iteration: 0,
+            provider: String::new(),
+            model: String::new(),
+            started_at_ms: 0,
+        };
+        let meta = SessionMeta {
+            session_id,
+            title: None,
+            directory: Some(cwd.to_path_buf()),
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let selections = NativeToolSelections::new(agent.session_id.clone());
+        scope.set_local(&keys::SESSION_META, meta);
+        scope.set_local(&keys::AGENT_CONTEXT, agent.clone());
+        scope.set_local(&keys::TURN_STATE, turn.clone());
+        scope.set_local(&keys::NATIVE_TOOL_SELECTIONS, selections.clone());
+        (scope, agent, turn, selections)
+    }
+
+    fn request(agent: &AgentContextState, turn: &TurnState, path: &str) -> VirtualFileRequest {
+        VirtualFileRequest {
+            agent: agent.clone(),
+            turn: turn.clone(),
+            intent: FileOperation::Read,
+            path: path.to_owned(),
+            detail_max_chars: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn w08_lost_hint_fallback_and_release_immediately_withdraw_vfs_live_and_selection() {
+        let shared = Arc::new(McpShared::new(McpConfig::default(), 1));
+        let gate = Arc::new(TestGate {
+            state: StdMutex::new((
+                7,
+                BTreeSet::from([PERMISSION_CONFIG_SHARED_MCP.to_owned()]),
+            )),
+        });
+        shared.set_trust_gate(Some(gate.clone()));
+        let cwd = PathBuf::from("/w08/lost-hint-a");
+        let (pin, server_id, source) = admit_project(&shared, &cwd, "sa");
+        let discovery = Discovery::new(
+            Arc::clone(&shared),
+            DeferredToolSet::new(),
+            Arc::new(ToolRegistry::new()),
+            Scope::new_root(serde_json::Map::new()),
+        );
+        discovery.seed_test_workspace_publication(&cwd, &server_id, &pin, &[("keep", "keep desc")]);
+        let (scope, agent, turn, selections) = session_scope(&cwd, "lh-a");
+        let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+
+        let index = provider.read(&scope, &request(&agent, &turn, "index")).await.unwrap().unwrap();
+        assert!(index.text.contains("ws-keep"));
+        let (_, entry) = discovery.find_server_tool_for_scope(&scope, &server_id, "ws-keep").unwrap();
+        let detail_path = format!("tools/{}", entry.ref_id);
+        let detail_req = request(&agent, &turn, &detail_path);
+        let detail = provider.read(&scope, &detail_req).await.unwrap().unwrap();
+        assert!(provider.confirm_detail_read(&scope, &detail_req, &detail.version).unwrap());
+        assert!(selections.snapshot().get("ws-keep").is_some());
+        let revision_before = selections.snapshot().revision();
+
+        // Dropped-hint revocation: source switches to global fallback at new trust generation
+        // without ANY MCP notification, clear_server or reconcile call.
+        gate.state.lock().unwrap().0 = 8;
+        let fallback_layer = ConfigSnapshot::detached(serde_json::Map::new(), 2, 2);
+        *source.published.lock().unwrap() = (
+            2,
+            Some(sourced_read(&cwd, fallback_layer, None, 8, true)),
+        );
+
+        assert!(discovery.live_tool_for_scope(&scope, "ws-keep").is_none());
+        let after_index = provider.read(&scope, &request(&agent, &turn, "index")).await.unwrap().unwrap();
+        assert!(!after_index.text.contains("ws-keep"));
+        assert!(provider.read(&scope, &detail_req).await.unwrap().is_none());
+        let schema_req = request(&agent, &turn, &entry.schema_ref_uri().trim_start_matches("mcp://"));
+        assert!(provider.read(&scope, &schema_req).await.unwrap().is_none());
+        assert!(!provider.confirm_detail_read(&scope, &detail_req, &detail.version).unwrap());
+        assert_eq!(selections.snapshot().revision(), revision_before);
+
+        // Terminal lease release `(rev, None)` is equally immediate and never requires a hint.
+        *source.published.lock().unwrap() = (3, None);
+        assert!(discovery.live_tool_for_scope(&scope, "ws-keep").is_none());
+        assert!(provider.read(&scope, &detail_req).await.unwrap().is_none());
+        assert!(!provider.confirm_detail_read(&scope, &detail_req, &detail.version).unwrap());
+        assert_eq!(selections.snapshot().revision(), revision_before);
+    }
+
+    #[tokio::test]
+    async fn w08_global_priority_both_orders_and_cross_workspace_vfs_isolation() {
+        let shared = Arc::new(McpShared::new(global_mcp_config(), 1));
+        let digest = shared.server_identity_digest("g1").unwrap();
+        shared.confirm_local_enable("g1", &digest);
+        let gate = Arc::new(TestGate {
+            state: StdMutex::new((
+                7,
+                BTreeSet::from([PERMISSION_CONFIG_SHARED_MCP.to_owned()]),
+            )),
+        });
+        shared.set_trust_gate(Some(gate));
+        let cwd_a = PathBuf::from("/w08/prio-a");
+        let cwd_b = PathBuf::from("/w08/prio-b");
+        let (pin_a, server_a, _src_a) = admit_project(&shared, &cwd_a, "sa");
+        let (pin_b, server_b, _src_b) = admit_project(&shared, &cwd_b, "sb");
+        let deferred = DeferredToolSet::new();
+        let discovery = Discovery::new(
+            Arc::clone(&shared),
+            deferred.clone(),
+            Arc::new(ToolRegistry::new()),
+            Scope::new_root(serde_json::Map::new()),
+        );
+
+        // Case 1: global first -> project ws-x pre-omitted.
+        discovery.seed_test_publication("g1", &[("ws-x", "global x")], OmissionCounts::default());
+        let (scope_a, agent_a, turn_a, _) = session_scope(&cwd_a, "pa");
+        let (scope_b, agent_b, turn_b, _) = session_scope(&cwd_b, "pb");
+        discovery.seed_test_workspace_publication(
+            &cwd_a,
+            &server_a,
+            &pin_a,
+            &[("x", "project x"), ("late", "late a"), ("keep", "keep a")],
+        );
+        assert!(discovery.find_server_tool_for_scope(&scope_a, &server_a, "ws-x").is_none());
+        assert!(discovery.find_server_tool_for_scope(&scope_a, &server_a, "ws-late").is_some());
+
+        // Workspace B publishes the identical `ws-late` alias concurrently without collision.
+        discovery.seed_test_workspace_publication(
+            &cwd_b,
+            &server_b,
+            &pin_b,
+            &[("late", "late b"), ("b_keep", "keep b")],
+        );
+        let a_late_before = deferred.get_for_scope(&scope_a, "ws-late").unwrap();
+        let b_late_before = deferred.get_for_scope(&scope_b, "ws-late").unwrap();
+        assert_ne!(a_late_before.version(), b_late_before.version());
+        assert_ne!(a_late_before.definition().description, b_late_before.definition().description);
+
+        // Case 2: late global `ws-late` succeeds unblocked and cuts over ONLY conflicting aliases
+        // in both workspaces while their distinct keep tools remain live.
+        discovery.seed_test_publication(
+            "g1",
+            &[("ws-x", "global x"), ("ws-late", "global late")],
+            OmissionCounts::default(),
+        );
+        let global_late_version = deferred.get("ws-late").unwrap().version();
+        assert_eq!(deferred.get_for_scope(&scope_a, "ws-late").unwrap().version(), global_late_version);
+        assert_eq!(deferred.get_for_scope(&scope_b, "ws-late").unwrap().version(), global_late_version);
+        assert!(discovery.find_server_tool_for_scope(&scope_a, &server_a, "ws-late").is_none());
+        assert!(discovery.find_server_tool_for_scope(&scope_b, &server_b, "ws-late").is_none());
+        assert!(discovery.live_tool_for_scope(&scope_a, "ws-keep").is_some());
+        assert!(discovery.live_tool_for_scope(&scope_b, "ws-b_keep").is_some());
+
+        // Cross-workspace ref and index isolation; global metadata remains visible to both.
+        let (_, keep_a) = discovery.find_server_tool_for_scope(&scope_a, &server_a, "ws-keep").unwrap();
+        let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+        let foreign_detail = request(&agent_b, &turn_b, &format!("tools/{}", keep_a.ref_id));
+        assert!(provider.read(&scope_b, &foreign_detail).await.unwrap().is_none());
+        let b_index = provider.read(&scope_b, &request(&agent_b, &turn_b, "index")).await.unwrap().unwrap();
+        assert!(!b_index.text.contains("ws-keep"));
+        assert!(b_index.text.contains("ws-b_keep"));
+        assert!(b_index.text.contains("ws-late"));
+        let a_index = provider.read(&scope_a, &request(&agent_a, &turn_a, "index")).await.unwrap().unwrap();
+        assert!(a_index.text.contains("ws-keep"));
+        assert!(!a_index.text.contains("ws-b_keep"));
     }
 }

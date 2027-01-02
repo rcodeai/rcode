@@ -1266,7 +1266,9 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         };
-        let deferred_snapshot = deferred_set.as_ref().map(DeferredToolSet::snapshot);
+        let deferred_snapshot = deferred_set
+            .as_ref()
+            .map(|set| set.snapshot_for_scope(scope));
         let selection_snapshot = selections.as_ref().map(NativeToolSelections::snapshot);
         let projected_native = scope
             .get_inherited::<ProjectedNativeToolSet>(&keys::TOOL_PROJECTED_NATIVE)
@@ -2167,7 +2169,7 @@ impl ToolRuntimeExecutor {
                 .get_inherited::<DeferredToolSet>(&keys::TOOL_DEFERRED)
                 .ok()
                 .flatten()
-                .map(|set| set.snapshot());
+                .map(|set| set.snapshot_for_scope(scope));
             let live_selections = scope
                 .get_inherited::<NativeToolSelections>(&keys::NATIVE_TOOL_SELECTIONS)
                 .ok()

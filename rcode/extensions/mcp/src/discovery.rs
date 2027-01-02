@@ -5,15 +5,21 @@ use crate::error::fixed_error;
 use crate::state::{ConfigApply, McpShared};
 use crate::tool::McpTool;
 use crate::vfs::McpVirtualFiles;
-use rcode_core::{CoreResult, Scope};
+use rcode_config_contract::ConfigSourceLayer;
+use rcode_core::{ConfigSnapshot, CoreResult, Scope};
 use rcode_protocol::{
-    DeferredToolDeclaration, DeferredToolMode, DeferredToolOwnerToken, DeferredToolSet, ParamType,
-    ParameterSpec, ToolDefinition, ToolRegistry, VirtualFileProvider, VirtualFileVersion,
+    keys, DeferredToolDeclaration, DeferredToolMode, DeferredToolOwnerToken, DeferredToolSet,
+    ParamType, ParameterSpec, SessionMeta, ToolDefinition, ToolRegistry, VirtualFileProvider,
+    VirtualFileVersion,
 };
 use rcode_system_prompt_contract::SystemPromptProvider;
+use rcode_workspace_trust_contract::{
+    PERMISSION_CONFIG_LOCAL_MCP, PERMISSION_CONFIG_SHARED_MCP,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use uuid::Uuid;
@@ -108,10 +114,23 @@ impl OmissionCounts {
     }
 }
 
+/// Authoritative projection pin bound to one project server generation (`MCP-API-01`).
+#[derive(Clone, Debug)]
+pub struct WorkspaceToolPin {
+    pub canonical_cwd: PathBuf,
+    pub layer: ConfigSourceLayer,
+    pub pinned_revision: u64,
+    pub pinned_layer: Arc<ConfigSnapshot>,
+    pub pinned_trust_generation: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct PublishedTool {
     pub server_id: String,
+    /// Model-facing exposed name (`ws-<raw>` for project servers).
     pub tool_name: String,
+    pub raw_tool_name: String,
+    pub workspace: Option<WorkspaceToolPin>,
     pub description: String,
     pub declaration: DeferredToolDeclaration,
     /// Canonical `"mcp://tools/<ref>"` inspection/detail reference URI.
@@ -136,6 +155,7 @@ pub(crate) struct ServerMap {
     pub counts: OmissionCounts,
     pub tools: BTreeMap<String, PublishedTool>,
     pub by_ref: BTreeMap<String, String>,
+    pub workspace: Option<WorkspaceToolPin>,
 }
 
 impl ServerMap {
@@ -152,6 +172,7 @@ pub(crate) struct MapContext {
     pub binding_identity_digest: String,
     pub config_generation: u64,
     pub attempt_id: u64,
+    pub workspace: Option<WorkspaceToolPin>,
 }
 
 pub(crate) struct LiveTool {
@@ -159,6 +180,7 @@ pub(crate) struct LiveTool {
     pub entry: PublishedTool,
 }
 
+#[derive(Clone)]
 pub(crate) struct CursorRecord {
     pub publication_seq: Vec<(String, u64)>,
     pub eligible_order_digest: [u8; 32],
@@ -190,6 +212,7 @@ pub(crate) struct SelectionEvidence {
     pub canonical_request_path: String,
     pub detail_max_chars: Option<usize>,
     pub excerpt_nonempty: bool,
+    pub workspace: Option<WorkspaceToolPin>,
 }
 
 #[derive(Default)]
@@ -259,12 +282,17 @@ struct DiscoveryRun {
 }
 
 struct DiscoveryState {
+    /// Global (unpartitioned) server maps keyed by exact global server ID.
     maps: BTreeMap<String, ServerMap>,
+    /// Project server maps keyed by `(canonical_cwd, effective ws- server ID)`.
+    workspace_maps: BTreeMap<(PathBuf, String), ServerMap>,
     /// Immutable declaration/reference identity cache retained across disconnects and
     /// mode-only reloads. Contains no connection, attempt, generation or publication stamp;
     /// live runtime stamps are always read from `maps`.
     retained: BTreeMap<String, BTreeMap<String, PublishedTool>>,
+    workspace_retained: BTreeMap<(PathBuf, String), BTreeMap<String, PublishedTool>>,
     tokens: BTreeMap<String, DeferredToolOwnerToken>,
+    workspace_tokens: BTreeMap<(PathBuf, String), DeferredToolOwnerToken>,
     /// Concurrent discovery batches' staged names resolved together before any swap.
     staged_claims: BTreeMap<u64, StagedClaim>,
     next_claim_id: u64,
@@ -278,29 +306,56 @@ struct DiscoveryState {
 }
 
 impl DiscoveryState {
-    fn publication_seq_vec(&self) -> Vec<(String, u64)> {
-        self.maps
+    fn publication_seq_vec(&self, canonical_cwd: Option<&Path>) -> Vec<(String, u64)> {
+        let mut seq: Vec<(String, u64)> = self
+            .maps
             .iter()
             .map(|(server_id, map)| (server_id.clone(), map.publication_seq))
-            .collect()
+            .collect();
+        if let Some(cwd) = canonical_cwd {
+            for ((map_cwd, server_id), map) in &self.workspace_maps {
+                if map_cwd == cwd {
+                    seq.push((
+                        format!("{}\u{0}{}", cwd.to_string_lossy(), server_id),
+                        map.publication_seq,
+                    ));
+                }
+            }
+        }
+        seq
     }
 
-    fn global_counts(&self) -> OmissionCounts {
+    fn global_counts(&self, canonical_cwd: Option<&Path>) -> OmissionCounts {
         let mut total = OmissionCounts::default();
         for map in self.maps.values() {
             total.saturating_add_assign(&map.counts);
         }
+        if let Some(cwd) = canonical_cwd {
+            for ((map_cwd, _), map) in &self.workspace_maps {
+                if map_cwd == cwd {
+                    total.saturating_add_assign(&map.counts);
+                }
+            }
+        }
         total
     }
 
-    fn find_by_ref(&self, ref_id: &str) -> Option<(MapContext, PublishedTool)> {
+    fn find_by_ref(&self, canonical_cwd: Option<&Path>, ref_id: &str) -> Option<(MapContext, PublishedTool)> {
         for map in self.maps.values() {
             if let Some(tool_name) = map.by_ref.get(ref_id) {
                 if let Some(entry) = map.tools.get(tool_name) {
-                    return Some((
-                        map_context(map),
-                        entry.clone(),
-                    ));
+                    return Some((map_context(map), entry.clone()));
+                }
+            }
+        }
+        let cwd = canonical_cwd?;
+        for ((map_cwd, _), map) in &self.workspace_maps {
+            if map_cwd != cwd {
+                continue;
+            }
+            if let Some(tool_name) = map.by_ref.get(ref_id) {
+                if let Some(entry) = map.tools.get(tool_name) {
+                    return Some((map_context(map), entry.clone()));
                 }
             }
         }
@@ -314,7 +369,32 @@ fn map_context(map: &ServerMap) -> MapContext {
         binding_identity_digest: map.binding_identity_digest.clone(),
         config_generation: map.config_generation,
         attempt_id: map.attempt_id,
+        workspace: map.workspace.clone(),
     }
+}
+
+pub(crate) fn pin_matches(existing: Option<&WorkspaceToolPin>, current: &WorkspaceToolPin) -> bool {
+    existing.is_some_and(|pin| {
+        pin.canonical_cwd == current.canonical_cwd
+            && pin.layer == current.layer
+            && pin.pinned_revision == current.pinned_revision
+            && pin.pinned_trust_generation == current.pinned_trust_generation
+            && Arc::ptr_eq(&pin.pinned_layer, &current.pinned_layer)
+    })
+}
+
+pub(crate) fn scope_canonical_cwd(scope: &Scope) -> Option<PathBuf> {
+    scope
+        .get_inherited::<SessionMeta>(&keys::SESSION_META)
+        .ok()
+        .flatten()
+        .and_then(|meta| meta.directory)
+}
+
+#[derive(Clone)]
+struct ProjectTarget {
+    canonical_cwd: PathBuf,
+    pin: WorkspaceToolPin,
 }
 
 struct DiscoveryRunGuard<'a> {
@@ -354,8 +434,11 @@ impl Discovery {
             root_scope,
             state: Mutex::new(DiscoveryState {
                 maps: BTreeMap::new(),
+                workspace_maps: BTreeMap::new(),
                 retained: BTreeMap::new(),
+                workspace_retained: BTreeMap::new(),
                 tokens: BTreeMap::new(),
+                workspace_tokens: BTreeMap::new(),
                 staged_claims: BTreeMap::new(),
                 next_claim_id: 1,
                 runs: BTreeMap::new(),
@@ -372,6 +455,162 @@ impl Discovery {
         discovery.shared.attach_discovery(Arc::downgrade(&discovery));
         discovery
     }
+
+    pub(crate) async fn discover_workspace_and_publish(
+        &self,
+        canonical_cwd: &Path,
+        server_id: &str,
+        identity_digest: &str,
+        config_generation: u64,
+        attempt_id: u64,
+        pin: WorkspaceToolPin,
+        conn: &crate::transport::McpConnection,
+        cancel: crate::transport::CancellationToken,
+    ) -> CoreResult<bool> {
+        if pin.canonical_cwd != canonical_cwd {
+            return Ok(false);
+        }
+        let target = ProjectTarget {
+            canonical_cwd: canonical_cwd.to_path_buf(),
+            pin,
+        };
+        let mut restages_left = MAX_STAGE_RESTAGES;
+        loop {
+            if cancel.is_cancelled()
+                || !self.project_batch_current(
+                    &target,
+                    server_id,
+                    identity_digest,
+                    config_generation,
+                    attempt_id,
+                    conn,
+                )
+            {
+                return Ok(false);
+            }
+            let staged = self.stage_tools_list(conn, &cancel).await?;
+            if self.project_batch_current(
+                &target,
+                server_id,
+                identity_digest,
+                config_generation,
+                attempt_id,
+                conn,
+            ) {
+                let (counts, candidates) =
+                    filter_candidates(server_id, staged, &self.tool_registry, true);
+                if self.commit_workspace_staged(
+                    &target,
+                    server_id,
+                    identity_digest,
+                    config_generation,
+                    attempt_id,
+                    conn,
+                    counts,
+                    candidates,
+                    &cancel,
+                )? {
+                    return Ok(true);
+                }
+            }
+            if restages_left > 0
+                && !cancel.is_cancelled()
+                && self.project_batch_current(
+                    &target,
+                    server_id,
+                    identity_digest,
+                    config_generation,
+                    attempt_id,
+                    conn,
+                )
+            {
+                restages_left -= 1;
+                continue;
+            }
+            return Ok(false);
+        }
+    }
+
+    async fn stage_tools_list(
+        &self,
+        conn: &crate::transport::McpConnection,
+        cancel: &crate::transport::CancellationToken,
+    ) -> CoreResult<Vec<Value>> {
+        let mut staged: Vec<Value> = Vec::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut next_cursor: Option<String> = None;
+        for _page in 0..MAX_LIST_PAGES {
+            if cancel.is_cancelled() || self.shared.is_stop_ingress() {
+                return Err(fixed_error());
+            }
+            let params = match &next_cursor {
+                None => serde_json::json!({}),
+                Some(cursor) => serde_json::json!({ "cursor": cursor }),
+            };
+            let result = conn
+                .request("tools/list", params, cancel.clone())
+                .await
+                .map_err(|_| fixed_error())?;
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(fixed_error)?;
+            staged.extend(tools.iter().cloned());
+            if staged.len() > MAX_LIST_ITEMS {
+                return Err(fixed_error());
+            }
+            match result.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(staged),
+                Some(Value::String(cursor)) => {
+                    if cursor.is_empty()
+                        || cursor.len() > MAX_CURSOR_BYTES
+                        || !seen_cursors.insert(cursor.clone())
+                    {
+                        return Err(fixed_error());
+                    }
+                    next_cursor = Some(cursor.clone());
+                }
+                Some(_) => return Err(fixed_error()),
+            }
+        }
+        Err(fixed_error())
+    }
+
+    fn project_batch_current(
+        &self,
+        target: &ProjectTarget,
+        server_id: &str,
+        identity_digest: &str,
+        config_generation: u64,
+        attempt_id: u64,
+        conn: &crate::transport::McpConnection,
+    ) -> bool {
+        !self.shared.is_stop_ingress()
+            && !self.root_scope.cancellation().is_cancelled()
+            && self.shared.workspace_projection_live(
+                &target.canonical_cwd,
+                target.pin.layer,
+                &target.pin,
+            )
+            && self
+                .shared
+                .workspace_is_server_enabled(&target.canonical_cwd, server_id)
+            && self
+                .shared
+                .workspace_server_identity_digest(&target.canonical_cwd, server_id)
+                .as_deref()
+                == Some(identity_digest)
+            && self
+                .shared
+                .scoped_live_connection(
+                    Some(&target.canonical_cwd),
+                    server_id,
+                    config_generation,
+                    attempt_id,
+                )
+                .is_some_and(|live| std::ptr::eq(live.as_ref(), conn))
+    }
+
 
     pub async fn discover_and_publish(
         &self,
@@ -458,7 +697,7 @@ impl Discovery {
                 conn,
             ) {
                 let (counts, candidates) =
-                    filter_candidates(server_id, staged, &self.tool_registry);
+                    filter_candidates(server_id, staged, &self.tool_registry, false);
                 let claim_names: HashSet<String> =
                     candidates.iter().map(|c| c.name.clone()).collect();
                 let claim_id = self.register_staged_claim(server_id, claim_names);
@@ -849,6 +1088,8 @@ impl Discovery {
                     PublishedTool {
                         server_id: server_id.to_owned(),
                         tool_name: candidate.name.clone(),
+                        raw_tool_name: candidate.raw_name.clone(),
+                        workspace: None,
                         description: candidate.description.clone(),
                         declaration: prev_entry.declaration.clone(),
                         reference: prev_entry.reference.clone(),
@@ -868,6 +1109,8 @@ impl Discovery {
                 server_id.to_owned(),
                 candidate.name.clone(),
                 candidate.definition.clone(),
+                candidate.raw_name.clone(),
+                None,
             ));
             let Ok(declaration) = DeferredToolDeclaration::new(tool.clone(), candidate.definition.clone())
             else {
@@ -884,6 +1127,8 @@ impl Discovery {
                 PublishedTool {
                     server_id: server_id.to_owned(),
                     tool_name: candidate.name,
+                    raw_tool_name: candidate.raw_name,
+                    workspace: None,
                     description: candidate.description,
                     declaration,
                     reference,
@@ -910,6 +1155,7 @@ impl Discovery {
                     .map(|(name, entry)| (name.clone(), entry.clone()))
                     .collect();
                 state.retained.insert(server_id.to_owned(), retained_tools);
+                let global_names: HashSet<String> = tools.keys().cloned().collect();
                 let mut map = ServerMap {
                     server_id: server_id.to_owned(),
                     binding_identity_digest: identity_digest.to_owned(),
@@ -919,12 +1165,14 @@ impl Discovery {
                     counts,
                     tools: BTreeMap::new(),
                     by_ref: BTreeMap::new(),
+                    workspace: None,
                 };
                 for (_, entry) in tools {
                     map.insert(entry);
                 }
                 state.maps.insert(server_id.to_owned(), map);
                 drop(state);
+                self.cutover_project_aliases_for_global(&global_names);
                 self.catalog_seq.fetch_add(1, Ordering::Relaxed);
                 Ok(true)
             }
@@ -953,6 +1201,378 @@ impl Discovery {
                 Err(error)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_workspace_staged(
+        &self,
+        target: &ProjectTarget,
+        server_id: &str,
+        identity_digest: &str,
+        config_generation: u64,
+        attempt_id: u64,
+        conn: &crate::transport::McpConnection,
+        mut counts: OmissionCounts,
+        candidates: Vec<Candidate>,
+        cancel: &crate::transport::CancellationToken,
+    ) -> CoreResult<bool> {
+        let _fence = self.shared.mutation_fence();
+        if cancel.is_cancelled()
+            || !self.project_batch_current(
+                target,
+                server_id,
+                identity_digest,
+                config_generation,
+                attempt_id,
+                conn,
+            )
+        {
+            return Ok(false);
+        }
+        let map_key = (target.canonical_cwd.clone(), server_id.to_owned());
+        let (previous, own_retained, token, other_owned, global_owned, retract_other) = {
+            let mut state = lock_sync(&self.state);
+            let previous = state
+                .workspace_maps
+                .get(&map_key)
+                .map(|map| map.tools.clone());
+            let own_retained = state.workspace_retained.get(&map_key).cloned();
+            let token = match state.workspace_tokens.get(&map_key).cloned() {
+                Some(token) => token,
+                None => {
+                    let token = self.deferred.create_scoped_owner(&target.canonical_cwd);
+                    state
+                        .workspace_tokens
+                        .insert(map_key.clone(), token.clone());
+                    token
+                }
+            };
+            let mut other_owned = HashSet::new();
+            let mut retract_other: Vec<(String, HashSet<String>)> = Vec::new();
+            for (other_key, map) in &state.workspace_maps {
+                if other_key.0 == target.canonical_cwd && *other_key != map_key {
+                    for name in map.tools.keys() {
+                        other_owned.insert(name.clone());
+                        retract_other.push((
+                            other_key.1.clone(),
+                            HashSet::from([name.clone()]),
+                        ));
+                    }
+                }
+            }
+            // Retraction list is filtered to this batch's candidate names below.
+            let candidate_names: HashSet<String> =
+                candidates.iter().map(|candidate| candidate.name.clone()).collect();
+            retract_other.retain(|(_, names)| !names.is_disjoint(&candidate_names));
+            // Global unpartitioned owners and all currently published global MCP maps win.
+            let global_owned: HashSet<String> = state
+                .maps
+                .values()
+                .flat_map(|map| map.tools.keys().cloned())
+                .collect();
+            (previous, own_retained, token, other_owned, global_owned, retract_other)
+        };
+
+        // Merge multi-name retract lists per peer server so each owner's batch is issued once.
+        let retract_ids: HashSet<String> = retract_other
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for other_server in retract_ids {
+            let names: HashSet<String> = retract_other
+                .iter()
+                .filter(|(id, _)| *id == other_server)
+                .flat_map(|(_, names)| names.iter().cloned())
+                .collect();
+            self.retract_workspace_names_locked(&target.canonical_cwd, &other_server, &names);
+        }
+
+        let mut kept = Vec::new();
+        for candidate in candidates {
+            if other_owned.contains(&candidate.name)
+                || global_owned.contains(&candidate.name)
+                || self.deferred.get(&candidate.name).is_some()
+            {
+                counts.collision = counts.collision.saturating_add(1);
+            } else {
+                kept.push(candidate);
+            }
+        }
+
+        if !self.project_batch_current(
+            target,
+            server_id,
+            identity_digest,
+            config_generation,
+            attempt_id,
+            conn,
+        ) {
+            return Ok(false);
+        }
+
+        let mut tools = BTreeMap::new();
+        let mut declarations = Vec::with_capacity(kept.len());
+        for candidate in kept {
+            let reused = previous
+                .as_ref()
+                .and_then(|prev| prev.get(&candidate.name))
+                .or_else(|| own_retained.as_ref().and_then(|retained| retained.get(&candidate.name)))
+                .filter(|prev_entry| {
+                    prev_entry.server_id == server_id
+                        && prev_entry.tool_name == candidate.name
+                        && prev_entry.raw_tool_name == candidate.raw_name
+                        && pin_matches(prev_entry.workspace.as_ref(), &target.pin)
+                        && prev_entry.tool_digest == candidate.tool_digest
+                        && prev_entry.declaration.definition() == &candidate.definition
+                });
+            if let Some(prev_entry) = reused {
+                tools.insert(
+                    candidate.name.clone(),
+                    PublishedTool {
+                        server_id: server_id.to_owned(),
+                        tool_name: candidate.name.clone(),
+                        raw_tool_name: candidate.raw_name.clone(),
+                        workspace: Some(target.pin.clone()),
+                        description: candidate.description.clone(),
+                        declaration: prev_entry.declaration.clone(),
+                        reference: prev_entry.reference.clone(),
+                        ref_id: prev_entry.ref_id.clone(),
+                        tool_digest: candidate.tool_digest,
+                    },
+                );
+                declarations.push(prev_entry.declaration.clone());
+                continue;
+            }
+
+            let tool = Arc::new(McpTool::new(
+                Arc::clone(&self.shared),
+                self.self_weak(),
+                self.deferred.clone(),
+                Arc::clone(&self.tool_registry),
+                server_id.to_owned(),
+                candidate.name.clone(),
+                candidate.definition.clone(),
+                candidate.raw_name.clone(),
+                Some(target.pin.clone()),
+            ));
+            let Ok(declaration) = DeferredToolDeclaration::new(tool.clone(), candidate.definition.clone())
+            else {
+                counts.invalid_schema = counts.invalid_schema.saturating_add(1);
+                continue;
+            };
+            tool.set_bound_version(declaration.version());
+            let ref_id = fresh_hex_id();
+            let reference = format!("mcp://tools/{ref_id}");
+            declarations.push(declaration.clone());
+            tools.insert(
+                candidate.name.clone(),
+                PublishedTool {
+                    server_id: server_id.to_owned(),
+                    tool_name: candidate.name,
+                    raw_tool_name: candidate.raw_name,
+                    workspace: Some(target.pin.clone()),
+                    description: candidate.description,
+                    declaration,
+                    reference,
+                    ref_id,
+                    tool_digest: candidate.tool_digest,
+                },
+            );
+        }
+
+        match self
+            .deferred
+            .replace_owner(&self.tool_registry, &token, declarations)
+        {
+            Ok(next_token) => {
+                let mut state = lock_sync(&self.state);
+                state
+                    .workspace_tokens
+                    .insert(map_key.clone(), next_token);
+                let publication_seq = state.next_publication_seq;
+                state.next_publication_seq = state.next_publication_seq.saturating_add(1);
+                state
+                    .workspace_retained
+                    .insert(map_key.clone(), tools.clone());
+                let mut map = ServerMap {
+                    server_id: server_id.to_owned(),
+                    binding_identity_digest: identity_digest.to_owned(),
+                    config_generation,
+                    attempt_id,
+                    publication_seq,
+                    counts,
+                    tools: BTreeMap::new(),
+                    by_ref: BTreeMap::new(),
+                    workspace: Some(target.pin.clone()),
+                };
+                for (_, entry) in tools {
+                    map.insert(entry);
+                }
+                state.workspace_maps.insert(map_key, map);
+                drop(state);
+                self.catalog_seq.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(error) => {
+                self.clear_workspace_server_locked(&target.canonical_cwd, server_id, true);
+                Err(error)
+            }
+        }
+    }
+
+    /// Late-global cutover: remove only colliding `ws-<raw>` aliases from affected project
+    /// owners while retaining every non-colliding tool of the same server and workspace.
+    fn cutover_project_aliases_for_global(&self, global_names: &HashSet<String>) {
+        if global_names.is_empty() {
+            return;
+        }
+        let targets: Vec<(PathBuf, String, HashSet<String>)> = {
+            let state = lock_sync(&self.state);
+            state
+                .workspace_maps
+                .iter()
+                .filter_map(|((cwd, server_id), map)| {
+                    let names: HashSet<String> =
+                        map.tools.keys().filter(|name| global_names.contains(*name)).cloned().collect();
+                    (!names.is_empty()).then(|| (cwd.clone(), server_id.clone(), names))
+                })
+                .collect()
+        };
+        for (cwd, server_id, names) in targets {
+            self.retract_workspace_names_locked(&cwd, &server_id, &names);
+        }
+    }
+
+    /// Reconciles all currently published global names against project aliases (callable on
+    /// reconnect/reconcile hints without waiting for another global discovery batch).
+    #[allow(dead_code)]
+    pub(crate) fn reconcile_global_project_collisions(&self) {
+        let _fence = self.shared.mutation_fence();
+        let names: HashSet<String> = {
+            let state = lock_sync(&self.state);
+            state
+                .maps
+                .values()
+                .flat_map(|map| map.tools.keys().cloned())
+                .collect()
+        };
+        self.cutover_project_aliases_for_global(&names);
+    }
+
+    pub fn clear_workspace_server(&self, canonical_cwd: &Path, server_id: &str) {
+        let _fence = self.shared.mutation_fence();
+        self.clear_workspace_server_locked(canonical_cwd, server_id, false);
+    }
+
+    pub fn clear_workspace(&self, canonical_cwd: &Path) {
+        let _fence = self.shared.mutation_fence();
+        let ids: Vec<String> = {
+            let state = lock_sync(&self.state);
+            state
+                .workspace_maps
+                .keys()
+                .filter(|(cwd, _)| cwd == canonical_cwd)
+                .map(|(_, server_id)| server_id.clone())
+                .collect()
+        };
+        for server_id in ids {
+            self.clear_workspace_server_locked(canonical_cwd, &server_id, true);
+        }
+    }
+
+    fn clear_workspace_server_locked(
+        &self,
+        canonical_cwd: &Path,
+        server_id: &str,
+        drop_retained: bool,
+    ) {
+        let key = (canonical_cwd.to_path_buf(), server_id.to_owned());
+        let (had_map, token) = {
+            let mut state = lock_sync(&self.state);
+            let removed = state.workspace_maps.remove(&key).is_some();
+            if drop_retained {
+                state.workspace_retained.remove(&key);
+            }
+            (removed, state.workspace_tokens.get(&key).cloned())
+        };
+        if had_map {
+            self.catalog_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(token) = token {
+            if let Ok(next) = self
+                .deferred
+                .replace_owner(&self.tool_registry, &token, Vec::new())
+            {
+                let mut state = lock_sync(&self.state);
+                state.workspace_tokens.insert(key, next);
+            }
+        }
+    }
+
+    fn retract_workspace_names_locked(
+        &self,
+        canonical_cwd: &Path,
+        server_id: &str,
+        names: &HashSet<String>,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        let key = (canonical_cwd.to_path_buf(), server_id.to_owned());
+        let (token, declarations) = {
+            let mut state = lock_sync(&self.state);
+            let next_seq = state.next_publication_seq;
+            let removed_result: Option<(BTreeMap<String, PublishedTool>, Vec<DeferredToolDeclaration>)> = (|| {
+                let map = state.workspace_maps.get_mut(&key)?;
+                let mut removed_refs = Vec::new();
+                let mut removed_count = 0u64;
+                for name in names {
+                    if let Some(removed) = map.tools.remove(name) {
+                        removed_refs.push(removed.ref_id);
+                        removed_count = removed_count.saturating_add(1);
+                    }
+                }
+                if removed_count == 0 {
+                    return None;
+                }
+                for ref_id in removed_refs {
+                    map.by_ref.remove(&ref_id);
+                }
+                map.counts.collision = map.counts.collision.saturating_add(removed_count);
+                map.publication_seq = next_seq;
+                let declarations = map
+                    .tools
+                    .values()
+                    .map(|entry| entry.declaration.clone())
+                    .collect();
+                Some((map.tools.clone(), declarations))
+            })();
+            let Some((tools_snapshot, declarations)) = removed_result else {
+                return;
+            };
+            state.next_publication_seq = next_seq.saturating_add(1);
+            state
+                .workspace_retained
+                .insert(key.clone(), tools_snapshot);
+            let token = state.workspace_tokens.get(&key).cloned();
+            (token, declarations)
+        };
+        if let Some(token) = token {
+            match self
+                .deferred
+                .replace_owner(&self.tool_registry, &token, declarations)
+            {
+                Ok(next) => {
+                    let mut state = lock_sync(&self.state);
+                    state.workspace_tokens.insert(key, next);
+                }
+                Err(_) => {
+                    self.clear_workspace_server_locked(canonical_cwd, server_id, false);
+                    return;
+                }
+            }
+        }
+        self.catalog_seq.fetch_add(1, Ordering::Relaxed);
     }
 
     fn self_weak(&self) -> Weak<Discovery> {
@@ -1109,6 +1729,37 @@ impl Discovery {
         }
     }
 
+    pub(crate) fn tool_mode_for_scope(
+        &self,
+        scope: &Scope,
+        name: &str,
+        global_default: DeferredToolMode,
+    ) -> DeferredToolMode {
+        if let Some(server_id) = self.published_tool_server(name) {
+            return self
+                .shared
+                .server_effective_tool_mode(&server_id)
+                .unwrap_or(global_default);
+        }
+        let Some(cwd) = scope_canonical_cwd(scope) else {
+            return global_default;
+        };
+        let owner: Option<String> = {
+            let state = lock_sync(&self.state);
+            state.workspace_maps.iter().find_map(|((map_cwd, _), map)| {
+                (map_cwd == &cwd && map.tools.contains_key(name))
+                    .then(|| map.server_id.clone())
+            })
+        };
+        match owner {
+            Some(server_id) => self
+                .shared
+                .workspace_server_effective_tool_mode(&cwd, &server_id)
+                .unwrap_or(global_default),
+            None => global_default,
+        }
+    }
+
     pub fn virtual_file_provider(self: &Arc<Self>) -> Arc<dyn VirtualFileProvider> {
         self.vfs_arc() as Arc<dyn VirtualFileProvider>
     }
@@ -1134,10 +1785,16 @@ impl Discovery {
             .clone()
     }
 
-    pub(crate) fn find_by_ref(&self, ref_id: &str) -> Option<(MapContext, PublishedTool)> {
-        lock_sync(&self.state).find_by_ref(ref_id)
+    pub(crate) fn find_by_ref_for_scope(
+        &self,
+        scope: &Scope,
+        ref_id: &str,
+    ) -> Option<(MapContext, PublishedTool)> {
+        let cwd = scope_canonical_cwd(scope);
+        lock_sync(&self.state).find_by_ref(cwd.as_deref(), ref_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn find_server_tool(&self, server_id: &str, tool_name: &str) -> Option<(MapContext, PublishedTool)> {
         let state = lock_sync(&self.state);
         let map = state.maps.get(server_id)?;
@@ -1145,8 +1802,26 @@ impl Discovery {
         Some((map_context(map), entry.clone()))
     }
 
-    /// `Live(name)` per `MCP-API-03`: enabled/unfenced, policy != deny, current digest/generation
-    /// and map/root/entry declaration version equality.
+    pub(crate) fn find_server_tool_for_scope(
+        &self,
+        scope: &Scope,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Option<(MapContext, PublishedTool)> {
+        let state = lock_sync(&self.state);
+        if let Some(map) = state.maps.get(server_id) {
+            let entry = map.tools.get(tool_name)?;
+            return Some((map_context(map), entry.clone()));
+        }
+        let cwd = scope_canonical_cwd(scope)?;
+        let map = state
+            .workspace_maps
+            .get(&(cwd, server_id.to_owned()))?;
+        let entry = map.tools.get(tool_name)?;
+        Some((map_context(map), entry.clone()))
+    }
+
+    /// Global-only `Live(name)` (`snapshot()`/`get()` expose only global owners).
     pub(crate) fn live_tool(&self, tool_name: &str) -> Option<LiveTool> {
         let (context, entry) = {
             let state = lock_sync(&self.state);
@@ -1167,7 +1842,43 @@ impl Discovery {
         Some(LiveTool { context, entry })
     }
 
+    /// Scope-aware `Live(name)`: global owners take precedence, otherwise caller workspace.
+    pub(crate) fn live_tool_for_scope(&self, scope: &Scope, tool_name: &str) -> Option<LiveTool> {
+        if let Some(live) = self.live_tool(tool_name) {
+            if self
+                .deferred
+                .get_for_scope(scope, tool_name)
+                .is_some_and(|decl| decl.version() == live.entry.declaration.version())
+            {
+                return Some(live);
+            }
+            return None;
+        }
+        let cwd = scope_canonical_cwd(scope)?;
+        let found: Option<(MapContext, PublishedTool)> = {
+            let state = lock_sync(&self.state);
+            state.workspace_maps.iter().find_map(|((map_cwd, _), map)| {
+                if map_cwd != &cwd {
+                    return None;
+                }
+                let entry = map.tools.get(tool_name)?;
+                if entry.server_id != map.server_id {
+                    return None;
+                }
+                Some((map_context(map), entry.clone()))
+            })
+        };
+        let (context, entry) = found?;
+        if !self.live_entry_for_scope_unlocked_check(scope, &context, &entry) {
+            return None;
+        }
+        Some(LiveTool { context, entry })
+    }
+
     pub(crate) fn live_context_valid(&self, context: &MapContext) -> bool {
+        if context.workspace.is_some() {
+            return self.live_workspace_pin_valid(context);
+        }
         let server_id = context.server_id.as_str();
         if !matches!(
             self.shared.server_tool_policy(server_id),
@@ -1183,6 +1894,104 @@ impl Discovery {
             && self.shared.config_generation() == context.config_generation
     }
 
+    fn live_workspace_pin_valid(&self, context: &MapContext) -> bool {
+        let Some(pin) = &context.workspace else {
+            return false;
+        };
+        if pin.canonical_cwd.as_os_str().is_empty() || self.shared.is_stop_ingress() {
+            return false;
+        }
+        if !matches!(
+            self.shared
+                .workspace_server_tool_policy(&pin.canonical_cwd, &context.server_id),
+            Some(ToolPolicy::Allow | ToolPolicy::Ask)
+        ) || !self
+            .shared
+            .workspace_is_server_enabled(&pin.canonical_cwd, &context.server_id)
+            || self
+                .shared
+                .workspace_server_identity_digest(&pin.canonical_cwd, &context.server_id)
+                .as_deref()
+                != Some(context.binding_identity_digest.as_str())
+            || !self.shared.workspace_projection_live(
+                &pin.canonical_cwd,
+                pin.layer,
+                pin,
+            )
+        {
+            return false;
+        }
+        let permission = match pin.layer {
+            ConfigSourceLayer::ProjectShared => PERMISSION_CONFIG_SHARED_MCP,
+            ConfigSourceLayer::ProjectLocal => PERMISSION_CONFIG_LOCAL_MCP,
+            ConfigSourceLayer::Global => return false,
+        };
+        let Some(gate) = self.shared.trust_gate() else {
+            return false;
+        };
+        let trust = gate.snapshot(&pin.canonical_cwd);
+        trust.generation != 0
+            && trust.generation == pin.pinned_trust_generation
+            && trust.is_granted(permission)
+    }
+
+    pub(crate) fn live_context_valid_for_scope(
+        &self,
+        scope: &Scope,
+        context: &MapContext,
+    ) -> bool {
+        match &context.workspace {
+            None => self.live_context_valid(context),
+            Some(pin) => {
+                scope_canonical_cwd(scope).as_deref() == Some(pin.canonical_cwd.as_path())
+                    && self.live_workspace_pin_valid(context)
+            }
+        }
+    }
+
+    fn live_entry_for_scope_unlocked_check(
+        &self,
+        scope: &Scope,
+        context: &MapContext,
+        entry: &PublishedTool,
+    ) -> bool {
+        if !self.live_context_valid_for_scope(scope, context) {
+            return false;
+        }
+        let still_published = {
+            let state = lock_sync(&self.state);
+            let found = match &context.workspace {
+                None => state
+                    .maps
+                    .get(&context.server_id)
+                    .and_then(|map| map.tools.get(&entry.tool_name)),
+                Some(pin) => state
+                    .workspace_maps
+                    .get(&(pin.canonical_cwd.clone(), context.server_id.clone()))
+                    .and_then(|map| map.tools.get(&entry.tool_name)),
+            };
+            found.is_some_and(|current| {
+                current.declaration.version() == entry.declaration.version()
+                    && current.ref_id == entry.ref_id
+                    && current.server_id == context.server_id
+            })
+        };
+        still_published
+            && self
+                .deferred
+                .get_for_scope(scope, &entry.tool_name)
+                .is_some_and(|decl| decl.version() == entry.declaration.version())
+    }
+
+    pub(crate) fn live_entry_for_scope(
+        &self,
+        scope: &Scope,
+        context: &MapContext,
+        entry: &PublishedTool,
+    ) -> bool {
+        self.live_entry_for_scope_unlocked_check(scope, context, entry)
+    }
+
     pub(crate) fn record_evidence(&self, version: VirtualFileVersion, evidence: SelectionEvidence) {
         lock_sync(&self.state).evidence.record(version, evidence);
     }
@@ -1193,43 +2002,58 @@ impl Discovery {
 
     /// Captures cursor validation, `publication_seq`, global omission counts, index budget
     /// settings and the caller's VFS-eligible sorted items from ONE coherent snapshot while
-    /// holding the process-wide mutation fence (`MCP-API-04`, `MCP-ACC-06`). Because config
-    /// edits (`apply_config`) and publication commits both acquire this fence, live policy,
-    /// generation, budget limits and published maps cannot mix generations here.
-    /// Caller must NOT already hold `mutation_fence` (non-reentrant; `vfs::read` holds none).
-    /// `caller_allows` applies the caller's `allowed_tools` and merged `ToolOverlay`; global
-    /// `counts` are independent of eligibility filtering.
+    /// holding the process-wide mutation fence (`MCP-API-04`, `MCP-ACC-06`).
     pub(crate) fn index_snapshot(
         &self,
+        scope: &Scope,
         cursor: Option<&str>,
         caller_allows: &dyn Fn(&str) -> bool,
     ) -> CoreResult<IndexSnapshot> {
         let _fence = self.shared.mutation_fence();
-        let state = lock_sync(&self.state);
-        let page_size = self.shared.index_page_size();
-        let max_chars = self.shared.index_max_chars();
-        let publication_seq = state.publication_seq_vec();
-        let counts = state.global_counts();
-        let mut items: Vec<PublishedTool> = Vec::new();
-        for map in state.maps.values() {
-            let context = map_context(map);
-            if !self.live_context_valid(&context) {
-                continue;
-            }
-            for entry in map.tools.values() {
-                if !caller_allows(&entry.tool_name) {
-                    continue;
-                }
-                // `Live(name)` root `DeferredToolSet` version equality (`MCP-API-03`).
-                if self
-                    .deferred
-                    .get(&entry.tool_name)
-                    .is_some_and(|decl| decl.version() == entry.declaration.version())
-                {
-                    items.push(entry.clone());
+        let cwd = scope_canonical_cwd(scope);
+        let (page_size, max_chars, publication_seq, counts, candidates, cursor_record) = {
+            let state = lock_sync(&self.state);
+            let page_size = self.shared.index_page_size();
+            let max_chars = self.shared.index_max_chars();
+            let publication_seq = state.publication_seq_vec(cwd.as_deref());
+            let counts = state.global_counts(cwd.as_deref());
+            let mut candidates: Vec<(MapContext, PublishedTool)> = Vec::new();
+            for map in state.maps.values() {
+                let context = map_context(map);
+                for entry in map.tools.values() {
+                    candidates.push((context.clone(), entry.clone()));
                 }
             }
-        }
+            if let Some(cwd) = &cwd {
+                for ((map_cwd, _), map) in &state.workspace_maps {
+                    if map_cwd == cwd {
+                        let context = map_context(map);
+                        for entry in map.tools.values() {
+                            candidates.push((context.clone(), entry.clone()));
+                        }
+                    }
+                }
+            }
+            let cursor_record = match cursor {
+                None => None,
+                Some(token) => Some(
+                    state
+                        .cursors
+                        .get(token)
+                        .cloned()
+                        .ok_or_else(fixed_error)?,
+                ),
+            };
+            (page_size, max_chars, publication_seq, counts, candidates, cursor_record)
+        };
+        let mut items: Vec<PublishedTool> = candidates
+            .into_iter()
+            .filter(|(context, entry)| {
+                caller_allows(&entry.tool_name)
+                    && self.live_entry_for_scope_unlocked_check(scope, context, entry)
+            })
+            .map(|(_, entry)| entry)
+            .collect();
         items.sort_by(|left, right| {
             (left.server_id.as_str(), left.tool_name.as_str())
                 .cmp(&(right.server_id.as_str(), right.tool_name.as_str()))
@@ -1244,12 +2068,9 @@ impl Discovery {
             }
         }
         let eligible_order_digest: [u8; 32] = hasher.finalize().into();
-        let offset = match cursor {
+        let offset = match cursor_record {
             None => 0,
-            Some(token) => {
-                let Some(record) = state.cursors.get(token) else {
-                    return Err(fixed_error());
-                };
+            Some(record) => {
                 if record.publication_seq != publication_seq
                     || record.eligible_order_digest != eligible_order_digest
                 {
@@ -1306,6 +2127,8 @@ impl Discovery {
                 server_id.to_owned(),
                 (*name).to_owned(),
                 definition.clone(),
+                (*name).to_owned(),
+                None,
             ));
             let declaration =
                 DeferredToolDeclaration::new(tool.clone(), definition).expect("test declaration");
@@ -1323,6 +2146,8 @@ impl Discovery {
                 PublishedTool {
                     server_id: server_id.to_owned(),
                     tool_name: (*name).to_owned(),
+                    raw_tool_name: (*name).to_owned(),
+                    workspace: None,
                     description: (*description).to_owned(),
                     declaration,
                     reference,
@@ -1359,18 +2184,126 @@ impl Discovery {
             counts,
             tools: BTreeMap::new(),
             by_ref: BTreeMap::new(),
+            workspace: None,
         };
+        let global_names: HashSet<String> = tools.keys().cloned().collect();
         for (_, entry) in tools {
             map.insert(entry);
         }
         state.maps.insert(server_id.to_owned(), map);
         drop(state);
+        self.cutover_project_aliases_for_global(&global_names);
         self.catalog_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test-only scoped project publisher running the same scoped owner and global preflight
+    /// rules without requiring a socket connection.
+    #[cfg(test)]
+    pub(crate) fn seed_test_workspace_publication(
+        &self,
+        canonical_cwd: &Path,
+        server_id: &str,
+        pin: &WorkspaceToolPin,
+        raw_specs: &[(&str, &str)],
+    ) -> Vec<String> {
+        let _fence = self.shared.mutation_fence();
+        let (config_generation, identity_digest) = self
+            .shared
+            .workspace_server_connect_snapshot(canonical_cwd, server_id)
+            .map(|(generation, _, digest, _)| (generation, digest))
+            .unwrap_or_else(|| (1, "test-workspace-digest".to_owned()));
+        let mut tools = BTreeMap::new();
+        let mut declarations = Vec::new();
+        let mut published_names = Vec::new();
+        for (raw_name, description) in raw_specs {
+            let model_name = format!("ws-{raw_name}");
+            if self.deferred.get(&model_name).is_some() {
+                continue;
+            }
+            let definition = ToolDefinition {
+                name: model_name.clone(),
+                description: (*description).to_owned(),
+                parameters: Vec::new(),
+                raw_json_schema: Some(serde_json::json!({"type":"object","properties":{}})),
+            };
+            let tool = Arc::new(McpTool::new(
+                Arc::clone(&self.shared),
+                self.self_weak(),
+                self.deferred.clone(),
+                Arc::clone(&self.tool_registry),
+                server_id.to_owned(),
+                model_name.clone(),
+                definition.clone(),
+                (*raw_name).to_owned(),
+                Some(pin.clone()),
+            ));
+            let declaration =
+                DeferredToolDeclaration::new(tool.clone(), definition).expect("test declaration");
+            tool.set_bound_version(declaration.version());
+            let ref_id = fresh_hex_id();
+            let reference = format!("mcp://tools/{ref_id}");
+            declarations.push(declaration.clone());
+            published_names.push(model_name.clone());
+            tools.insert(
+                model_name.clone(),
+                PublishedTool {
+                    server_id: server_id.to_owned(),
+                    tool_name: model_name,
+                    raw_tool_name: (*raw_name).to_owned(),
+                    workspace: Some(pin.clone()),
+                    description: (*description).to_owned(),
+                    declaration,
+                    reference,
+                    ref_id,
+                    tool_digest: [0; 32],
+                },
+            );
+        }
+        let key = (canonical_cwd.to_path_buf(), server_id.to_owned());
+        let token = {
+            let mut state = lock_sync(&self.state);
+            match state.workspace_tokens.get(&key).cloned() {
+                Some(token) => token,
+                None => {
+                    let token = self.deferred.create_scoped_owner(canonical_cwd);
+                    state.workspace_tokens.insert(key.clone(), token.clone());
+                    token
+                }
+            }
+        };
+        let next_token = self
+            .deferred
+            .replace_owner(&self.tool_registry, &token, declarations)
+            .expect("test scoped replace_owner");
+        let mut state = lock_sync(&self.state);
+        state.workspace_tokens.insert(key.clone(), next_token);
+        let publication_seq = state.next_publication_seq;
+        state.next_publication_seq = state.next_publication_seq.saturating_add(1);
+        let mut map = ServerMap {
+            server_id: server_id.to_owned(),
+            binding_identity_digest: identity_digest,
+            config_generation,
+            attempt_id: 1,
+            publication_seq,
+            counts: OmissionCounts::default(),
+            tools: BTreeMap::new(),
+            by_ref: BTreeMap::new(),
+            workspace: Some(pin.clone()),
+        };
+        for (_, entry) in tools {
+            map.insert(entry);
+        }
+        state.workspace_maps.insert(key, map);
+        drop(state);
+        self.catalog_seq.fetch_add(1, Ordering::Relaxed);
+        published_names
     }
 }
 
 struct Candidate {
+    /// Exposed model-facing tool name (`ws-<raw>` for project candidates).
     name: String,
+    raw_name: String,
     description: String,
     definition: ToolDefinition,
     tool_digest: [u8; 32],
@@ -1380,11 +2313,12 @@ fn filter_candidates(
     server_id: &str,
     staged: Vec<Value>,
     tool_registry: &ToolRegistry,
+    project: bool,
 ) -> (OmissionCounts, Vec<Candidate>) {
     let _ = server_id;
     let mut counts = OmissionCounts::default();
 
-    // 1. Intra-server duplicate names: omit all occurrences of contested names.
+    // 1. Intra-server duplicate remote names: omit all occurrences of contested names.
     let mut name_freq: HashMap<&str, usize> = HashMap::new();
     for item in &staged {
         if let Some(name) = item.get("name").and_then(Value::as_str) {
@@ -1402,10 +2336,16 @@ fn filter_candidates(
         }
     }
 
-    // 2. Schema/description validation; 3. name-sort + 256 cap; 4. base registry collisions.
+    // 2. Schema/description validation on the exposed name; 3. name-sort + 256 cap;
+    // 4. base registry collisions on the exposed model-facing name.
     let mut candidates: Vec<Candidate> = Vec::new();
-    for (item, name) in after_dups {
-        match build_tool_definition(item, name) {
+    for (item, raw_name) in after_dups {
+        let model_name = if project {
+            format!("ws-{raw_name}")
+        } else {
+            raw_name.to_owned()
+        };
+        match build_tool_definition(item, &model_name) {
             Some((definition, tool_digest)) => {
                 let description = item
                     .get("description")
@@ -1415,7 +2355,8 @@ fn filter_candidates(
                     .unwrap_or("")
                     .to_owned();
                 candidates.push(Candidate {
-                    name: name.to_owned(),
+                    name: model_name,
+                    raw_name: raw_name.to_owned(),
                     description,
                     definition,
                     tool_digest,
@@ -1556,6 +2497,26 @@ mod tests {
     }
 
     #[test]
+    fn w08_model_facing_alias_maps_raw_name_without_server_id_limit() {
+        let registry = ToolRegistry::new();
+        let long_raw = format!("x_{}", "a".repeat(120));
+        let (counts, candidates) = filter_candidates(
+            "ws-srv",
+            vec![valid_tool_item("alpha"), valid_tool_item(&long_raw)],
+            &registry,
+            true,
+        );
+        assert_eq!(counts, OmissionCounts::default());
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].name, "ws-alpha");
+        assert_eq!(candidates[0].raw_name, "alpha");
+        assert_eq!(candidates[0].definition.name, "ws-alpha");
+        let long_candidate = candidates.iter().find(|c| c.raw_name == long_raw).unwrap();
+        assert_eq!(long_candidate.name, format!("ws-{long_raw}"));
+        assert!(long_candidate.definition.name.len() > 64);
+    }
+
+    #[test]
     fn canonical_digest_sorts_object_keys_recursively() {
         let left = json!({"b": 1, "a": {"z": [3, 2, 1], "y": "x"}});
         let right = json!({"a": {"y": "x", "z": [3, 2, 1]}, "b": 1});
@@ -1593,7 +2554,7 @@ mod tests {
             }),
             valid_tool_item("ok"),
         ];
-        let (counts, candidates) = filter_candidates("srv", staged, &registry);
+        let (counts, candidates) = filter_candidates("srv", staged, &registry, false);
         assert_eq!(counts.ambiguous, 2);
         assert_eq!(counts.invalid_schema, 3);
         assert_eq!(counts.collision, 0);
@@ -1617,7 +2578,7 @@ mod tests {
             .map(|index| valid_tool_item(&format!("tool_{index:03}")))
             .collect();
         staged.push(valid_tool_item("reserved_name"));
-        let (counts, candidates) = filter_candidates("srv", staged, &registry);
+        let (counts, candidates) = filter_candidates("srv", staged, &registry, false);
         // Name-sort + 256 cap runs before base-registry collision removal (MCP-API-03 step order),
         // so 259 -> cap 256 (3 filter_budget) -> remove 1 reserved -> 255 published.
         assert_eq!(candidates.len(), MAX_PUBLISHED_TOOLS - 1);
@@ -1646,6 +2607,7 @@ mod tests {
                     canonical_request_path: "tools/r".into(),
                     detail_max_chars: Some(1024),
                     excerpt_nonempty: true,
+                    workspace: None,
                 },
             );
         }
@@ -1701,7 +2663,7 @@ mod tests {
             .register(Arc::new(DummyTool(definition)))
             .unwrap();
         let (counts, candidates) =
-            filter_candidates("srv", vec![valid_tool_item("base_tool"), valid_tool_item("free")], &registry);
+            filter_candidates("srv", vec![valid_tool_item("base_tool"), valid_tool_item("free")], &registry, false);
         assert_eq!(counts.collision, 1);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].name, "free");

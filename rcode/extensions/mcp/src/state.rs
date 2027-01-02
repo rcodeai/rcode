@@ -5,17 +5,29 @@ use crate::config::{
     McpAuthConfig, McpConfig, McpServerConfig, McpServerId, McpServerTransport, ToolPolicy,
 };
 use crate::discovery::Discovery;
+use rcode_config_contract::WorkspaceProjectionSubscription;
+use rcode_core::Scope;
 use rcode_protocol::{
     DataNamespace, DeferredToolMode, DeferredToolPresentationPolicy, DataRoot,
 };
 use rcode_vault_contract::Vault;
+use rcode_workspace_trust_contract::WorkspaceTrustGate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use crate::transport::McpConnection;
+
+mod workspace;
+use workspace::WorkspaceSlot;
+pub use workspace::{
+    live_session_cwd, project_enable_key, McpCommandTarget, ProjectServerBinding,
+    WorkspaceProjectionPin, WorkspaceServerEntry,
+};
+pub use crate::discovery::WorkspaceToolPin;
 
 struct LiveConfig {
     generation: u64,
@@ -69,6 +81,11 @@ pub struct McpShared {
     next_attempt: AtomicU64,
     wake_tx: tokio::sync::watch::Sender<u64>,
     discovery: Mutex<Option<Weak<Discovery>>>,
+    workspace_slots: Mutex<HashMap<PathBuf, WorkspaceSlot>>,
+    workspace_connections: Mutex<HashMap<(PathBuf, String), LiveConnectionSlot>>,
+    workspace_cursors: Mutex<HashMap<PathBuf, Arc<Mutex<WorkspaceProjectionSubscription>>>>,
+    trust_gate: RwLock<Option<Arc<dyn WorkspaceTrustGate>>>,
+    root_scope: RwLock<Option<Scope>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,6 +214,11 @@ impl McpShared {
             next_attempt: AtomicU64::new(1),
             wake_tx,
             discovery: Mutex::new(None),
+            workspace_slots: Mutex::new(HashMap::new()),
+            workspace_connections: Mutex::new(HashMap::new()),
+            workspace_cursors: Mutex::new(HashMap::new()),
+            trust_gate: RwLock::new(None),
+            root_scope: RwLock::new(None),
         }
     }
 
@@ -350,6 +372,7 @@ impl McpShared {
             true
         };
         if changed {
+            self.enforce_global_server_precedence();
             self.wake_reconcile();
         }
         changed
@@ -681,10 +704,11 @@ impl McpShared {
 
     pub fn take_all_live_connections(&self) -> Vec<Arc<McpConnection>> {
         let _fence = self.mutation_fence();
-        let mut slots = lock(&self.connections);
-        slots
-            .drain()
-            .map(|(_, slot)| {
+        let mut drained: Vec<LiveConnectionSlot> = lock(&self.connections).drain().map(|(_, slot)| slot).collect();
+        drained.extend(lock(&self.workspace_connections).drain().map(|(_, slot)| slot));
+        drained
+            .into_iter()
+            .map(|slot| {
                 slot.cancel.cancel();
                 slot.connection
             })
@@ -778,10 +802,17 @@ impl DeferredToolPresentationPolicy for McpPresentationPolicy {
         self.discovery.tool_mode_for(deferred_name, self.shared.tool_mode())
     }
 
+    fn tool_mode_for_scope(&self, scope: &Scope, deferred_name: &str) -> DeferredToolMode {
+        self.discovery.tool_mode_for_scope(scope, deferred_name, self.shared.tool_mode())
+    }
+
     fn always_show_schema(&self) -> bool {
         self.shared.always_show_schema()
     }
 }
+
+#[cfg(test)]
+mod w08_tests;
 
 #[cfg(test)]
 mod tests {

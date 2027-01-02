@@ -4,10 +4,12 @@
 //! Spec: MCP-API-01..06, MCP-INV-01..09, MCP-EXC-01..07, EXT-INV-01, EXT-INV-07
 #![forbid(unsafe_code)]
 
+pub mod bindings;
 pub mod command;
 pub mod config;
 pub mod discovery;
 pub mod error;
+pub(crate) mod lifecycle;
 pub mod prompt;
 pub mod server;
 pub mod state;
@@ -28,6 +30,7 @@ use rcode_protocol::{
 };
 use rcode_system_prompt_contract::SystemPromptRegistry;
 use rcode_vault_contract::Vault;
+use rcode_workspace_trust_contract::WorkspaceTrustGate;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -45,6 +48,7 @@ struct ExtensionShared {
     data_root: Option<Arc<rcode_protocol::DataRoot>>,
     virtual_registry: Arc<VirtualFileRegistry>,
     vfs_registration: Mutex<Option<VirtualFileRegistration>>,
+    workspaces: Arc<lifecycle::WorkspaceRuntime>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,6 +125,7 @@ impl Extension for McpExtension {
         let shared = Arc::new(McpShared::new(initial, 1));
         shared.set_data_root(data_root.clone());
         shared.set_vault(scope.service::<dyn Vault>());
+        shared.set_workspace_services(scope.service::<dyn WorkspaceTrustGate>());
 
         // Missing-only root DeferredToolSet at keys::TOOL_DEFERRED (`MCP-ACC-01`, `PROTO-API-04`).
         let deferred = match scope.get_local(&keys::TOOL_DEFERRED)? {
@@ -186,6 +191,7 @@ impl Extension for McpExtension {
             data_root,
             virtual_registry,
             vfs_registration: Mutex::new(Some(vfs_registration)),
+            workspaces: Arc::new(lifecycle::WorkspaceRuntime::new()),
         }));
         Ok(())
     }
@@ -208,7 +214,17 @@ impl Extension for McpExtension {
     async fn run(&self, scope: Scope) -> CoreResult<()> {
         let inner = self.state()?;
         inner.shared.set_vault(scope.service::<dyn Vault>());
-        inner.supervisor.run(scope).await
+        inner.shared.set_workspace_services(scope.service::<dyn WorkspaceTrustGate>());
+        tokio::try_join!(
+            inner.supervisor.run(scope.clone()),
+            lifecycle::run_supervised(
+                Arc::clone(&inner.shared),
+                clone_context(&inner.context),
+                scope,
+                Arc::clone(&inner.workspaces),
+            ),
+        )?;
+        Ok(())
     }
 
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
@@ -216,9 +232,20 @@ impl Extension for McpExtension {
             return Ok(());
         };
         match phase {
-            QuiescePhase::StopIngress => inner.supervisor.quiesce_stop_ingress().await,
-            QuiescePhase::DrainProducers => inner.supervisor.drain_producers().await,
-            QuiescePhase::DrainObservers => inner.supervisor.seal_observers(),
+            QuiescePhase::StopIngress => {
+                inner.workspaces.release_all(&inner.shared);
+                inner.shared.release_all_workspace_servers();
+                inner.supervisor.quiesce_stop_ingress().await;
+            }
+            QuiescePhase::DrainProducers => {
+                inner.workspaces.release_all(&inner.shared);
+                inner.supervisor.drain_producers().await;
+            }
+            QuiescePhase::DrainObservers => {
+                inner.workspaces.release_all(&inner.shared);
+                inner.shared.release_all_workspace_servers();
+                inner.supervisor.seal_observers();
+            }
         }
         Ok(())
     }
@@ -226,6 +253,8 @@ impl Extension for McpExtension {
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
         let taken = lock(&self.inner).take();
         if let Some(inner) = taken {
+            inner.workspaces.release_all(&inner.shared);
+            inner.shared.release_all_workspace_servers();
             inner.supervisor.shutdown().await;
             if let Some(registration) = lock(&inner.vfs_registration).take() {
                 let _ = inner.virtual_registry.unregister(&registration);

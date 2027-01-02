@@ -5,7 +5,9 @@ use crate::discovery::{canonical_map_digest, lock_sync, Discovery};
 use crate::error::{
     fixed_error, INPUT_REQUIRED_MESSAGE, OUTCOME_UNKNOWN_MESSAGE,
 };
+use crate::state::WorkspaceToolPin;
 use crate::transport::{CallPhase, McpConnection};
+use rcode_config_contract::ConfigSourceLayer;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation,
@@ -16,8 +18,12 @@ use rcode_protocol::{
     DYNAMIC_TOOL_BRIDGE_NAME,
 };
 use rcode_vault_contract::VaultKey;
+use rcode_workspace_trust_contract::{
+    WorkspaceTrustGate, PERMISSION_CONFIG_LOCAL_MCP, PERMISSION_CONFIG_SHARED_MCP,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use uuid::Uuid;
@@ -137,6 +143,8 @@ pub struct McpTool {
     tool_registry: Arc<ToolRegistry>,
     server_id: String,
     tool_name: String,
+    raw_tool_name: String,
+    workspace: Option<WorkspaceToolPin>,
     pinned_definition: ToolDefinition,
     bound_version: AtomicU64,
 }
@@ -150,6 +158,8 @@ impl McpTool {
         server_id: String,
         tool_name: String,
         definition: ToolDefinition,
+        raw_tool_name: String,
+        workspace: Option<WorkspaceToolPin>,
     ) -> Self {
         Self {
             shared,
@@ -158,6 +168,8 @@ impl McpTool {
             tool_registry,
             server_id,
             tool_name,
+            raw_tool_name,
+            workspace,
             pinned_definition: definition,
             bound_version: AtomicU64::new(0),
         }
@@ -171,9 +183,56 @@ impl McpTool {
         self.bound_version.load(Ordering::Acquire)
     }
 
+    fn workspace_cwd(&self) -> Option<&Path> {
+        self.workspace
+            .as_ref()
+            .map(|pin| pin.canonical_cwd.as_path())
+    }
+
+    /// Project-only workspace pin/grant recheck at every CallGuard stage (`MCP-API-05`).
+    fn workspace_guard(&self, scope: &Scope) -> bool {
+        let Some(pin) = &self.workspace else {
+            return true;
+        };
+        if !self
+            .shared
+            .workspace_projection_live(&pin.canonical_cwd, pin.layer, pin)
+        {
+            return false;
+        }
+        let Some(meta) = scope
+            .get_inherited(&keys::SESSION_META)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        if meta.directory.as_deref() != Some(pin.canonical_cwd.as_path()) {
+            return false;
+        }
+        let gate = self
+            .shared
+            .trust_gate()
+            .or_else(|| scope.service::<dyn WorkspaceTrustGate>());
+        let Some(gate) = gate else {
+            return false;
+        };
+        let trust = gate.snapshot(&pin.canonical_cwd);
+        let permission = match pin.layer {
+            ConfigSourceLayer::ProjectShared => PERMISSION_CONFIG_SHARED_MCP,
+            ConfigSourceLayer::ProjectLocal => PERMISSION_CONFIG_LOCAL_MCP,
+            ConfigSourceLayer::Global => return false,
+        };
+        trust.generation == pin.pinned_trust_generation && trust.is_granted(permission)
+    }
+
     fn bound_connection(&self, stamp: PublicationStamp) -> Option<Arc<McpConnection>> {
-        self.shared
-            .live_connection(&self.server_id, stamp.config_generation, stamp.attempt_id)
+        self.shared.live_connection_for(
+            self.workspace_cwd(),
+            &self.server_id,
+            stamp.config_generation,
+            stamp.attempt_id,
+        )
     }
 
     fn call_guard(
@@ -220,19 +279,32 @@ impl McpTool {
             return None;
         }
 
+        if !self.workspace_guard(scope) {
+            return None;
+        }
+
         // Live(name) + exact PublicationStamp on map, live config and live connection.
         let discovery = self.discovery.upgrade()?;
-        let (context, entry) = discovery.find_server_tool(&self.server_id, &self.tool_name)?;
-        if !discovery.live_context_valid(&context)
+        let (context, entry) =
+            discovery.find_server_tool_for_scope(scope, &self.server_id, &self.tool_name)?;
+        if !discovery.live_context_valid_for_scope(scope, &context)
             || context.config_generation != stamp.config_generation
             || context.attempt_id != stamp.attempt_id
             || entry.declaration.version() != bound_version
             || entry.tool_name != self.tool_name
+            || entry.raw_tool_name != self.raw_tool_name
+            || context.workspace.is_some() != self.workspace.is_some()
+            || entry.workspace.as_ref().map(|pin| pin.canonical_cwd.as_path())
+                != self.workspace_cwd()
+            || !same_tool_handle(entry.declaration.tool(), self)
         {
             return None;
         }
-        let root_decl = self.deferred.get(&self.tool_name)?;
-        if root_decl.version() != stamp.version || entry.declaration.version() != root_decl.version() {
+        let scoped_decl = self.deferred.get_for_scope(scope, &self.tool_name)?;
+        if scoped_decl.version() != stamp.version
+            || entry.declaration.version() != scoped_decl.version()
+            || !same_tool_handle(scoped_decl.tool(), self)
+        {
             return None;
         }
 
@@ -252,13 +324,16 @@ impl McpTool {
             return None;
         }
 
-        let def_snap = self.deferred.snapshot();
+        let cwd = self.workspace_cwd();
+        let def_snap = self.deferred.snapshot_for_scope(scope);
         let sel_snap = selections.snapshot();
         let allowlist = scope_agent.allowed_tools.as_deref();
 
         match route {
             McpInvocationRoute::Native => {
-                let mode = self.shared.server_effective_tool_mode(&self.server_id)?;
+                let mode = self
+                    .shared
+                    .server_effective_tool_mode_for(cwd, &self.server_id)?;
                 if !matches!(mode, DeferredToolMode::Auto | DeferredToolMode::Native) {
                     return None;
                 }
@@ -293,7 +368,9 @@ impl McpTool {
                 }
             }
             McpInvocationRoute::Bridge => {
-                let mode = self.shared.server_effective_tool_mode(&self.server_id)?;
+                let mode = self
+                    .shared
+                    .server_effective_tool_mode_for(cwd, &self.server_id)?;
                 if !matches!(mode, DeferredToolMode::Auto | DeferredToolMode::Dynamic) {
                     return None;
                 }
@@ -390,7 +467,7 @@ impl McpTool {
 
         let discovery = self.discovery.upgrade().ok_or_else(fixed_error)?;
         let (map_context, entry) = discovery
-            .find_server_tool(&self.server_id, &self.tool_name)
+            .find_server_tool_for_scope(scope, &self.server_id, &self.tool_name)
             .ok_or_else(fixed_error)?;
         let stamp = PublicationStamp {
             config_generation: map_context.config_generation,
@@ -407,7 +484,10 @@ impl McpTool {
         }
         let conn = self.bound_connection(stamp).ok_or_else(fixed_error)?;
 
-        let policy = self.shared.server_tool_policy(&self.server_id).ok_or_else(fixed_error)?;
+        let policy = self
+            .shared
+            .server_tool_policy_for(self.workspace_cwd(), &self.server_id)
+            .ok_or_else(fixed_error)?;
         let grant: Option<CallGrant> = match policy {
             ToolPolicy::Allow => None,
             ToolPolicy::Deny => return Err(fixed_error()),
@@ -496,7 +576,10 @@ impl McpTool {
 
         // Pre-send Vault recheck for auth-configured HTTP servers under cancel and the
         // permit's absolute deadline (queue wait is never restarted).
-        let recheck_secret: Option<Zeroizing<String>> = match self.shared.server_auth(&self.server_id) {
+        let recheck_secret: Option<Zeroizing<String>> = match self
+            .shared
+            .server_auth_for(self.workspace_cwd(), &self.server_id)
+        {
             None => None,
             Some(auth) => {
                 let vault = self
@@ -574,7 +657,9 @@ impl McpTool {
                 let _fence = self.shared.mutation_fence();
 
                 // Live policy revocation and ask-grant availability checked before guard consume.
-                let policy_now = self.shared.server_tool_policy(&self.server_id);
+                let policy_now = self
+                    .shared
+                    .server_tool_policy_for(self.workspace_cwd(), &self.server_id);
                 if !matches!(policy_now, Some(ToolPolicy::Allow | ToolPolicy::Ask)) {
                     return fail(PreFailure::Reauthorize);
                 }
@@ -606,7 +691,12 @@ impl McpTool {
                 }
                 if !self
                     .shared
-                    .live_connection(&self.server_id, stamp.config_generation, stamp.attempt_id)
+                    .live_connection_for(
+                        self.workspace_cwd(),
+                        &self.server_id,
+                        stamp.config_generation,
+                        stamp.attempt_id,
+                    )
                     .is_some_and(|live| Arc::ptr_eq(&live, &conn_for_closure))
                 {
                     return fail(PreFailure::Guard);
@@ -636,7 +726,7 @@ impl McpTool {
 
             let mut call_fut = Box::pin(conn.call_tool_with_permit(
                 permit,
-                &self.tool_name,
+                &self.raw_tool_name,
                 Value::Object(wire_args),
                 call_cancel.clone(),
                 pre_handoff,
@@ -2513,5 +2603,686 @@ mod e2e_tests {
 
         conn.close().await;
         server.shutdown().await;
+    }
+
+    mod w08_tests {
+        use super::*;
+        use crate::config::McpServerConfig;
+        use crate::state::{DataStoreRecordState, WorkspaceServerEntry, WorkspaceToolPin};
+        use rcode_config_contract::{
+            ConfigScope, ConfigSourceLayer, Disclosure, SourceFlags, SourcedConfigRead,
+            SourcedConfigReadInput, WorkspaceProjectionSource, WorkspaceProjectionSubscription,
+            WorkspaceRevisionFuture,
+        };
+        use rcode_core::ConfigSnapshot;
+        use rcode_protocol::SessionMeta;
+        use rcode_vault_contract::{Vault, VaultKey, VaultValue};
+        use rcode_workspace_trust_contract::{
+            WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustSnapshot,
+            PERMISSION_CONFIG_SHARED_MCP,
+        };
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+
+        struct StubTrustGate {
+            state: Mutex<(u64, BTreeSet<String>)>,
+        }
+
+        impl StubTrustGate {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new((
+                        5,
+                        BTreeSet::from([PERMISSION_CONFIG_SHARED_MCP.to_owned()]),
+                    )),
+                }
+            }
+
+            fn set_grant(&self, granted: bool) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if granted {
+                    guard.1.insert(PERMISSION_CONFIG_SHARED_MCP.to_owned());
+                } else {
+                    guard.1.remove(PERMISSION_CONFIG_SHARED_MCP);
+                }
+            }
+        }
+
+        impl WorkspaceTrustGate for StubTrustGate {
+            fn snapshot(&self, _w: &Path) -> WorkspaceTrustSnapshot {
+                let (generation, permissions) = {
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.0, guard.1.clone())
+                };
+                WorkspaceTrustSnapshot {
+                    generation,
+                    permission_version: 1,
+                    permissions,
+                    revocation_generations: BTreeMap::new(),
+                    revocations_known: true,
+                }
+            }
+
+            fn load<'a>(&'a self, w: &'a Path) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
+                let snap = self.snapshot(w);
+                Box::pin(async move { Ok(snap) })
+            }
+        }
+
+        struct StubProjectionSource {
+            pair: Mutex<(u64, Option<Arc<SourcedConfigRead>>)>,
+        }
+
+        impl WorkspaceProjectionSource for StubProjectionSource {
+            fn read(&self) -> Option<Arc<SourcedConfigRead>> {
+                self.pair.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+            }
+
+            fn snapshot_read(&self) -> (u64, Option<Arc<SourcedConfigRead>>) {
+                let guard = self.pair.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.0, guard.1.clone())
+            }
+
+            fn current_revision(&self) -> u64 {
+                self.pair.lock().unwrap_or_else(|e| e.into_inner()).0
+            }
+
+            fn changed(&self) -> WorkspaceRevisionFuture<'_> {
+                Box::pin(std::future::pending::<u64>())
+            }
+
+            fn release_lease(&self) {}
+        }
+
+        fn detached_layer() -> Arc<ConfigSnapshot> {
+            ConfigSnapshot::detached(serde_json::Map::new(), 7, 70)
+        }
+
+        fn sourced_read(
+            cwd: &Path,
+            layer_snap: &Arc<ConfigSnapshot>,
+            trust_generation: u64,
+            global_fallback: bool,
+        ) -> Arc<SourcedConfigRead> {
+            Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+                scope: ConfigScope::Workspace {
+                    canonical_cwd: cwd.to_path_buf(),
+                },
+                snapshot: Arc::clone(layer_snap),
+                global_layer: None,
+                project_shared: Some(layer_snap.clone()),
+                project_local: None,
+                aggregate_source: Disclosure::Known(SourceFlags::default()),
+                field_sources: Vec::new(),
+                trust_generation: Some(trust_generation),
+                global_fallback,
+            }))
+        }
+
+        struct GatedVault {
+            gets: std::sync::atomic::AtomicUsize,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        impl Vault for GatedVault {
+            fn get<'a>(
+                &'a self,
+                _key: &'a VaultKey,
+            ) -> rcode_vault_contract::VaultFuture<'a, Option<VaultValue>> {
+                let n = self.gets.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n >= 1 {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    Ok(Some(VaultValue::new(b"vault-secret".to_vec()).expect("nonempty")))
+                })
+            }
+
+            fn put<'a>(
+                &'a self,
+                _key: &'a VaultKey,
+                _value: VaultValue,
+            ) -> rcode_vault_contract::VaultFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn delete<'a>(
+                &'a self,
+                _key: &'a VaultKey,
+            ) -> rcode_vault_contract::VaultFuture<'a, bool> {
+                Box::pin(async { Ok(false) })
+            }
+
+            fn get_or_create<'a>(
+                &'a self,
+                _key: &'a VaultKey,
+                candidate: VaultValue,
+            ) -> rcode_vault_contract::VaultFuture<'a, VaultValue> {
+                Box::pin(async move { Ok(candidate) })
+            }
+        }
+
+        #[allow(dead_code)]
+        struct WsFixture {
+            scope: Scope,
+            shared: Arc<crate::state::McpShared>,
+            discovery: Arc<Discovery>,
+            tool_registry: Arc<ToolRegistry>,
+            deferred: DeferredToolSet,
+            selections: NativeToolSelections,
+            owner: ApprovalOwner,
+            receipt: ToolHandoffReceipt,
+            gate: Arc<StubTrustGate>,
+            source: Arc<StubProjectionSource>,
+            layer_snap: Arc<ConfigSnapshot>,
+            cwd: PathBuf,
+            pin: WorkspaceToolPin,
+            digest: String,
+            server: ScriptedServer,
+            conn: Arc<McpConnection>,
+            agent: AgentContextState,
+            turn: TurnState,
+        }
+
+        async fn build_ws_fixture(
+            policy: ToolPolicy,
+            vault: Option<Arc<dyn Vault>>,
+        ) -> WsFixture {
+            let server = ScriptedServer::start(vec![echo_tool_definition()]).await;
+            let cwd = PathBuf::from(format!(
+                "/tmp/rcode-mcp-w08-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let layer_snap = detached_layer();
+            let read = sourced_read(&cwd, &layer_snap, 5, false);
+            let source = Arc::new(StubProjectionSource {
+                pair: Mutex::new((11, Some(read))),
+            });
+            let subscription = WorkspaceProjectionSubscription::from_source(source.clone());
+
+            let scope = Scope::new_root(serde_json::Map::new());
+            let session_id = SessionId("sess-w08".to_owned());
+            let agent_id = AgentId("agent-w08".to_owned());
+            let turn_id = TurnId("turn-w08".to_owned());
+            let agent = AgentContextState {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+                role: None,
+            };
+            let turn = TurnState {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                turn_id: turn_id.clone(),
+                iteration: 0,
+                provider: String::new(),
+                model: String::new(),
+                started_at_ms: 0,
+            };
+            scope.set_local(&keys::AGENT_CONTEXT, agent.clone());
+            scope.set_local(&keys::TURN_STATE, turn.clone());
+            scope.set_local(
+                &keys::SESSION_META,
+                SessionMeta {
+                    session_id: session_id.clone(),
+                    title: None,
+                    directory: Some(cwd.clone()),
+                    created_at_ms: 1,
+                    tags: Vec::new(),
+                    metadata: BTreeMap::new(),
+                    extra: serde_json::Map::new(),
+                },
+            );
+            let deferred = DeferredToolSet::new();
+            scope.set_local(&keys::TOOL_DEFERRED, deferred.clone());
+            let selections = NativeToolSelections::new(session_id.clone());
+            scope.set_local(&keys::NATIVE_TOOL_SELECTIONS, selections.clone());
+            let receipt = ToolHandoffReceipt::new();
+            scope.set_local(&keys::TOOL_HANDOFF_RECEIPT, receipt.clone());
+            scope.set_local(&keys::TOOL_OVERLAY, ToolOverlay::new());
+
+            let gate = Arc::new(StubTrustGate::new());
+            let gate_dyn: Arc<dyn WorkspaceTrustGate> = gate.clone();
+            scope
+                .register_service::<dyn WorkspaceTrustGate>(gate_dyn.clone())
+                .expect("register trust gate on scope");
+            let broker = Arc::new(ApprovalBroker::new());
+            scope
+                .register_service::<ApprovalBroker>(Arc::clone(&broker))
+                .expect("register approval broker");
+            let owner = broker
+                .subscribe_session(session_id.clone())
+                .expect("subscribe approval session");
+
+            let tool_registry = Arc::new(ToolRegistry::new());
+            let bridge_reservation = tool_registry
+                .reserve(DYNAMIC_TOOL_BRIDGE_NAME)
+                .expect("reserve bridge name");
+            tool_registry
+                .register_reserved(
+                    &bridge_reservation,
+                    Arc::new(BridgeStubTool),
+                    ToolVisibility::Visible,
+                )
+                .expect("register bridge");
+            let bridge_def = tool_registry
+                .get_with_definition(DYNAMIC_TOOL_BRIDGE_NAME)
+                .expect("bridge definition")
+                .1;
+            scope.set_local(
+                &keys::TOOL_CACHE_EPOCH,
+                ToolCacheEpoch::new(10, tool_registry.generation(), vec![bridge_def])
+                    .expect("bridge epoch"),
+            );
+
+            let shared = Arc::new(crate::state::McpShared::new(McpConfig::default(), 1));
+            shared.set_trust_gate(Some(gate_dyn));
+            shared.set_vault(vault.clone());
+            shared.register_workspace_cursor(
+                &cwd,
+                Arc::new(std::sync::Mutex::new(subscription)),
+            );
+
+            let auth_cfg = vault.as_ref().map(|_| McpAuthConfig::Bearer {
+                vault_name: "proj-vault".to_owned(),
+            });
+            let server_cfg = McpServerConfig {
+                transport: McpServerTransport::StreamableHttp {
+                    url: format!("http://127.0.0.1:{}/mcp", server.port),
+                    headers: BTreeMap::new(),
+                    auth: auth_cfg.clone(),
+                },
+                tool_policy: policy,
+                tool_mode: None,
+                timeout_ms: 4_000,
+                protocol_version: McpProtocolVersion::V2026_07_28,
+            };
+            let pin = WorkspaceToolPin {
+                canonical_cwd: cwd.clone(),
+                layer: ConfigSourceLayer::ProjectShared,
+                pinned_revision: 11,
+                pinned_layer: Arc::clone(&layer_snap),
+                pinned_trust_generation: 5,
+            };
+            let digest = "ab".repeat(32);
+            shared.apply_workspace_servers(
+                &cwd,
+                BTreeMap::from([(
+                    "ws-proj".to_owned(),
+                    WorkspaceServerEntry {
+                        local_id: "proj".to_owned(),
+                        config: server_cfg,
+                        identity_digest: digest.clone(),
+                        pin: pin.clone(),
+                    },
+                )]),
+            );
+            assert!(shared.apply_workspace_verified_datastore_state(
+                &cwd,
+                "ws-proj",
+                DataStoreRecordState::Enabled(&digest),
+                shared.workspace_server_fence_epoch(&cwd, "ws-proj"),
+            ));
+            assert!(shared.is_workspace_server_enabled(&cwd, "ws-proj"));
+
+            let (generation, conn_epoch, _, _) = shared
+                .workspace_server_connect_snapshot(&cwd, "ws-proj")
+                .expect("project connect snapshot");
+            let attempt_id = shared.next_attempt_id();
+            let http_auth = auth_cfg.map(|auth| match auth {
+                McpAuthConfig::Bearer { vault_name } => HttpAuth::Bearer { vault_name },
+                McpAuthConfig::Header {
+                    vault_name,
+                    header,
+                    prefix,
+                } => HttpAuth::Header {
+                    vault_name,
+                    header,
+                    prefix,
+                },
+            });
+            let conn = McpConnection::connect(
+                TransportConfig::Http(HttpConfig {
+                    url: format!("http://127.0.0.1:{}/mcp", server.port),
+                    headers: BTreeMap::new(),
+                    auth: http_auth,
+                    timeout_ms: 4_000,
+                }),
+                Revision::R2026,
+                generation,
+                attempt_id,
+                vault,
+                crate::transport::CancellationToken::new(),
+            )
+            .await
+            .expect("project HTTP connect");
+            assert!(shared.install_workspace_live_connection(
+                &cwd,
+                "ws-proj",
+                generation,
+                conn_epoch,
+                attempt_id,
+                Arc::clone(&conn),
+                crate::transport::CancellationToken::new(),
+            ));
+
+            let discovery = Discovery::new(
+                Arc::clone(&shared),
+                deferred.clone(),
+                Arc::clone(&tool_registry),
+                scope.clone(),
+            );
+            assert!(discovery
+                .discover_workspace_and_publish(
+                    &cwd,
+                    "ws-proj",
+                    &digest,
+                    generation,
+                    attempt_id,
+                    pin.clone(),
+                    conn.as_ref(),
+                    crate::transport::CancellationToken::new(),
+                )
+                .await
+                .expect("project discovery publish"));
+
+            WsFixture {
+                scope,
+                shared,
+                discovery,
+                tool_registry,
+                deferred,
+                selections,
+                owner,
+                receipt,
+                gate,
+                source,
+                layer_snap,
+                cwd,
+                pin,
+                digest,
+                server,
+                conn,
+                agent,
+                turn,
+            }
+        }
+
+        impl WsFixture {
+            fn selected_ws_echo(&self) -> Arc<dyn Tool> {
+                let decl = self
+                    .deferred
+                    .get_for_scope(&self.scope, "ws-echo")
+                    .expect("project declaration visible in scope");
+                self.selections
+                    .select(&decl, Some("mcp://schemas/w08".to_owned()))
+                    .expect("select project tool");
+                Arc::clone(decl.tool())
+            }
+
+            fn invoke(
+                &self,
+                scope: Scope,
+                tool: Arc<dyn Tool>,
+                call_id: &str,
+            ) -> tokio::task::JoinHandle<CoreResult<String>> {
+                let policy = workspace_policy();
+                let call_args = args("hi");
+                let presentation = presentation_for(
+                    &self.agent.session_id,
+                    &self.agent.agent_id,
+                    &self.turn.turn_id,
+                    call_id,
+                    "ws-echo",
+                    &call_args,
+                );
+                let binding = McpInvocationBinding::new(
+                    McpInvocationRoute::Bridge,
+                    call_id.to_owned(),
+                    canonical_map_digest(&call_args),
+                    7,
+                );
+                tokio::spawn(async move {
+                    tool.execute_with_route(
+                        &scope,
+                        &policy,
+                        call_args,
+                        presentation,
+                        Some(binding),
+                    )
+                    .await
+                })
+            }
+
+            fn set_projection(&self, revision: u64, read: Option<Arc<SourcedConfigRead>>) {
+                *self.source.pair.lock().unwrap_or_else(|e| e.into_inner()) = (revision, read);
+            }
+
+            fn restore_live(&self) {
+                let read = sourced_read(&self.cwd, &self.layer_snap, 5, false);
+                self.set_projection(11, Some(read));
+            }
+
+            fn call_count(&self) -> usize {
+                self.server.tool_calls().len()
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn w08_project_approval_uses_model_alias_and_wire_uses_raw_name() {
+            let fx = build_ws_fixture(ToolPolicy::Ask, None).await;
+            let tool = fx.selected_ws_echo();
+
+            let task = fx.invoke(fx.scope.clone(), Arc::clone(&tool), "w08-ask-ok");
+            let request = next_approval_request(&fx.owner).await;
+            match &request.operation {
+                ApprovalOperation::McpTool {
+                    server_id,
+                    tool_name,
+                    reference,
+                    ..
+                } => {
+                    assert_eq!(server_id, "ws-proj");
+                    assert_eq!(tool_name, "ws-echo");
+                    assert!(reference.starts_with("mcp://tools/"));
+                }
+                other => panic!("expected McpTool approval, got {other:?}"),
+            }
+            fx.owner
+                .respond(&request.request_id, true, None)
+                .expect("approval allow");
+            let output = task
+                .await
+                .expect("call task joined")
+                .expect("project bridge call succeeds");
+            assert!(!mcp_output_is_error(&output));
+            let calls = fx.server.tool_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "echo", "wire params.name must be raw remote name");
+
+            // allowlist by raw name only must NOT admit the model-facing alias.
+            let raw_scope = fx.scope.fork();
+            let mut raw_agent = fx.agent.clone();
+            raw_agent.allowed_tools = Some(vec!["echo".to_owned()]);
+            raw_scope.set_local(&keys::AGENT_CONTEXT, raw_agent);
+            let denied = fx
+                .invoke(raw_scope, Arc::clone(&tool), "w08-raw-allowlist")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&denied));
+            assert_eq!(fx.call_count(), 1);
+
+            fx.conn.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn w08_project_post_approval_revoke_rejects_with_zero_wire_frames() {
+            let fx = build_ws_fixture(ToolPolicy::Ask, None).await;
+            let tool = fx.selected_ws_echo();
+
+            // Projection withdrawal (rev, None) without any config/trust event hint.
+            let first = fx.invoke(fx.scope.clone(), Arc::clone(&tool), "w08-post-appr-none");
+            let req1 = next_approval_request(&fx.owner).await;
+            fx.set_projection(11, None);
+            fx.owner
+                .respond(&req1.request_id, true, None)
+                .expect("respond first");
+            let r1 = first.await.expect("first task joined");
+            assert!(is_fixed_error(&r1), "post-approval None read must reject: {r1:?}");
+            assert_eq!(fx.call_count(), 0);
+
+            // Grant-only revoke (permission removed, generation unchanged, no event hint)
+            // after the second call has passed admission and is waiting in approval.
+            fx.restore_live();
+            fx.gate.set_grant(true);
+            let second = fx.invoke(fx.scope.clone(), Arc::clone(&tool), "w08-post-appr-grant");
+            let req2 = next_approval_request(&fx.owner).await;
+            fx.gate.set_grant(false);
+            fx.owner
+                .respond(&req2.request_id, true, None)
+                .expect("respond second");
+            let r2 = second.await.expect("second task joined");
+            assert!(is_fixed_error(&r2), "post-approval grant revoke must reject: {r2:?}");
+            assert_eq!(fx.call_count(), 0);
+
+            fx.conn.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn w08_project_dropped_hint_matrix_and_global_alias_priority() {
+            let fx = build_ws_fixture(ToolPolicy::Allow, None).await;
+            let tool = fx.selected_ws_echo();
+
+            // Positive baseline proves server reachability and counts one real frame.
+            let ok = fx
+                .invoke(fx.scope.clone(), Arc::clone(&tool), "w08-base")
+                .await
+                .expect("baseline task joined");
+            assert!(ok.is_ok(), "baseline call succeeds: {ok:?}");
+            assert_eq!(fx.call_count(), 1);
+            assert_eq!(fx.server.tool_calls()[0].0, "echo");
+            let before_version = fx
+                .deferred
+                .get_for_scope(&fx.scope, "ws-echo")
+                .expect("project visible")
+                .version();
+
+            // 1. Same revision, but projection now reports global fallback.
+            let fallback_read = sourced_read(&fx.cwd, &fx.layer_snap, 5, true);
+            fx.set_projection(11, Some(fallback_read));
+            let r = fx
+                .invoke(fx.scope.clone(), Arc::clone(&tool), "w08-fallback")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&r));
+            assert_eq!(fx.call_count(), 1);
+
+            // 2. Terminal release `(rev, None)` with no subscription hint consumed.
+            fx.set_projection(12, None);
+            let r = fx
+                .invoke(fx.scope.clone(), Arc::clone(&tool), "w08-none")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&r));
+            assert_eq!(fx.call_count(), 1);
+
+            // 3. Replacement layer Arc (same content, different pointer identity).
+            fx.restore_live();
+            let other_layer = detached_layer();
+            let swapped = sourced_read(&fx.cwd, &other_layer, 5, false);
+            fx.set_projection(11, Some(swapped));
+            let r = fx
+                .invoke(fx.scope.clone(), Arc::clone(&tool), "w08-arc-swap")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&r));
+            assert_eq!(fx.call_count(), 1);
+
+            // 4. Standalone .mcp permission revocation without generation bump.
+            fx.restore_live();
+            fx.gate.set_grant(false);
+            let r = fx
+                .invoke(fx.scope.clone(), Arc::clone(&tool), "w08-grant-drop")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&r));
+            assert_eq!(fx.call_count(), 1);
+            fx.gate.set_grant(true);
+
+            // 5. Cross-workspace caller SESSION_META cannot call workspace A's McpTool.
+            let other_scope = fx.scope.fork();
+            let mut other_meta: SessionMeta = other_scope
+                .get_inherited(&keys::SESSION_META)
+                .ok()
+                .flatten()
+                .expect("session meta");
+            other_meta.directory = Some(PathBuf::from("/tmp/rcode-mcp-w08-other-ws"));
+            other_scope.set_local(&keys::SESSION_META, other_meta);
+            let r = fx
+                .invoke(other_scope, Arc::clone(&tool), "w08-cross-ws")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&r));
+            assert_eq!(fx.call_count(), 1);
+
+            // 6. Late global tool `ws-echo` wins `get_for_scope` and blocks project handle.
+            fx.discovery.seed_test_publication(
+                "global-mcp",
+                &[("ws-echo", "Global echo")],
+                crate::discovery::OmissionCounts::default(),
+            );
+            let resolved = fx
+                .deferred
+                .get_for_scope(&fx.scope, "ws-echo")
+                .expect("global alias visible in scope");
+            assert_ne!(resolved.version(), before_version);
+            let r = fx
+                .invoke(fx.scope.clone(), Arc::clone(&tool), "w08-global-precedence")
+                .await
+                .expect("task joined");
+            assert!(is_fixed_error(&r));
+            assert_eq!(fx.call_count(), 1);
+
+            fx.conn.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn w08_project_post_vault_revoke_pre_handoff_zero_frames() {
+            let vault = Arc::new(GatedVault {
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let vault_dyn: std::sync::Arc<dyn Vault> = vault.clone();
+            let fx = build_ws_fixture(ToolPolicy::Allow, Some(vault_dyn)).await;
+            assert_eq!(vault.gets.load(Ordering::SeqCst), 1);
+
+            let tool = fx.selected_ws_echo();
+            let task = fx.invoke(fx.scope.clone(), tool, "w08-post-vault");
+            tokio::time::timeout(Duration::from_secs(5), vault.entered.notified())
+                .await
+                .expect("pre-handoff vault read entered");
+            assert_eq!(fx.call_count(), 0, "still before handoff");
+
+            // Hint-free withdrawal while suspended in the Vault await.
+            fx.set_projection(11, None);
+            vault.release.notify_one();
+            let result = tokio::time::timeout(Duration::from_secs(5), async move {
+                task.await
+            })
+            .await
+            .expect("task completes within timeout")
+            .expect("task joined");
+            assert!(is_fixed_error(&result), "pre-handoff revoke must FixedError: {result:?}");
+            assert_eq!(fx.call_count(), 0, "zero tools/call frames sent");
+            assert!(fx.receipt.outcome("w08-post-vault").is_none());
+
+            fx.conn.close().await;
+        }
     }
 }

@@ -4,7 +4,7 @@
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure,
     DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
-    InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax,
+    FieldScope, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax,
     MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue,
@@ -478,6 +478,7 @@ fn parse_cwd(
     context: &ConfigResolutionContext,
     data_root: Option<&DataRoot>,
     enforce_data_root: bool,
+    project_base: Option<&Path>,
 ) -> Result<PathBuf, ConfigDiagnostic> {
     let Some(text) = valid_nul_free_text(raw) else {
         return Err(diagnostic("servers.cwd", "invalid_path", "use a nonempty cwd path string without NUL"));
@@ -493,6 +494,9 @@ fn parse_cwd(
         .resolve(raw, "cwd", context)
         .map_err(|error| diagnostic("servers.cwd", error.kind().code(), "use a valid cwd path with configured home for ~"))?;
     if resolved.is_relative() {
+        if let Some(base) = project_base {
+            return Ok(normalize_lexically(&base.join(resolved)));
+        }
         if let Some(root) = data_root {
             return Ok(normalize_lexically(&root.path().join(resolved)));
         }
@@ -586,6 +590,7 @@ fn parse_server(
     context: &ConfigResolutionContext,
     data_root: Option<&DataRoot>,
     enforce_data_root: bool,
+    project_base: Option<&Path>,
 ) -> Result<McpServerConfig, ConfigDiagnostic> {
     let Some(object) = raw.as_object() else {
         return Err(diagnostic("servers", "type", "use a table for each MCP server entry"));
@@ -677,8 +682,8 @@ fn parse_server(
                 }
             };
             let cwd = match object.get("cwd") {
-                None => None,
-                Some(raw) => Some(parse_cwd(raw, context, data_root, enforce_data_root)?),
+                None => project_base.map(Path::to_path_buf),
+                Some(raw) => Some(parse_cwd(raw, context, data_root, enforce_data_root, project_base)?),
             };
             let env = match object.get("env") {
                 None => BTreeMap::new(),
@@ -790,7 +795,7 @@ fn parse_config_inner(
         for (raw_id, raw_entry) in map {
             let id = McpServerId::parse(raw_id)
                 .map_err(|_| diagnostic("servers", "invalid_id", "use server ids matching [a-z0-9][a-z0-9_-]* of length 1 to 64 bytes"))?;
-            let parsed = parse_server(raw_entry, context, data_root, enforce_data_root)?;
+            let parsed = parse_server(raw_entry, context, data_root, enforce_data_root, None)?;
             servers.insert(id, parsed);
         }
     }
@@ -802,6 +807,47 @@ fn parse_config_inner(
         always_show_schema,
         servers,
     })
+}
+
+/// Parses one authorized project layer's `mcp.servers` map only (`MCP-API-01`).
+///
+/// Project root scalars are ignored (global `McpConfig` scalars govern policy); derived `ws-<k>`
+/// IDs that fail `McpServerId` (including the 64-byte cap) or collide with a global literal server
+/// ID are omitted individually, as are invalid entries. Stdio `cwd` defaults to `canonical_cwd`
+/// and relative `cwd` resolves lexically against `canonical_cwd` (never DataRoot or process cwd).
+pub fn parse_project_servers(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+    global_config: &McpConfig,
+    canonical_cwd: &Path,
+) -> BTreeMap<McpServerId, McpServerConfig> {
+    let mut out = BTreeMap::new();
+    let Some(raw_servers) = document
+        .get(CONFIG_SECTION)
+        .and_then(Value::as_object)
+        .and_then(|section| section.get("servers"))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (raw_id, raw_entry) in raw_servers {
+        let Ok(id) = McpServerId::parse(&format!("ws-{raw_id}")) else {
+            continue;
+        };
+        if global_config.servers.contains_key(&id) {
+            continue;
+        }
+        if let Ok(config) = parse_server(
+            raw_entry,
+            context,
+            None,
+            false,
+            Some(canonical_cwd),
+        ) {
+            out.insert(id, config);
+        }
+    }
+    out
 }
 
 // --- CQC static syntax, member selections, and guides ---
@@ -941,7 +987,8 @@ pub fn register_config(
         PartialSection::FillFieldDefaults,
         UnknownFields::Reject,
         vec![
-            field(SERVERS_FIELD, SERVERS_PATH, PersistenceSensitivity::Credential),
+            field(SERVERS_FIELD, SERVERS_PATH, PersistenceSensitivity::Credential)
+                .with_scope(FieldScope::Workspace),
             field(INDEX_MAX_CHARS_FIELD, INDEX_MAX_CHARS_PATH, PersistenceSensitivity::Ordinary),
             field(MAX_DETAIL_CHARS_FIELD, MAX_DETAIL_CHARS_PATH, PersistenceSensitivity::Ordinary),
             field(INDEX_PAGE_SIZE_FIELD, INDEX_PAGE_SIZE_PATH, PersistenceSensitivity::Ordinary),

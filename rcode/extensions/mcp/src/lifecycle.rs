@@ -1,0 +1,627 @@
+//! Supervised live-session workspace projection leases, level-triggered subscriptions, and
+//! per-workspace MCP admission inside the extension `run` loop (`MCP-API-01/02`, `CQC-API-05`,
+//! `WTC-API-01`, `MCP-ACC-12`, `MCP-ACC-13`).
+
+use crate::bindings::project_identity_digest;
+use crate::config::{parse_project_servers, McpConfig};
+use crate::discovery::WorkspaceToolPin;
+use crate::state::{McpShared, WorkspaceServerEntry};
+use rcode_config_contract::{
+    ConfigSourceLayer, SourcedConfigRead, SourcedConfigReader, WorkspaceProjectionLease,
+    WorkspaceProjectionSubscription,
+};
+use rcode_core::{
+    ConfigResolutionContext, CoreResult, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
+};
+use rcode_protocol::{topics as protocol_topics, SessionController, SessionId};
+use rcode_workspace_trust_contract::{
+    topics as trust_topics, WorkspaceTrustGate, PERMISSION_CONFIG_LOCAL_MCP,
+    PERMISSION_CONFIG_SHARED_MCP,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
+
+struct TrackedCwd {
+    lease: WorkspaceProjectionLease,
+    abort: AbortHandle,
+    cursor: Arc<Mutex<WorkspaceProjectionSubscription>>,
+}
+
+#[derive(Default)]
+struct RuntimeInner {
+    leases: HashMap<PathBuf, TrackedCwd>,
+    sessions: HashMap<SessionId, Option<PathBuf>>,
+    dormant: HashSet<PathBuf>,
+    join_set: JoinSet<()>,
+}
+
+/// Shared between `run` and synchronous quiesce hooks so consumer leases/cursors release once.
+pub(crate) struct WorkspaceRuntime {
+    inner: Mutex<RuntimeInner>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl WorkspaceRuntime {
+    pub(crate) fn new() -> Self {
+        let (stop_tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            inner: Mutex::new(RuntimeInner::default()),
+            stop_tx,
+        }
+    }
+
+    pub(crate) fn release_all(&self, shared: &McpShared) {
+        let removed: Vec<TrackedCwd> = {
+            let mut inner = lock(&self.inner);
+            inner.join_set.abort_all();
+            inner.dormant.clear();
+            self.stop_tx.send_replace(true);
+            std::mem::take(&mut inner.leases).into_values().collect()
+        };
+        for tracked in removed {
+            let cwd = tracked.lease.canonical_cwd().to_path_buf();
+            tracked.abort.abort();
+            shared.remove_workspace_cursor(&cwd);
+            shared.release_workspace_servers(&cwd);
+            drop(tracked.lease);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn desired_cwds(sessions: &HashMap<SessionId, Option<PathBuf>>) -> BTreeSet<PathBuf> {
+    sessions
+        .values()
+        .filter_map(Clone::clone)
+        .filter(|cwd| !cwd.as_os_str().is_empty())
+        .collect()
+}
+
+fn record_session(runtime: &WorkspaceRuntime, session_id: SessionId, directory: Option<PathBuf>) {
+    let mut inner = lock(&runtime.inner);
+    inner.sessions.insert(session_id, directory);
+}
+
+fn remove_session(runtime: &WorkspaceRuntime, session_id: &SessionId) {
+    let mut inner = lock(&runtime.inner);
+    inner.sessions.remove(session_id);
+}
+
+async fn wait_cursor(
+    cwd: PathBuf,
+    mut subscription: WorkspaceProjectionSubscription,
+    wake_tx: mpsc::UnboundedSender<PathBuf>,
+) {
+    loop {
+        let _ = subscription.changed().await;
+        // Terminal `(rev, None)` stays immediately ready on `changed()`; emit one wake and exit.
+        let released = subscription.snapshot_read().1.is_none();
+        if wake_tx.send(cwd.clone()).is_err() || released {
+            break;
+        }
+    }
+}
+
+/// Pure per-workspace project `mcp.servers` admission from one sampled `SourcedConfigRead`.
+/// Reads ONLY `layer_snapshot(ProjectShared/ProjectLocal)`, checks standalone `.mcp` grants
+/// and trust generation, omits global literal `ws-` IDs, and lets `ProjectLocal` override
+/// `ProjectShared` on non-global-colliding effective `ws-` keys.
+fn build_workspace_entries(
+    canonical_cwd: &Path,
+    revision: u64,
+    read: &SourcedConfigRead,
+    gate: Option<&dyn WorkspaceTrustGate>,
+    global_config: &McpConfig,
+    context: &ConfigResolutionContext,
+) -> BTreeMap<String, WorkspaceServerEntry> {
+    let mut out = BTreeMap::new();
+    if read.is_global_fallback() {
+        return out;
+    }
+    let Some(gate) = gate else {
+        return out;
+    };
+    let trust = gate.snapshot(canonical_cwd);
+    if read.trust_generation() != Some(trust.generation) {
+        return out;
+    }
+
+    for layer in [ConfigSourceLayer::ProjectShared, ConfigSourceLayer::ProjectLocal] {
+        let permission = match layer {
+            ConfigSourceLayer::ProjectShared => PERMISSION_CONFIG_SHARED_MCP,
+            ConfigSourceLayer::ProjectLocal => PERMISSION_CONFIG_LOCAL_MCP,
+            ConfigSourceLayer::Global => continue,
+        };
+        if !trust.is_granted(permission) {
+            continue;
+        }
+        let Some(layer_snapshot) = read.layer_snapshot(layer) else {
+            continue;
+        };
+        let pin = WorkspaceToolPin {
+            canonical_cwd: canonical_cwd.to_path_buf(),
+            layer,
+            pinned_revision: revision,
+            pinned_layer: Arc::clone(&layer_snapshot),
+            pinned_trust_generation: trust.generation,
+        };
+        for (server_id, config) in
+            parse_project_servers(layer_snapshot.document(), context, global_config, canonical_cwd)
+        {
+            if global_config.servers.contains_key(&server_id) {
+                continue;
+            }
+            let Some(local_id) = server_id.as_str().strip_prefix("ws-") else {
+                continue;
+            };
+            let identity_digest = project_identity_digest(canonical_cwd, &server_id, &config);
+            out.insert(
+                server_id.as_str().to_string(),
+                WorkspaceServerEntry {
+                    local_id: local_id.to_string(),
+                    config,
+                    identity_digest,
+                    pin: pin.clone(),
+                },
+            );
+        }
+    }
+    out
+}
+
+fn apply_cursor_snapshot(
+    shared: &McpShared,
+    scope: &Scope,
+    cwd: &Path,
+    cursor: &Arc<Mutex<WorkspaceProjectionSubscription>>,
+    context: &ConfigResolutionContext,
+) {
+    let (revision, read_opt) = {
+        let subscription = lock(cursor);
+        subscription.snapshot_read()
+    };
+    let gate = scope.service::<dyn WorkspaceTrustGate>();
+    let (_, global_config) = shared.config_snapshot();
+    let entries = match read_opt {
+        Some(read) => build_workspace_entries(
+            cwd,
+            revision,
+            &read,
+            gate.as_deref(),
+            &global_config,
+            context,
+        ),
+        None => BTreeMap::new(),
+    };
+    shared.apply_workspace_servers(cwd, entries);
+}
+
+async fn sync_membership(
+    shared: &Arc<McpShared>,
+    scope: &Scope,
+    runtime: &WorkspaceRuntime,
+    context: &ConfigResolutionContext,
+    wake_tx: &mpsc::UnboundedSender<PathBuf>,
+    retry_dormant: bool,
+) {
+    if let Some(controller) = scope.service::<dyn SessionController>() {
+        if let Ok(metas) = controller.list_active_sessions().await {
+            let mut inner = lock(&runtime.inner);
+            inner.sessions = metas
+                .into_iter()
+                .map(|meta| (meta.session_id, meta.directory))
+                .collect();
+        }
+    }
+
+    let (removed, additions): (Vec<(PathBuf, TrackedCwd)>, Vec<PathBuf>) = {
+        let mut inner = lock(&runtime.inner);
+        while inner.join_set.try_join_next().is_some() {}
+        let desired = desired_cwds(&inner.sessions);
+        if retry_dormant {
+            inner.dormant.retain(|cwd| !desired.contains(cwd));
+        }
+        let removed_cwds: Vec<PathBuf> = inner
+            .leases
+            .keys()
+            .filter(|cwd| !desired.contains(*cwd))
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(removed_cwds.len());
+        for cwd in removed_cwds {
+            if let Some(tracked) = inner.leases.remove(&cwd) {
+                removed.push((cwd, tracked));
+            }
+        }
+        let additions: Vec<PathBuf> = desired
+            .into_iter()
+            .filter(|cwd| !inner.leases.contains_key(cwd) && !inner.dormant.contains(cwd))
+            .collect();
+        (removed, additions)
+    };
+
+    for (cwd, tracked) in removed {
+        tracked.abort.abort();
+        shared.remove_workspace_cursor(&cwd);
+        shared.release_workspace_servers(&cwd);
+        drop(tracked.lease);
+    }
+
+    let reader = scope.service::<dyn SourcedConfigReader>();
+    for cwd in additions {
+        if shared.is_stop_ingress()
+            || shared.observers_sealed()
+            || scope.cancellation().is_cancelled()
+        {
+            return;
+        }
+        let Some(reader) = reader.as_ref() else {
+            break;
+        };
+        let Some(lease) = reader.acquire_workspace(&cwd).await else {
+            continue;
+        };
+        // Separate wait cursor vs shared snapshot cursor: admission `snapshot_read()` calls
+        // must never advance the wait cursor's `last_observed` and swallow a level-triggered
+        // `changed()` wake. Fallback `lease.subscribe()` covers `subscribe_workspace == None`.
+        let wait_sub = lease.subscribe();
+        let state_sub = Arc::new(Mutex::new(
+            reader
+                .subscribe_workspace(&cwd)
+                .unwrap_or_else(|| lease.subscribe()),
+        ));
+
+        let keep = {
+            let mut inner = lock(&runtime.inner);
+            let still_wanted = !shared.is_stop_ingress()
+                && !shared.observers_sealed()
+                && !scope.cancellation().is_cancelled()
+                && desired_cwds(&inner.sessions).contains(&cwd)
+                && !inner.leases.contains_key(&cwd);
+            if still_wanted {
+                let abort = inner.join_set.spawn(wait_cursor(
+                    cwd.clone(),
+                    wait_sub,
+                    wake_tx.clone(),
+                ));
+                inner.leases.insert(
+                    cwd.clone(),
+                    TrackedCwd {
+                        lease,
+                        abort,
+                        cursor: Arc::clone(&state_sub),
+                    },
+                );
+            }
+            still_wanted
+        };
+        if keep {
+            shared.register_workspace_cursor(&cwd, Arc::clone(&state_sub));
+            // Immediate catch-up from atomic snapshot_read() — never relies on an edge hint.
+            apply_cursor_snapshot(shared, scope, &cwd, &state_sub, context);
+        }
+    }
+}
+
+fn handle_cursor_wake(
+    shared: &Arc<McpShared>,
+    scope: &Scope,
+    runtime: &WorkspaceRuntime,
+    cwd: &Path,
+    context: &ConfigResolutionContext,
+) {
+    let cursor = {
+        let inner = lock(&runtime.inner);
+        inner.leases.get(cwd).map(|tracked| Arc::clone(&tracked.cursor))
+    };
+    let Some(cursor) = cursor else {
+        return;
+    };
+    let has_read = { lock(&cursor).snapshot_read().1.is_some() };
+    if !has_read {
+        // Released/removed projection (`(rev, None)`): fence/unpublish ONLY this workspace's
+        // project instances, drop our lease, and stay dormant until an external hint so the
+        // terminal immediately-ready `changed()` never spins us.
+        let removed = {
+            let mut inner = lock(&runtime.inner);
+            if desired_cwds(&inner.sessions).contains(cwd) {
+                inner.dormant.insert(cwd.to_path_buf());
+            }
+            inner.leases.remove(cwd)
+        };
+        if let Some(tracked) = removed {
+            tracked.abort.abort();
+        }
+        shared.remove_workspace_cursor(cwd);
+        shared.release_workspace_servers(cwd);
+        return;
+    }
+    apply_cursor_snapshot(shared, scope, cwd, &cursor, context);
+}
+
+fn reconcile_all_cursors(
+    shared: &Arc<McpShared>,
+    scope: &Scope,
+    runtime: &WorkspaceRuntime,
+    context: &ConfigResolutionContext,
+) {
+    let cursors: Vec<(PathBuf, Arc<Mutex<WorkspaceProjectionSubscription>>)> = {
+        let inner = lock(&runtime.inner);
+        inner
+            .leases
+            .iter()
+            .map(|(cwd, tracked)| (cwd.clone(), Arc::clone(&tracked.cursor)))
+            .collect()
+    };
+    for (cwd, cursor) in cursors {
+        apply_cursor_snapshot(shared, scope, &cwd, &cursor, context);
+    }
+}
+
+pub(crate) async fn run_supervised(
+    shared: Arc<McpShared>,
+    context: ConfigResolutionContext,
+    scope: Scope,
+    runtime: Arc<WorkspaceRuntime>,
+) -> CoreResult<()> {
+    let bus = scope.event_bus();
+    let mut reload_rx = bus.subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+    let mut trust_rx = bus.subscribe(&trust_topics::WORKSPACE_TRUST_CHANGED, ScopeFilter::All)?;
+    let mut created_rx = bus.subscribe(&protocol_topics::SESSION_CREATED, ScopeFilter::All)?;
+    let mut closed_rx = bus.subscribe(&protocol_topics::SESSION_CLOSED, ScopeFilter::All)?;
+    let mut meta_rx = bus.subscribe(&protocol_topics::SESSION_METADATA_UPDATED, ScopeFilter::All)?;
+    let mut stop_rx = runtime.stop_tx.subscribe();
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<PathBuf>();
+
+    let outcome: CoreResult<()> = async {
+        sync_membership(&shared, &scope, &runtime, &context, &wake_tx, true).await;
+
+        loop {
+            if *stop_rx.borrow_and_update()
+                || shared.is_stop_ingress()
+                || shared.observers_sealed()
+            {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = scope.cancellation().cancelled() => return Ok(()),
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow_and_update() {
+                        return Ok(());
+                    }
+                }
+                event = reload_rx.recv() => {
+                    if event.is_none() {
+                        return Ok(());
+                    }
+                    // Reload hints also retry `subscribe_workspace`/acquire and re-admit global
+                    // literal `ws-` additions; subscription `changed()` remains authoritative.
+                    sync_membership(&shared, &scope, &runtime, &context, &wake_tx, true).await;
+                    reconcile_all_cursors(&shared, &scope, &runtime, &context);
+                    shared.wake_reconcile();
+                }
+                event = trust_rx.recv() => {
+                    if event.is_none() {
+                        return Ok(());
+                    }
+                    // Trust hint is non-authoritative: handling it before Loader publishes
+                    // fails closed on grant/generation checks; post-publication `changed()`
+                    // or next hint catches up to the rebuilt revision.
+                    sync_membership(&shared, &scope, &runtime, &context, &wake_tx, true).await;
+                    reconcile_all_cursors(&shared, &scope, &runtime, &context);
+                    shared.wake_reconcile();
+                }
+                event = created_rx.recv() => {
+                    let Some(event) = event else { return Ok(()); };
+                    record_session(
+                        &runtime,
+                        event.payload.meta.session_id.clone(),
+                        event.payload.meta.directory.clone(),
+                    );
+                    sync_membership(&shared, &scope, &runtime, &context, &wake_tx, false).await;
+                }
+                event = closed_rx.recv() => {
+                    let Some(event) = event else { return Ok(()); };
+                    remove_session(&runtime, &event.payload.session_id);
+                    sync_membership(&shared, &scope, &runtime, &context, &wake_tx, false).await;
+                }
+                event = meta_rx.recv() => {
+                    let Some(event) = event else { return Ok(()); };
+                    record_session(
+                        &runtime,
+                        event.payload.meta.session_id.clone(),
+                        event.payload.meta.directory.clone(),
+                    );
+                    sync_membership(&shared, &scope, &runtime, &context, &wake_tx, false).await;
+                }
+                cwd = wake_rx.recv() => {
+                    let Some(cwd) = cwd else { return Ok(()); };
+                    handle_cursor_wake(&shared, &scope, &runtime, &cwd, &context);
+                    // Wake workers to re-check enable/pin on every projection publication even
+                    // when the effective admitted server map itself is unchanged.
+                    shared.wake_reconcile();
+                }
+            }
+        }
+    }
+    .await;
+
+    runtime.release_all(&shared);
+    shared.release_all_workspace_servers();
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_config_contract::{
+        ConfigScope, Disclosure, SourceFlags, SourcedConfigReadInput,
+    };
+    use rcode_core::{ConfigDocument, ConfigSnapshot};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    fn doc(value: Value) -> ConfigDocument {
+        value.as_object().unwrap().clone()
+    }
+
+    fn layer(entries: Value) -> Arc<ConfigSnapshot> {
+        ConfigSnapshot::detached(doc(json!({ "mcp": { "servers": entries } })), 1, 0)
+    }
+
+    struct StubGate {
+        generation: u64,
+        shared_mcp: bool,
+        local_mcp: bool,
+    }
+
+    impl WorkspaceTrustGate for StubGate {
+        fn snapshot(&self, _w: &Path) -> rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+            let mut permissions = BTreeSet::new();
+            if self.shared_mcp {
+                permissions.insert(PERMISSION_CONFIG_SHARED_MCP.to_string());
+            }
+            if self.local_mcp {
+                permissions.insert(PERMISSION_CONFIG_LOCAL_MCP.to_string());
+            }
+            rcode_workspace_trust_contract::WorkspaceTrustSnapshot {
+                generation: self.generation,
+                permission_version: 1,
+                permissions,
+                revocation_generations: BTreeMap::new(),
+                revocations_known: true,
+            }
+        }
+
+        fn load<'a>(
+            &'a self,
+            w: &'a Path,
+        ) -> rcode_workspace_trust_contract::WorkspaceTrustFuture<'a, rcode_workspace_trust_contract::WorkspaceTrustSnapshot>
+        {
+            Box::pin(async move { Ok(self.snapshot(w)) })
+        }
+    }
+
+    fn sourced_read(
+        cwd: &Path,
+        shared_layer: Option<Arc<ConfigSnapshot>>,
+        local_layer: Option<Arc<ConfigSnapshot>>,
+        trust_gen: u64,
+        fallback: bool,
+    ) -> Arc<SourcedConfigRead> {
+        let base = shared_layer.clone().or_else(|| local_layer.clone()).unwrap();
+        Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+            scope: ConfigScope::Workspace { canonical_cwd: cwd.to_path_buf() },
+            snapshot: base,
+            global_layer: None,
+            project_shared: shared_layer,
+            project_local: local_layer,
+            aggregate_source: Disclosure::Known(SourceFlags::default()),
+            field_sources: Vec::new(),
+            trust_generation: Some(trust_gen),
+            global_fallback: fallback,
+        }))
+    }
+
+    fn entries_map(
+        cwd: &Path,
+        rev: u64,
+        read: &SourcedConfigRead,
+        gate: &dyn WorkspaceTrustGate,
+        global: &McpConfig,
+    ) -> BTreeMap<String, WorkspaceServerEntry> {
+        build_workspace_entries(cwd, rev, read, Some(gate), global, &ConfigResolutionContext::new(None))
+    }
+
+    #[test]
+    fn w08_project_layers_standalone_grants_local_precedence_and_global_priority() {
+        let cwd = PathBuf::from("/tmp/w08-ws-a");
+        let shared = layer(json!({
+            "foo": {"transport": "stdio", "command": "shared-bin"},
+            "only_shared": {"transport": "stdio", "command": "os-bin"},
+            "g": {"transport": "stdio", "command": "proj-g"}
+        }));
+        let local = layer(json!({
+            "foo": {"transport": "stdio", "command": "local-bin", "cwd": "sub/dir"},
+            "g": {"transport": "stdio", "command": "proj-local-g"}
+        }));
+        let global = crate::config::parse_mcp_config(
+            &doc(json!({"mcp": {"servers": {"ws-g": {"transport": "stdio", "command": "global-ws-g"}}}})),
+            &ConfigResolutionContext::new(None),
+            None,
+        )
+        .unwrap();
+        let read = sourced_read(&cwd, Some(shared), Some(local), 7, false);
+
+        // Both grants: Local overrides Shared for ws-foo; global literal ws-g wins; cwd bound.
+        let both = StubGate { generation: 7, shared_mcp: true, local_mcp: true };
+        let entries = entries_map(&cwd, 3, &read, &both, &global);
+        assert!(entries.contains_key("ws-foo"));
+        assert!(entries.contains_key("ws-only_shared"));
+        assert!(!entries.contains_key("ws-g"), "global literal ws-g must shadow project ws-g");
+        match &entries["ws-foo"].config.transport {
+            crate::config::McpServerTransport::Stdio { command, cwd: entry_cwd, .. } => {
+                assert_eq!(command, "local-bin");
+                assert_eq!(entry_cwd.as_deref(), Some(Path::new("/tmp/w08-ws-a/sub/dir")));
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+        match &entries["ws-only_shared"].config.transport {
+            crate::config::McpServerTransport::Stdio { cwd: entry_cwd, .. } => {
+                assert_eq!(entry_cwd.as_deref(), Some(Path::new("/tmp/w08-ws-a")));
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+
+        // Only local .mcp grant: shared-only server contributes zero even though layer_snapshot has it.
+        let local_only = StubGate { generation: 7, shared_mcp: false, local_mcp: true };
+        let entries_local = entries_map(&cwd, 3, &read, &local_only, &global);
+        assert!(entries_local.contains_key("ws-foo"));
+        assert!(!entries_local.contains_key("ws-only_shared"));
+    }
+
+    #[test]
+    fn w08_lost_hint_fallback_and_revocation_fail_closed() {
+        let cwd = PathBuf::from("/tmp/w08-ws-b");
+        let shared = layer(json!({"srv": {"transport": "stdio", "command": "srv"}}));
+        let global = McpConfig::default();
+        let gate = StubGate { generation: 11, shared_mcp: true, local_mcp: false };
+
+        let fallback = sourced_read(&cwd, Some(shared.clone()), None, 11, true);
+        assert!(
+            entries_map(&cwd, 5, &fallback, &gate, &global).is_empty(),
+            "global fallback read must contribute zero even with layer snapshot and grant"
+        );
+
+        // Trust generation bumped in gate (or read) with all hints dropped -> empty map.
+        let stale_read = sourced_read(&cwd, Some(shared.clone()), None, 11, false);
+        let bumped_gate = StubGate { generation: 12, shared_mcp: true, local_mcp: false };
+        assert!(entries_map(&cwd, 5, &stale_read, &bumped_gate, &global).is_empty());
+        let wrong_trust_read = sourced_read(&cwd, Some(shared), None, 10, false);
+        assert!(entries_map(&cwd, 5, &wrong_trust_read, &gate, &global).is_empty());
+    }
+
+    #[test]
+    fn w08_desired_cwds_refcounts_live_session_directories() {
+        let cwd_a = PathBuf::from("/tmp/a");
+        let s1 = SessionId::new("s1");
+        let s2 = SessionId::new("s2");
+        let s3 = SessionId::new("s3");
+        let mut sessions = HashMap::new();
+        sessions.insert(s1.clone(), Some(cwd_a.clone()));
+        sessions.insert(s2.clone(), Some(cwd_a.clone()));
+        sessions.insert(s3, None);
+        assert_eq!(desired_cwds(&sessions).len(), 1);
+        sessions.remove(&s1);
+        assert_eq!(desired_cwds(&sessions).into_iter().next(), Some(cwd_a));
+        sessions.remove(&s2);
+        assert!(desired_cwds(&sessions).is_empty());
+    }
+}

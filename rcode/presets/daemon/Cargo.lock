@@ -2294,6 +2294,7 @@ dependencies = [
  "rcode-protocol",
  "rcode-system-prompt-contract",
  "rcode-vault-contract",
+ "rcode-workspace-trust-contract",
  "reqwest",
  "secrecy",
  "serde",

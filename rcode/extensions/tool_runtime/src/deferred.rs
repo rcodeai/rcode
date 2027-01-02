@@ -22,7 +22,7 @@ static NEXT_ROUTE_BINDING_STAMP: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn policy_mode(scope: &Scope, name: &str) -> DeferredToolMode {
     scope
         .service::<dyn DeferredToolPresentationPolicy>()
-        .map_or(DeferredToolMode::Auto, |policy| policy.tool_mode(name))
+        .map_or(DeferredToolMode::Auto, |policy| policy.tool_mode_for_scope(scope, name))
 }
 
 fn canonical_value(value: &Value) -> Value {

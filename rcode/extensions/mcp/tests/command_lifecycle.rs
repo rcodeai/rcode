@@ -93,4 +93,11 @@ async fn command_grammar_is_strict_and_classifies_as_action() {
         .expect("unknown id receipt");
     assert!(output.is_error);
     assert!(output.content.contains("not confirmed"));
+
+    // W08: a ws- project id without a live session selector fails cleanly and interpolates only <id>.
+    let project = run_command(&scope, "/mcp enable ws-missing_srv")
+        .await
+        .expect("project id without session receipt");
+    assert!(project.is_error);
+    assert!(project.content.contains("ws-missing_srv"));
 }

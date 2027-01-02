@@ -1298,4 +1298,65 @@ mod tests {
         .await;
         assert_eq!(result.err(), Some(TransportError::VaultUnavailable));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w08_http_wire_sends_raw_tool_name_in_params_and_mcp_name() {
+        let (url, recorded) = spawn_mock_http().await;
+        let conn = McpConnection::connect(
+            TransportConfig::Http(HttpConfig {
+                url,
+                headers: BTreeMap::new(),
+                auth: None,
+                timeout_ms: 4_000,
+            }),
+            Revision::R2026,
+            3,
+            9,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("2026 connect");
+
+        for (alias, raw) in [("ws-raw-echo", "raw-echo"), ("ws-naive", "naïve raw")] {
+            let permit = conn
+                .acquire_send_permit(&CancellationToken::new())
+                .await
+                .expect("send permit");
+            conn.call_tool_with_permit(
+                permit,
+                raw,
+                json!({"text": alias}),
+                CancellationToken::new(),
+                || Ok(()),
+            )
+            .await
+            .expect("tools/call ok");
+        }
+        conn.close().await;
+
+        let recs = lock_std(&recorded);
+        let calls: Vec<_> = recs
+            .iter()
+            .filter(|r| r.body.get("method").and_then(Value::as_str) == Some("tools/call"))
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].body.pointer("/params/name").and_then(Value::as_str), Some("raw-echo"));
+        assert_eq!(calls[0].headers.get("mcp-name").map(String::as_str), Some("raw-echo"));
+        assert_eq!(
+            calls[1].body.pointer("/params/name").and_then(Value::as_str),
+            Some("naïve raw")
+        );
+        assert_eq!(
+            calls[1].headers.get("mcp-name").map(String::as_str),
+            Some(encode_header_value("naïve raw").as_str())
+        );
+        for call in &calls {
+            assert!(!call
+                .body
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.starts_with("ws-")));
+        }
+    }
 }

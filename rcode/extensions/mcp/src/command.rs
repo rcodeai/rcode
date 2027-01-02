@@ -2,18 +2,37 @@
 
 use crate::config::McpServerId;
 use crate::server::McpSupervisor;
-use crate::state::{enable_namespace, enable_value, classify_record, DataStoreRecordState, McpShared};
+use crate::state::{
+    classify_record, enable_namespace, enable_value, live_session_cwd, DataStoreRecordState,
+    McpCommandTarget, McpShared,
+};
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative, CommandContext,
-    CommandGrammar, CommandInvocation, CommandKind, CommandOutput, CommandSpec, DataExpectation,
-    DataMutationOutcome, DataScope, DataStore, OperationContext, SharedCommand,
+    keys, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
+    CommandCandidateSource, CommandContext, CommandGrammar, CommandInputSource, CommandInvocation,
+    CommandKind, CommandOutput, CommandSpec, DataExpectation, DataMutationOutcome, DataScope,
+    DataStore, OperationContext, SegmentedCandidate, SessionController, SessionMeta, SharedCommand,
 };
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 const COMMAND_NAME: &str = "/mcp";
+const SERVER_CANDIDATE_KEY: &str = "mcp.servers";
+
+/// Completion runs synchronously without `CommandContext`; only a session-bound scope with a
+/// verified live session of the same exact directory may contribute project `ws-` candidates.
+fn completion_session_cwd(scope: &Scope) -> Option<PathBuf> {
+    let meta: SessionMeta = scope.get_inherited(&keys::SESSION_META).ok().flatten()?;
+    let controller = scope.service::<dyn SessionController>()?;
+    let paths = controller.live_status_paths(&meta.session_id)?;
+    if paths.directory != meta.directory {
+        return None;
+    }
+    paths.directory
+}
 
 fn output(content: impl Into<String>, is_error: bool) -> CommandOutput {
     CommandOutput {
@@ -41,7 +60,9 @@ fn token_arg(name: &str) -> CommandArgSpec {
         syntax_label: None,
         kind: CommandArgKind::Token,
         cardinality: CommandArgCardinality::Required,
-        candidate_source: None,
+        candidate_source: Some(CommandCandidateSource::Context {
+            key: SERVER_CANDIDATE_KEY.to_string(),
+        }),
         raw_syntax: None,
     }
 }
@@ -86,8 +107,18 @@ impl McpCommand {
         Self { spec: spec(), shared, supervisor }
     }
 
-    fn command_timeout_ms(&self, server_id: &str) -> u64 {
-        self.shared.server_timeout_ms(server_id).unwrap_or(120_000).max(50)
+    fn command_timeout_ms(&self, target: &McpCommandTarget) -> u64 {
+        let configured = self.shared.command_timeout_ms(target);
+        if configured == 0 { 120_000 } else { configured.max(50) }
+    }
+}
+
+fn candidate(id: &str) -> SegmentedCandidate {
+    SegmentedCandidate {
+        value: id.to_string(),
+        boundaries: Vec::new(),
+        label: id.to_string(),
+        description: "MCP server".to_string(),
     }
 }
 
@@ -160,11 +191,33 @@ impl SharedCommand for McpCommand {
         CommandKind::Action
     }
 
+    fn completion_sources(&self, scope: &Scope) -> Vec<CommandInputSource> {
+        let mut ids: BTreeSet<String> = self
+            .shared
+            .config_snapshot()
+            .1
+            .servers
+            .keys()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        if let Some(cwd) = completion_session_cwd(scope) {
+            for id in self.shared.workspace_command_server_ids(&cwd) {
+                ids.insert(id);
+            }
+        }
+        let candidates = ids.into_iter().map(|id| candidate(&id)).collect();
+        vec![CommandInputSource {
+            key: SERVER_CANDIDATE_KEY,
+            candidates,
+            list_separator: None,
+        }]
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
         _operation: Option<OperationContext>,
-        _ctx: &CommandContext,
+        ctx: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
         if self.shared.command_sealed() {
@@ -194,44 +247,63 @@ impl SharedCommand for McpCommand {
                         true,
                     ));
                 }
-                let exists = self
-                    .shared
-                    .server_identity_digest(id_str)
-                    .is_some_and(|_| self.shared.server_config(id_str).is_some());
-                if !exists {
+                // Global literal IDs (including literal `ws-...` globals) always win first.
+                let target = if let Some(global) = self.shared.command_global_target(id_str) {
+                    global
+                } else if id_str.starts_with("ws-") {
+                    let Some(cwd) = live_session_cwd(scope, ctx.session_id.as_ref()).await else {
+                        return Ok(output(
+                            format!("MCP server {id_str} enable is not confirmed: session does not select a live workspace and no write was made."),
+                            true,
+                        ));
+                    };
+                    let Some(project) = self.shared.command_workspace_target(&cwd, id_str) else {
+                        return Ok(output(format!("Unknown MCP server {id_str}; enable is not confirmed and no write was made."), true));
+                    };
+                    project
+                } else {
                     return Ok(output(format!("Unknown MCP server {id_str}; enable is not confirmed and no write was made."), true));
-                }
-                let Some(digest) = self.shared.server_identity_digest(id_str) else {
+                };
+                let Some(digest) = self.shared.command_identity_digest(&target) else {
                     return Ok(output(format!("MCP server {id_str} enable is not confirmed: server configuration is unavailable."), true));
                 };
+                if !self.shared.command_enable_allowed(&target) {
+                    return Ok(output(format!("Unknown MCP server {id_str}; enable is not confirmed and no write was made."), true));
+                }
                 let Some(store) = scope.service::<dyn DataStore>() else {
                     return Ok(output(format!("MCP server {id_str} enable is not confirmed: DataStore is unavailable."), true));
                 };
                 if store.data_root().is_err() {
                     return Ok(output(format!("MCP server {id_str} enable is not confirmed: DataStore is not active."), true));
                 }
-                let timeout_ms = self.command_timeout_ms(id_str);
-                let epoch = self.shared.server_fence_epoch(id_str);
-                let sequence = self.shared.server_operation_sequence(id_str);
+                let timeout_ms = self.command_timeout_ms(&target);
+                let epoch = self.shared.command_fence_epoch(&target);
+                let sequence = self.shared.command_operation_sequence(&target);
                 let shared = std::sync::Arc::clone(&self.shared);
                 let digest_for_task = digest.clone();
-                let id_for_task = id_str.to_string();
+                let target_for_task = target;
                 let (verdict, memory_applied) = tokio::time::timeout(
                     Duration::from_millis(timeout_ms),
                     async move {
                         let _operation = sequence.lock().await;
                         if shared.is_stop_ingress()
-                            || shared.server_fence_epoch(&id_for_task) != epoch
-                            || shared.server_identity_digest(&id_for_task).as_deref()
+                            || shared.command_fence_epoch(&target_for_task) != epoch
+                            || !shared.command_enable_allowed(&target_for_task)
+                            || shared.command_identity_digest(&target_for_task).as_deref()
                                 != Some(digest_for_task.as_str())
                         {
                             return (EnableVerdict::Superseded, false);
                         }
-                        let verdict = enable_cas(store.as_ref(), &id_for_task, &digest_for_task).await;
+                        let verdict = enable_cas(
+                            store.as_ref(),
+                            &target_for_task.data_key,
+                            &digest_for_task,
+                        )
+                        .await;
                         if matches!(verdict, EnableVerdict::Confirmed) {
                             // Confirm inside the same per-server sequence as the DataStore CAS.
-                            let applied = shared.confirm_local_enable_if_current(
-                                &id_for_task,
+                            let applied = shared.confirm_command_enable_digest_if_current(
+                                &target_for_task,
                                 &digest_for_task,
                                 epoch,
                             );
@@ -271,17 +343,47 @@ impl SharedCommand for McpCommand {
                 }
             }
             Some("disable") => {
+                let target = if let Some(global) = self.shared.command_global_target(id_str) {
+                    global
+                } else if id_str.starts_with("ws-") {
+                    // Project targeting is impossible without a currently live session selector.
+                    let Some(cwd) = live_session_cwd(scope, ctx.session_id.as_ref()).await else {
+                        return Ok(output(
+                            format!("MCP server {id_str} disable failed: session does not select a live workspace; nothing was fenced or removed."),
+                            true,
+                        ));
+                    };
+                    match self.shared.command_workspace_disable_target(&cwd, id_str) {
+                        Some(project) => project,
+                        None => {
+                            return Ok(output(
+                                format!("MCP server {id_str} is not a valid project server id; nothing was fenced or removed."),
+                                true,
+                            ));
+                        }
+                    }
+                } else {
+                    McpCommandTarget {
+                        data_key: id_str.to_string(),
+                        server_id: id_str.to_string(),
+                        canonical_cwd: None,
+                    }
+                };
                 // Local fence, cancel, and unpublish happen synchronously FIRST before DataStore remove.
-                self.supervisor.local_disable_first(id_str);
+                if let Some(cwd) = target.canonical_cwd.as_deref() {
+                    self.supervisor.local_disable_workspace_first(cwd, &target.server_id);
+                } else {
+                    self.supervisor.local_disable_first(&target.server_id);
+                }
                 let Some(store) = scope.service::<dyn DataStore>() else {
                     return Ok(output(
                         format!("MCP server {id_str} is locally off, but persistent disable is not confirmed because DataStore is unavailable; restart may re-enable."),
                         true,
                     ));
                 };
-                let timeout_ms = self.command_timeout_ms(id_str);
-                let sequence = self.shared.server_operation_sequence(id_str);
-                let key = id_str.to_string();
+                let timeout_ms = self.command_timeout_ms(&target);
+                let sequence = self.shared.command_operation_sequence(&target);
+                let key = target.data_key.clone();
                 let removed = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
                     let _operation = sequence.lock().await;
                     disable_remove(store.as_ref(), &key).await
@@ -308,15 +410,27 @@ mod tests {
     use super::*;
     use crate::config::{parse_mcp_config, McpConfig};
     use crate::discovery::Discovery;
-    use crate::state::enable_value;
-    use rcode_core::{ConfigDocument, ConfigResolutionContext};
-    use rcode_protocol::{
-        CommandArgument, CommandByteSpan, DataApplied, DataCommit, DataEntry, DataNamespace,
-        DeferredToolSet, SessionDataAccess, SessionDataCapability, SessionId, ToolRegistry,
+    use crate::state::{enable_value, project_enable_key};
+    use rcode_core::{ConfigDocument, ConfigResolutionContext, ConfigSnapshot};
+    use rcode_config_contract::{
+        ConfigScope, ConfigSourceLayer, Disclosure, SourcedConfigRead, SourcedConfigReadInput,
+        WorkspaceProjectionSource, WorkspaceProjectionSubscription, WorkspaceRevisionFuture,
     };
-    use std::collections::HashMap;
+    use rcode_workspace_trust_contract::{
+        WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustSnapshot,
+        PERMISSION_CONFIG_SHARED_MCP,
+    };
+    use rcode_protocol::{
+        complete_input_with_segments, CommandArgument, CommandByteSpan, CommandCompletionContext,
+        DataApplied, DataCommit, DataEntry, DataNamespace, DeferredToolSet, ImageInput,
+        OperationResult, SessionCloseOutcome, SessionController, SessionCreateResult, SessionDataAccess,
+        SessionDataCapability, SessionDeleteOutcome, SessionId, SessionMeta, SessionModelPatch,
+        StatusPaths, StoreModelPatchOutcome, ToolRegistry, TurnAdmissionObserver, TurnCancelOutcome,
+        TurnId, TurnSubmitResult,
+    };
+    use std::collections::{BTreeMap, HashMap};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -449,11 +563,136 @@ mod tests {
         }
     }
 
+    struct TestSessions {
+        live: std::sync::Mutex<Vec<SessionMeta>>,
+        scope_id: rcode_core::ScopeId,
+    }
+
+    fn unsupported() -> CoreError {
+        out_err()
+    }
+
+    #[async_trait]
+    impl SessionController for TestSessions {
+        async fn create_session(
+            &self,
+            _operation: OperationContext,
+            _title: Option<String>,
+            _tags: Vec<String>,
+            _metadata: BTreeMap<String, String>,
+            _directory: Option<PathBuf>,
+            _role: Option<String>,
+        ) -> CoreResult<OperationResult<SessionCreateResult>> {
+            Err(unsupported())
+        }
+
+        async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+            Ok(self.live.lock().unwrap().clone())
+        }
+
+        async fn attach_session(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<OperationResult<SessionMeta>> {
+            Err(unsupported())
+        }
+
+        async fn close_session(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _reason: String,
+        ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+            Err(unsupported())
+        }
+
+        async fn delete_session_confirmed(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+            Err(unsupported())
+        }
+
+        async fn update_session_metadata(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _metadata: BTreeMap<String, Option<String>>,
+        ) -> CoreResult<OperationResult<SessionMeta>> {
+            Err(unsupported())
+        }
+
+        async fn patch_session_model(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _patch: SessionModelPatch,
+        ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+            Err(unsupported())
+        }
+
+        async fn cancel_turn(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _turn_id: Option<&TurnId>,
+        ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+            Err(unsupported())
+        }
+
+        async fn submit_turn_and_wait(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _turn_id: TurnId,
+            _input: String,
+            _images: Vec<ImageInput>,
+            _source_frontend: String,
+            _admission: Option<std::sync::Arc<dyn TurnAdmissionObserver>>,
+        ) -> CoreResult<OperationResult<TurnSubmitResult>> {
+            Err(unsupported())
+        }
+
+        fn live_status_paths(&self, id: &SessionId) -> Option<StatusPaths> {
+            let live = self.live.lock().unwrap();
+            let meta = live.iter().find(|meta| &meta.session_id == id)?;
+            Some(StatusPaths {
+                scope_id: self.scope_id,
+                directory: meta.directory.clone(),
+                workspace_root: None,
+                base_directory: None,
+            })
+        }
+    }
+
+    impl TestSessions {
+        fn with_scope_id(scope_id: rcode_core::ScopeId) -> Self {
+            Self { live: std::sync::Mutex::new(Vec::new()), scope_id }
+        }
+
+        fn add(&self, id: &str, directory: Option<PathBuf>) -> SessionMeta {
+            let meta = SessionMeta {
+                session_id: SessionId::new(id),
+                title: None,
+                directory,
+                created_at_ms: 1,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: Map::new(),
+            };
+            self.live.lock().unwrap().push(meta.clone());
+            meta
+        }
+    }
+
     struct Harness {
         scope: Scope,
         shared: std::sync::Arc<McpShared>,
         command: std::sync::Arc<McpCommand>,
         store: std::sync::Arc<MockStore>,
+        sessions: std::sync::Arc<TestSessions>,
     }
 
     fn harness() -> Harness {
@@ -472,6 +711,10 @@ mod tests {
         scope
             .register_service::<dyn DataStore>(store.clone())
             .unwrap();
+        let sessions = std::sync::Arc::new(TestSessions::with_scope_id(scope.id()));
+        scope
+            .register_service::<dyn SessionController>(sessions.clone())
+            .unwrap();
         let shared = std::sync::Arc::new(McpShared::new(config, 1));
         let discovery = Discovery::new(
             std::sync::Arc::clone(&shared),
@@ -481,7 +724,7 @@ mod tests {
         );
         let supervisor = crate::server::McpSupervisor::new(std::sync::Arc::clone(&shared), discovery);
         let command = std::sync::Arc::new(McpCommand::new(std::sync::Arc::clone(&shared), supervisor));
-        Harness { scope, shared, command, store }
+        Harness { scope, shared, command, store, sessions }
     }
 
     fn invocation(action: &str, id: &str) -> CommandInvocation {
@@ -698,5 +941,422 @@ mod tests {
             .execute(&h.scope, None, &ctx, &invocation("disable", "srv"))
             .await;
         assert!(matches!(sealed, Err(CoreError::Cancelled)));
+    }
+
+    fn ctx_for(id: &str) -> CommandContext {
+        CommandContext {
+            session_id: Some(SessionId::new(id)),
+            extra: Map::from_iter([("cwd".to_string(), Value::String("/forged".into()))]),
+        }
+    }
+
+    #[tokio::test]
+    async fn w08_project_target_requires_live_session_and_ignores_extra() {
+        let h = harness();
+        // Absent session_id: ws- project enable/disable are errors with zero DataStore writes.
+        let ctx = CommandContext::default();
+        for action in ["enable", "disable"] {
+            let out = h.command.execute(&h.scope, None, &ctx, &invocation(action, "ws-srv")).await.unwrap();
+            assert!(out.is_error, "{action} without session must fail");
+        }
+        // Non-live session_id (and forged extra fields) never prove workspace membership.
+        let forged = ctx_for("stored-but-closed");
+        for action in ["enable", "disable"] {
+            let out = h.command.execute(&h.scope, None, &forged, &invocation(action, "ws-srv")).await.unwrap();
+            assert!(out.is_error);
+            assert!(!out.content.contains("/forged"));
+        }
+        assert!(h.store.entries.lock().unwrap().is_empty(), "no DataStore keys touched");
+
+        // Even a live session cannot enable an unadmitted/ungranted project server.
+        let cwd_a = PathBuf::from("/tmp/w08-cmd-ws-a");
+        h.sessions.add("live-a", Some(cwd_a.clone()));
+        let out = h.command.execute(&h.scope, None, &ctx_for("live-a"), &invocation("enable", "ws-srv")).await.unwrap();
+        assert!(out.is_error);
+        assert!(h.store.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn w08_project_disable_touches_only_selected_workspace_key() {
+        let h = harness();
+        let cwd_a = PathBuf::from("/tmp/w08-cmd-key-a");
+        let cwd_b = PathBuf::from("/tmp/w08-cmd-key-b");
+        h.sessions.add("live-a", Some(cwd_a.clone()));
+        h.sessions.add("live-b", Some(cwd_b.clone()));
+        let key_a = project_enable_key(&cwd_a, "srv");
+        let key_b = project_enable_key(&cwd_b, "srv");
+        assert_eq!(key_a.len(), 67);
+        assert!(key_a.starts_with("ws."));
+        assert!(McpServerId::parse(&key_a).is_err(), "project key can never be a global id");
+        assert_ne!(key_a, key_b);
+        let global_hex = "a".repeat(64);
+        assert_ne!(&key_a[3..], global_hex.as_str());
+        {
+            let mut entries = h.store.entries.lock().unwrap();
+            entries.insert(key_a.clone(), (enable_value("digest-a"), 1));
+            entries.insert(key_b.clone(), (enable_value("digest-b"), 1));
+            entries.insert(global_hex.clone(), (enable_value("digest-g"), 1));
+        }
+
+        let out = h
+            .command
+            .execute(&h.scope, None, &ctx_for("live-a"), &invocation("disable", "ws-srv"))
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("ws-srv"));
+        assert!(!out.content.contains("/tmp/w08-cmd-key-a"), "receipts never leak cwd");
+        let entries = h.store.entries.lock().unwrap();
+        assert!(!entries.contains_key(&key_a));
+        assert!(entries.contains_key(&key_b), "other workspace key untouched");
+        assert!(entries.contains_key(&global_hex), "global key untouched");
+    }
+
+    #[test]
+    fn w08_completion_sources_expose_globals_and_only_live_bound_session() {
+        let h = harness();
+        let root_sources = h.command.completion_sources(&h.scope);
+        assert_eq!(root_sources.len(), 1);
+        assert_eq!(root_sources[0].key, SERVER_CANDIDATE_KEY);
+        assert!(root_sources[0].candidates.iter().any(|c| c.value == "srv"));
+
+        // Grammar wires contextual source on id; pure completion engine offers global candidates.
+        let sources = &root_sources[0];
+        let completed = complete_input_with_segments(
+            "/mcp enable ",
+            "/mcp enable ".len(),
+            std::slice::from_ref(h.command.spec()),
+            &CommandCompletionContext::default(),
+            SERVER_CANDIDATE_KEY,
+            &sources.candidates,
+            sources.list_separator,
+        )
+        .expect("completion result");
+        assert!(completed.candidates.iter().any(|c| c.insert_text.contains("srv")));
+        for alt in &h.command.spec().grammar.alternatives {
+            let id_spec = alt.arguments.iter().find(|a| a.name == "id").unwrap();
+            assert_eq!(
+                id_spec.candidate_source,
+                Some(CommandCandidateSource::Context { key: SERVER_CANDIDATE_KEY.to_string() })
+            );
+        }
+
+        // Session scope whose session is live in A resolves A; once session closes it stops.
+        let cwd_a = PathBuf::from("/tmp/w08-cmd-comp-a");
+        let meta = h.sessions.add("comp-live", Some(cwd_a.clone()));
+        let session_scope = h.scope.fork();
+        session_scope.set_local(&keys::SESSION_META, meta);
+        assert_eq!(completion_session_cwd(&session_scope), Some(cwd_a));
+        h.sessions.live.lock().unwrap().clear();
+        assert_eq!(completion_session_cwd(&session_scope), None, "closed session is not a live selector");
+        let closed_sources = h.command.completion_sources(&session_scope);
+        assert!(closed_sources[0].candidates.iter().any(|c| c.value == "srv"));
+    }
+
+    #[tokio::test]
+    async fn w08_global_literal_ws_id_wins_without_session_and_leaves_project_key_alone() {
+        let document: ConfigDocument = serde_json::json!({
+            "mcp": {"servers": {"ws-g": {"transport": "stdio", "command": "global-ws-bin"}}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let config = parse_mcp_config(&document, &ConfigResolutionContext::new(None), None).unwrap();
+        let scope = Scope::new_root(document);
+        let store = std::sync::Arc::new(MockStore::new());
+        scope.register_service::<dyn DataStore>(store.clone()).unwrap();
+        let cwd = PathBuf::from("/tmp/w08-global-ws-cwd");
+        let project_key = project_enable_key(&cwd, "g");
+        store.entries.lock().unwrap().insert(project_key.clone(), (enable_value("proj-digest"), 1));
+        let shared = std::sync::Arc::new(McpShared::new(config, 1));
+        let discovery = Discovery::new(
+            std::sync::Arc::clone(&shared),
+            DeferredToolSet::new(),
+            std::sync::Arc::new(ToolRegistry::new()),
+            scope.clone(),
+        );
+        let supervisor = crate::server::McpSupervisor::new(std::sync::Arc::clone(&shared), discovery);
+        let command = McpCommand::new(std::sync::Arc::clone(&shared), supervisor);
+        let ctx = CommandContext::default();
+
+        let enabled = command.execute(&scope, None, &ctx, &invocation("enable", "ws-g")).await.unwrap();
+        assert!(!enabled.is_error, "{}", enabled.content);
+        assert!(shared.is_server_enabled("ws-g"));
+        assert!(store.entries.lock().unwrap().contains_key("ws-g"));
+
+        let disabled = command.execute(&scope, None, &ctx, &invocation("disable", "ws-g")).await.unwrap();
+        assert!(!disabled.is_error, "{}", disabled.content);
+        let entries = store.entries.lock().unwrap();
+        assert!(!entries.contains_key("ws-g"));
+        assert!(entries.contains_key(&project_key), "project key untouched by global ws-g");
+    }
+
+    struct TestProjectionSource {
+        state: std::sync::Mutex<(u64, Option<std::sync::Arc<SourcedConfigRead>>)>,
+    }
+
+    impl WorkspaceProjectionSource for TestProjectionSource {
+        fn read(&self) -> Option<std::sync::Arc<SourcedConfigRead>> {
+            self.state.lock().unwrap().1.clone()
+        }
+
+        fn snapshot_read(&self) -> (u64, Option<std::sync::Arc<SourcedConfigRead>>) {
+            let guard = self.state.lock().unwrap();
+            (guard.0, guard.1.clone())
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.state.lock().unwrap().0
+        }
+
+        fn changed(&self) -> WorkspaceRevisionFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+
+        fn release_lease(&self) {}
+    }
+
+    struct TestGate {
+        generation: AtomicU64,
+        permissions: std::sync::Mutex<BTreeSet<String>>,
+    }
+
+    impl WorkspaceTrustGate for TestGate {
+        fn snapshot(&self, _w: &std::path::Path) -> WorkspaceTrustSnapshot {
+            let generation = self.generation.load(Ordering::SeqCst);
+            WorkspaceTrustSnapshot {
+                generation,
+                permission_version: generation,
+                permissions: self.permissions.lock().unwrap().clone(),
+                revocation_generations: BTreeMap::new(),
+                revocations_known: true,
+            }
+        }
+
+        fn load<'a>(&'a self, w: &'a std::path::Path) -> WorkspaceTrustFuture<'a, WorkspaceTrustSnapshot> {
+            let snap = self.snapshot(w);
+            Box::pin(std::future::ready(Ok(snap)))
+        }
+    }
+
+    struct ProjectSeed {
+        layer: std::sync::Arc<ConfigSnapshot>,
+        source: std::sync::Arc<TestProjectionSource>,
+        gate: std::sync::Arc<TestGate>,
+    }
+
+    fn make_sourced_read(
+        cwd: &std::path::Path,
+        layer: &std::sync::Arc<ConfigSnapshot>,
+        trust_generation: u64,
+        global_fallback: bool,
+    ) -> std::sync::Arc<SourcedConfigRead> {
+        std::sync::Arc::new(SourcedConfigRead::from_input(SourcedConfigReadInput {
+            scope: ConfigScope::Workspace { canonical_cwd: cwd.to_path_buf() },
+            snapshot: std::sync::Arc::clone(layer),
+            global_layer: None,
+            project_shared: Some(std::sync::Arc::clone(layer)),
+            project_local: None,
+            aggregate_source: Disclosure::Withheld,
+            field_sources: Vec::new(),
+            trust_generation: Some(trust_generation),
+            global_fallback,
+        }))
+    }
+
+    fn seed_project(
+        shared: &McpShared,
+        cwd: &std::path::Path,
+        local_id: &str,
+        command: &str,
+    ) -> ProjectSeed {
+        let effective = format!("ws-{local_id}");
+        let server_id = McpServerId::parse(&effective).unwrap();
+        let doc: ConfigDocument = serde_json::from_str(&format!(
+            r#"{{"mcp":{{"servers":{{"{effective}":{{"transport":"stdio","command":"{command}"}}}}}}}}"#
+        ))
+        .unwrap();
+        let cfg = parse_mcp_config(&doc, &ConfigResolutionContext::new(None), None)
+            .unwrap()
+            .servers
+            .into_values()
+            .next()
+            .unwrap();
+        let layer = Scope::new_root(doc).config_store().current();
+        let source = std::sync::Arc::new(TestProjectionSource {
+            state: std::sync::Mutex::new((7, Some(make_sourced_read(cwd, &layer, 1, false)))),
+        });
+        let gate = std::sync::Arc::new(TestGate {
+            generation: AtomicU64::new(1),
+            permissions: std::sync::Mutex::new(BTreeSet::from([PERMISSION_CONFIG_SHARED_MCP.to_string()])),
+        });
+        let cursor = std::sync::Arc::new(std::sync::Mutex::new(
+            WorkspaceProjectionSubscription::from_source(source.clone()),
+        ));
+        shared.set_trust_gate(Some(gate.clone()));
+        shared.register_workspace_cursor(cwd, cursor);
+        let pin = crate::state::WorkspaceToolPin {
+            canonical_cwd: cwd.to_path_buf(),
+            layer: ConfigSourceLayer::ProjectShared,
+            pinned_revision: 7,
+            pinned_layer: std::sync::Arc::clone(&layer),
+            pinned_trust_generation: 1,
+        };
+        let digest = crate::bindings::project_identity_digest(cwd, &server_id, &cfg);
+        shared.apply_workspace_servers(
+            cwd,
+            BTreeMap::from([(
+                effective,
+                crate::state::WorkspaceServerEntry {
+                    local_id: local_id.to_string(),
+                    config: cfg,
+                    identity_digest: digest,
+                    pin,
+                },
+            )]),
+        );
+        ProjectSeed { layer, source, gate }
+    }
+
+    #[tokio::test]
+    async fn w08_seeded_project_enable_cas_and_disable_are_workspace_isolated() {
+        let h = harness();
+        let cwd_a = PathBuf::from("/tmp/w08-seed-a");
+        let cwd_b = PathBuf::from("/tmp/w08-seed-b");
+        let meta_a = h.sessions.add("seed-a", Some(cwd_a.clone()));
+        let meta_b = h.sessions.add("seed-b", Some(cwd_b.clone()));
+        let _seed_a = seed_project(&h.shared, &cwd_a, "shared", "bin-a");
+        let _seed_b = seed_project(&h.shared, &cwd_b, "shared", "bin-a");
+        let _seed_b_only = seed_project(&h.shared, &cwd_b, "only_b", "bin-b");
+
+        // Completions: live session A scope sees A's ws- ids and globals, never B-only ids or root leak.
+        let scope_a = h.scope.fork();
+        scope_a.set_local(&keys::SESSION_META, meta_a);
+        let ids_a: Vec<String> = h
+            .command
+            .completion_sources(&scope_a)[0]
+            .candidates
+            .iter()
+            .map(|c| c.value.clone())
+            .collect();
+        assert!(ids_a.iter().any(|id| id == "ws-shared") && ids_a.iter().any(|id| id == "srv"));
+        assert!(!ids_a.iter().any(|id| id == "ws-only_b"), "workspace B project candidate must not leak into A");
+        let ids_b_scope = h.scope.fork();
+        ids_b_scope.set_local(&keys::SESSION_META, meta_b);
+        let ids_b: Vec<String> = h.command.completion_sources(&ids_b_scope)[0]
+            .candidates.iter().map(|c| c.value.clone()).collect();
+        assert!(ids_b.iter().any(|id| id == "ws-only_b"));
+        let root_ids: Vec<String> = h.command.completion_sources(&h.scope)[0]
+            .candidates.iter().map(|c| c.value.clone()).collect();
+        assert!(root_ids.contains(&"srv".to_string()) && !root_ids.contains(&"ws-only_b".to_string()));
+
+        // Enable in A writes only A's "ws."+hex key and enables only A's instance.
+        let enabled = h
+            .command
+            .execute(&h.scope, None, &ctx_for("seed-a"), &invocation("enable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(!enabled.is_error, "{}", enabled.content);
+        assert!(h.shared.is_workspace_server_enabled(&cwd_a, "ws-shared"));
+        assert!(!h.shared.is_workspace_server_enabled(&cwd_b, "ws-shared"));
+        assert!(!h.shared.is_server_enabled("srv"));
+        let key_a = project_enable_key(&cwd_a, "shared");
+        assert!(key_a.starts_with("ws."));
+        assert!(h.store.has_key(&key_a));
+
+        // Enable B-only server in B so cross-workspace disable can be proven harmless to B.
+        let enabled_b = h
+            .command
+            .execute(&h.scope, None, &ctx_for("seed-b"), &invocation("enable", "ws-only_b"))
+            .await
+            .unwrap();
+        assert!(!enabled_b.is_error, "{}", enabled_b.content);
+        let b_only_key = project_enable_key(&cwd_b, "only_b");
+        assert!(h.store.has_key(&b_only_key));
+
+        // Disable from session A on an id that only exists in B must NOT touch B's instance or key.
+        let cross_disable = h
+            .command
+            .execute(&h.scope, None, &ctx_for("seed-a"), &invocation("disable", "ws-only_b"))
+            .await
+            .unwrap();
+        assert!(!cross_disable.is_error);
+        assert!(h.shared.is_workspace_server_enabled(&cwd_b, "ws-only_b"));
+        assert!(h.store.has_key(&b_only_key));
+
+        // Normal disable in A fences synchronously and removes only A's key.
+        let epoch_before = h.shared.workspace_server_fence_epoch(&cwd_a, "ws-shared");
+        let disabled = h
+            .command
+            .execute(&h.scope, None, &ctx_for("seed-a"), &invocation("disable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(!disabled.is_error, "{}", disabled.content);
+        assert!(h.shared.workspace_server_fence_epoch(&cwd_a, "ws-shared") > epoch_before);
+        assert!(!h.shared.is_workspace_server_enabled(&cwd_a, "ws-shared"));
+        assert!(!h.store.has_key(&key_a));
+    }
+
+    #[tokio::test]
+    async fn w08_project_lost_hint_fallback_and_revoke_fail_closed_then_disable_cleans_up() {
+        let h = harness();
+        let cwd = PathBuf::from("/tmp/w08-revoke-ws");
+        h.sessions.add("revoke-live", Some(cwd.clone()));
+        let seed = seed_project(&h.shared, &cwd, "shared", "bin");
+        let key = project_enable_key(&cwd, "shared");
+
+        // Dropped-hint fallback at the SAME revision/layer Arc with no event hint delivered.
+        seed.source.state.lock().unwrap().1 =
+            Some(make_sourced_read(&cwd, &seed.layer, 1, true));
+        let refused = h
+            .command
+            .execute(&h.scope, None, &ctx_for("revoke-live"), &invocation("enable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(refused.is_error);
+        assert!(!h.store.has_key(&key), "fallback projection must cause zero CAS writes");
+
+        // Restore live projection, enable cleanly, then revoke `.mcp` grant (no hint consulted).
+        seed.source.state.lock().unwrap().1 =
+            Some(make_sourced_read(&cwd, &seed.layer, 1, false));
+        let enabled = h
+            .command
+            .execute(&h.scope, None, &ctx_for("revoke-live"), &invocation("enable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(!enabled.is_error, "{}", enabled.content);
+        assert!(h.shared.is_workspace_server_enabled(&cwd, "ws-shared"));
+        seed.gate.permissions.lock().unwrap().clear();
+        assert!(!h.shared.is_workspace_server_enabled(&cwd, "ws-shared"), "grant loss is immediately live-false");
+
+        // Manual enable after revocation is refused without rewriting the key.
+        let reenable = h
+            .command
+            .execute(&h.scope, None, &ctx_for("revoke-live"), &invocation("enable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(reenable.is_error);
+
+        // Disable still fences locally and removes this workspace's persisted key after revoke.
+        let epoch = h.shared.workspace_server_fence_epoch(&cwd, "ws-shared");
+        let disabled = h
+            .command
+            .execute(&h.scope, None, &ctx_for("revoke-live"), &invocation("disable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(!disabled.is_error, "{}", disabled.content);
+        assert!(!h.store.has_key(&key));
+        assert!(h.shared.workspace_server_fence_epoch(&cwd, "ws-shared") > epoch);
+
+        // Terminal released `(rev, None)` read also blocks project enable.
+        seed.gate.permissions.lock().unwrap().insert(PERMISSION_CONFIG_SHARED_MCP.to_string());
+        *seed.source.state.lock().unwrap() = (8, None);
+        let after_release = h
+            .command
+            .execute(&h.scope, None, &ctx_for("revoke-live"), &invocation("enable", "ws-shared"))
+            .await
+            .unwrap();
+        assert!(after_release.is_error);
+        assert!(!h.store.has_key(&key));
     }
 }

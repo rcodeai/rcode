@@ -994,6 +994,7 @@ fn plan_native_append_delta(
 fn build_projected_native_set(
     eligible: &[rcode_protocol::NativeToolSelection],
     policy: Option<&dyn rcode_protocol::DeferredToolPresentationPolicy>,
+    scope: &Scope,
     epoch: &rcode_protocol::ToolCacheEpoch,
     cold_placed: &[rcode_protocol::NativeToolSelection],
     ledger: &[rcode_protocol::NativeToolAppend],
@@ -1004,7 +1005,7 @@ fn build_projected_native_set(
     for selection in eligible {
         let mode = policy
             .map_or(rcode_protocol::DeferredToolMode::Auto, |policy| {
-                policy.tool_mode(selection.name())
+                policy.tool_mode_for_scope(scope, selection.name())
             });
         if mode == rcode_protocol::DeferredToolMode::Dynamic {
             continue;
@@ -5591,7 +5592,7 @@ impl RuntimeCore {
                 policy
                     .as_deref()
                     .map_or(rcode_protocol::DeferredToolMode::Auto, |policy| {
-                        policy.tool_mode(name)
+                        policy.tool_mode_for_scope(dispatch_scope, name)
                     })
             };
             let overlay_now = ToolOverlay::merge_inherited(dispatch_scope)
@@ -5896,6 +5897,7 @@ impl RuntimeCore {
             let mut projected_native = build_projected_native_set(
                 &eligible,
                 policy.as_deref(),
+                dispatch_scope,
                 &prompt_binding.epoch,
                 &cold_placed,
                 &candidate_ledger,
@@ -5922,6 +5924,7 @@ impl RuntimeCore {
                 projected_native = build_projected_native_set(
                     &eligible,
                     policy.as_deref(),
+                    dispatch_scope,
                     &prompt_binding.epoch,
                     &cold_placed,
                     &candidate_ledger,
@@ -7174,9 +7177,11 @@ mod tests {
         );
         assert!(unsupported.remove.is_empty());
         // Stale wire entries stay excluded from the exact projected set `P`.
+        let root = Scope::new_root(Default::default());
         let projected = build_projected_native_set(
             &eligible,
             None,
+            &root,
             &epoch,
             &[],
             &prior_ledger,
@@ -7189,6 +7194,7 @@ mod tests {
         let projected_supported = build_projected_native_set(
             &eligible,
             None,
+            &root,
             &epoch,
             &[],
             &with_supported,
@@ -7471,6 +7477,7 @@ mod tests {
         let projected_native = build_projected_native_set(
             std::slice::from_ref(&alpha),
             None,
+            &root,
             &epoch,
             &[],
             &candidate_ledger,
@@ -7531,6 +7538,7 @@ mod tests {
         let mixed_projected = build_projected_native_set(
             &eligible,
             None,
+            &root,
             &epoch,
             &[],
             &candidate_ledger,
@@ -7574,6 +7582,7 @@ mod tests {
         let retained_projected = build_projected_native_set(
             &eligible,
             None,
+            &root,
             &epoch,
             &[],
             &retained_ledger,
@@ -7718,5 +7727,76 @@ mod tests {
             compatible
         )
         .is_err());
+    }
+
+    #[test]
+    fn w08_projected_native_set_consults_tool_mode_for_scope() {
+        struct ModeByDir;
+        impl rcode_protocol::DeferredToolPresentationPolicy for ModeByDir {
+            fn tool_mode(&self, _name: &str) -> rcode_protocol::DeferredToolMode {
+                panic!("unscoped tool_mode must not be used for P projection")
+            }
+            fn tool_mode_for_scope(
+                &self,
+                scope: &Scope,
+                _name: &str,
+            ) -> rcode_protocol::DeferredToolMode {
+                let dir = scope
+                    .get_inherited(&rcode_protocol::keys::SESSION_META)
+                    .ok()
+                    .flatten()
+                    .and_then(|meta| meta.directory);
+                if dir.as_deref() == Some(std::path::Path::new("/tmp/w08-p-dynamic")) {
+                    rcode_protocol::DeferredToolMode::Dynamic
+                } else {
+                    rcode_protocol::DeferredToolMode::Auto
+                }
+            }
+            fn always_show_schema(&self) -> bool { false }
+        }
+
+        let make_scope = |dir: &str| {
+            let scope = Scope::new_root(Default::default());
+            scope.set_local(
+                &rcode_protocol::keys::SESSION_META,
+                rcode_protocol::SessionMeta {
+                    session_id: SessionId::new("w08-p-session"),
+                    title: None,
+                    directory: Some(std::path::PathBuf::from(dir)),
+                    created_at_ms: 1,
+                    tags: Vec::new(),
+                    metadata: Default::default(),
+                    extra: serde_json::Map::new(),
+                },
+            );
+            scope
+        };
+        let scope_dyn = make_scope("/tmp/w08-p-dynamic");
+        let scope_auto = make_scope("/tmp/w08-p-auto");
+        let selection = planner_selection("ws-tool", "ws-tool def");
+        let (epoch, _) = planner_base();
+        let policy = ModeByDir;
+        let dynamic_p = build_projected_native_set(
+            std::slice::from_ref(&selection),
+            Some(&policy),
+            &scope_dyn,
+            &epoch,
+            std::slice::from_ref(&selection),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(dynamic_p.get("ws-tool").is_none());
+        let auto_p = build_projected_native_set(
+            std::slice::from_ref(&selection),
+            Some(&policy),
+            &scope_auto,
+            &epoch,
+            std::slice::from_ref(&selection),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(auto_p.get("ws-tool").map(|entry| entry.version()), Some(selection.version()));
     }
 }

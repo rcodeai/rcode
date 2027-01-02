@@ -539,7 +539,7 @@ pub(crate) fn live_eligible_selections(
     let live_agent = scope
         .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)?
         .unwrap_or_else(|| agent.clone());
-    let def_snap = deferred.snapshot();
+    let def_snap = deferred.snapshot_for_scope(scope);
     let sel_snap = selections.snapshot();
     let eligible = sel_snap
         .resolve_eligible(
@@ -760,12 +760,16 @@ fn append_deferred_cards(
     let allowlist = live_agent.allowed_tools.as_deref();
     let policy: Option<Arc<dyn DeferredToolPresentationPolicy>> =
         scope.service::<dyn DeferredToolPresentationPolicy>();
-    let def_snap = scope.get_inherited(&keys::TOOL_DEFERRED)?.map(|set| set.snapshot());
+    let def_snap = scope
+        .get_inherited(&keys::TOOL_DEFERRED)?
+        .map(|set| set.snapshot_for_scope(scope));
     for selection in input.eligible {
         let name = selection.name();
         let mode = policy
             .as_deref()
-            .map_or(DeferredToolMode::Auto, |policy| policy.tool_mode(name));
+            .map_or(DeferredToolMode::Auto, |policy| {
+                policy.tool_mode_for_scope(scope, name)
+            });
         let in_candidate_native = mode != DeferredToolMode::Dynamic
             && input
                 .projected_native
@@ -1436,5 +1440,172 @@ mod tests {
             dialect: None,
         };
         assert!(state.prior_native_ledger(&other_target).0.is_empty());
+    }
+
+    struct ScopeDirPolicy {
+        auto_dir: std::path::PathBuf,
+        unscoped_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DeferredToolPresentationPolicy for ScopeDirPolicy {
+        fn tool_mode(&self, _name: &str) -> DeferredToolMode {
+            self.unscoped_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            DeferredToolMode::Dynamic
+        }
+
+        fn tool_mode_for_scope(&self, scope: &Scope, _name: &str) -> DeferredToolMode {
+            let dir = scope
+                .get_inherited(&keys::SESSION_META)
+                .ok()
+                .flatten()
+                .and_then(|meta| meta.directory);
+            if dir.as_deref() == Some(self.auto_dir.as_path()) {
+                DeferredToolMode::Auto
+            } else {
+                DeferredToolMode::Dynamic
+            }
+        }
+
+        fn always_show_schema(&self) -> bool { false }
+    }
+
+    #[test]
+    fn w08_live_eligible_p_and_cards_bind_caller_workspace_and_withdraw() {
+        let dir_a = std::path::PathBuf::from("/tmp/w08-volatile-a");
+        let dir_b = std::path::PathBuf::from("/tmp/w08-volatile-b");
+        let root = Scope::new_root(Default::default());
+        let registry = Arc::new(ToolRegistry::new());
+        root.register_service::<ToolRegistry>(registry.clone()).unwrap();
+        let deferred = DeferredToolSet::new();
+        root.set_local(&keys::TOOL_DEFERRED, deferred.clone());
+
+        let def_a = ToolDefinition {
+            description: "A workspace ws-tool definition".to_string(),
+            ..stub_tool("ws-tool").definition()
+        };
+        let def_b = ToolDefinition {
+            description: "B workspace ws-tool definition".to_string(),
+            ..stub_tool("ws-tool").definition()
+        };
+        let tool_a: Arc<dyn Tool> = Arc::new(StubTool { definition: def_a.clone() });
+        let tool_b: Arc<dyn Tool> = Arc::new(StubTool { definition: def_b.clone() });
+        let decl_a = DeferredToolDeclaration::new(tool_a.clone(), def_a).unwrap();
+        let decl_b = DeferredToolDeclaration::new(tool_b, def_b).unwrap();
+
+        let owner_a = deferred.create_scoped_owner(&dir_a);
+        let token_a = deferred.replace_owner(&registry, &owner_a, vec![decl_a.clone()]).unwrap();
+        let owner_b = deferred.create_scoped_owner(&dir_b);
+        let token_b = deferred.replace_owner(&registry, &owner_b, vec![decl_b.clone()]).unwrap();
+
+        let sid_a = SessionId::new("w08-session-a");
+        let sid_b = SessionId::new("w08-session-b");
+        let meta = |directory: Option<std::path::PathBuf>, session_id: &SessionId| SessionMeta {
+            session_id: session_id.clone(),
+            title: None,
+            directory,
+            created_at_ms: 1,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let make_session = |directory: Option<std::path::PathBuf>, sid: &SessionId| {
+            let session_scope = root.fork();
+            session_scope.set_local(&keys::SESSION_META, meta(directory, sid));
+            let selections = NativeToolSelections::new(sid.clone());
+            session_scope.set_local(&keys::NATIVE_TOOL_SELECTIONS, selections.clone());
+            (session_scope.fork(), selections)
+        };
+        // Child iteration scopes inherit SESSION_META and selections from Session Scope.
+        let (iter_a, sel_store_a) = make_session(Some(dir_a.clone()), &sid_a);
+        let (iter_b, sel_store_b) = make_session(Some(dir_b.clone()), &sid_b);
+        let (iter_none, sel_store_none) = make_session(None, &SessionId::new("w08-session-none"));
+        sel_store_a.select(&decl_a, Some("mcp://schemas/a".into())).unwrap();
+        sel_store_b.select(&decl_b, Some("mcp://schemas/b".into())).unwrap();
+        sel_store_none.select(&decl_a, None).unwrap();
+
+        let agent_a = agent_state(&sid_a, None);
+        let agent_b = agent_state(&sid_b, None);
+        let agent_none = agent_state(&SessionId::new("w08-session-none"), None);
+        let (eligible_a, snap_a) = live_eligible_selections(&iter_a, &sid_a, &agent_a, &ToolOverlay::default()).unwrap();
+        let (eligible_b, snap_b) = live_eligible_selections(&iter_b, &sid_b, &agent_b, &ToolOverlay::default()).unwrap();
+        assert_eq!(eligible_a.len(), 1);
+        assert_eq!(eligible_b.len(), 1);
+        assert_eq!(eligible_a[0].version(), decl_a.version());
+        assert_eq!(eligible_b[0].version(), decl_b.version());
+        assert_ne!(eligible_a[0].version(), eligible_b[0].version());
+        assert!(snap_a.is_some() && snap_b.is_some());
+
+        // directory=None session sees neither workspace's ws-tool.
+        let (eligible_none, _) = live_eligible_selections(&iter_none, &agent_none.session_id, &agent_none, &ToolOverlay::default()).unwrap();
+        assert!(eligible_none.is_empty());
+
+        let p_a = ProjectedNativeToolSet::new(vec![eligible_a[0].clone()]).unwrap();
+        let resolved_a = p_a
+            .resolve_projected_tool(
+                &registry,
+                &deferred.snapshot_for_scope(&iter_a),
+                &sel_store_a.snapshot(),
+                "ws-tool",
+                &ToolOverlay::default(),
+                None,
+            )
+            .expect("A resolves own scoped ws-tool");
+        assert!(Arc::ptr_eq(&resolved_a.0, &tool_a));
+        assert_eq!(resolved_a.1, decl_a.definition().clone());
+        // A's P must not bind against B's partition snapshot.
+        assert!(p_a
+            .resolve_projected_tool(
+                &registry,
+                &deferred.snapshot_for_scope(&iter_b),
+                &sel_store_b.snapshot(),
+                "ws-tool",
+                &ToolOverlay::default(),
+                None,
+            )
+            .is_none());
+
+        // Presentation consults tool_mode_for_scope (A -> Auto native) rather than tool_mode (Dynamic).
+        let policy = Arc::new(ScopeDirPolicy {
+            auto_dir: dir_a.clone(),
+            unscoped_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        iter_a.register_service::<dyn DeferredToolPresentationPolicy>(policy.clone()).unwrap();
+        let epoch = ToolCacheEpoch::new(1, registry.generation(), vec![decl_a.definition().clone()]).unwrap();
+        let mut tail = Vec::new();
+        append_deferred_cards(
+            &mut tail,
+            &iter_a,
+            &agent_a,
+            &epoch,
+            10,
+            &DeferredTailInput {
+                eligible: &eligible_a,
+                projected_native: &p_a,
+                previously_projected: &[],
+                suppress_native_hints: false,
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert!(tail[0].content.contains("available natively"), "{}", tail[0].content);
+        assert_eq!(policy.unscoped_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Withdrawing B's partition drops B's E_live and P resolution immediately even though
+        // B's NativeToolSelections store still holds the old selection record; A is unaffected.
+        deferred.replace_owner(&registry, &token_b, vec![]).unwrap();
+        assert!(live_eligible_selections(&iter_b, &sid_b, &agent_b, &ToolOverlay::default()).unwrap().0.is_empty());
+        assert_eq!(live_eligible_selections(&iter_a, &sid_a, &agent_a, &ToolOverlay::default()).unwrap().0.len(), 1);
+        assert!(p_a
+            .resolve_projected_tool(
+                &registry,
+                &deferred.snapshot_for_scope(&iter_a),
+                &sel_store_a.snapshot(),
+                "ws-tool",
+                &ToolOverlay::default(),
+                None,
+            )
+            .is_some());
+        drop(token_a);
     }
 }

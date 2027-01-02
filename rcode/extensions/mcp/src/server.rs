@@ -12,6 +12,7 @@ use crate::transport::{
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{DataExpectation, DataScope, DataStore};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,6 +116,24 @@ impl McpSupervisor {
         }
     }
 
+    /// Workspace-scoped local-first disable: fences/cancels and unpublishes ONLY
+    /// `(canonical_cwd, server_id)` before any DataStore I/O; never touches global or other cwd.
+    // Spec: MCP-API-06, MCP-ACC-12
+    pub fn local_disable_workspace_first(&self, canonical_cwd: &Path, server_id: &str) {
+        self.discovery.clear_workspace_server(canonical_cwd, server_id);
+        if let Some(conn) = self.shared.local_disable_workspace_first(canonical_cwd, server_id) {
+            self.discovery.clear_workspace_server(canonical_cwd, server_id);
+            let mut cleanups = self.cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !cleanups.draining {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    cleanups.handles.push(runtime.spawn(async move {
+                        conn.close().await;
+                    }));
+                }
+            }
+        }
+    }
+
     pub async fn run(&self, scope: Scope) -> CoreResult<()> {
         self.ensure_started(&scope).await;
         let mut done_rx = self.done_tx.subscribe();
@@ -162,6 +181,7 @@ impl McpSupervisor {
         for id in config.servers.keys() {
             self.discovery.clear_server(id.as_str());
         }
+        self.shared.release_all_workspace_servers();
         // Wake workers without doing any new external work; cleanup runs in workers.
         self.wake_reconcile();
     }
@@ -258,6 +278,7 @@ async fn run_coordinator(
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) {
     let mut workers: BTreeMap<String, WorkerEntry> = BTreeMap::new();
+    let mut project_workers: BTreeMap<(PathBuf, String), WorkerEntry> = BTreeMap::new();
     let mut wake_rx = shared.subscribe_wake();
     loop {
         if *stop_rx.borrow() || shared.is_stop_ingress() || scope.cancellation().is_cancelled() {
@@ -273,6 +294,17 @@ async fn run_coordinator(
             stop_rx,
             &mut workers,
             &desired_ids,
+        )
+        .await;
+        let desired_project: std::collections::BTreeSet<(PathBuf, String)> =
+            shared.workspace_worker_ids().into_iter().collect();
+        reconcile_project_workers(
+            &shared,
+            &discovery,
+            &scope,
+            stop_rx,
+            &mut project_workers,
+            &desired_project,
         )
         .await;
 
@@ -298,12 +330,61 @@ async fn run_coordinator(
     for (_, (_, handle)) in workers {
         let _ = handle.await;
     }
+    let mut project_cwds = std::collections::BTreeSet::new();
+    for ((cwd, _), (token, _)) in &project_workers {
+        token.cancel();
+        project_cwds.insert(cwd.clone());
+    }
+    for (_, (_, handle)) in project_workers {
+        let _ = handle.await;
+    }
+    for cwd in project_cwds {
+        discovery.clear_workspace(&cwd);
+    }
     for conn in shared.take_all_live_connections() {
         conn.close().await;
     }
     let (_, config) = shared.config_snapshot();
     for id in config.servers.keys() {
         discovery.clear_server(id.as_str());
+    }
+}
+
+async fn reconcile_project_workers(
+    shared: &Arc<McpShared>,
+    discovery: &Arc<Discovery>,
+    scope: &Scope,
+    stop_rx: &tokio::sync::watch::Receiver<bool>,
+    workers: &mut BTreeMap<(PathBuf, String), WorkerEntry>,
+    desired: &std::collections::BTreeSet<(PathBuf, String)>,
+) {
+    let stale: Vec<(PathBuf, String)> = workers
+        .iter()
+        .filter(|(key, (_, handle))| !desired.contains(*key) || handle.is_finished())
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in stale {
+        if let Some((token, handle)) = workers.remove(&key) {
+            token.cancel();
+            let _ = handle.await;
+        }
+        discovery.clear_workspace_server(&key.0, &key.1);
+    }
+    for key in desired {
+        if workers.contains_key(key) {
+            continue;
+        }
+        let worker_token = CancellationToken::new();
+        let handle = tokio::spawn(run_project_server_worker(
+            Arc::clone(shared),
+            Arc::clone(discovery),
+            key.0.clone(),
+            key.1.clone(),
+            scope.clone(),
+            worker_token.clone(),
+            stop_rx.clone(),
+        ));
+        workers.insert(key.clone(), (worker_token, handle));
     }
 }
 
@@ -675,6 +756,404 @@ async fn run_server_worker(
     }
 }
 
+async fn reconcile_workspace_datastore_entry(
+    shared: &Arc<McpShared>,
+    scope: &Scope,
+    cwd: &Path,
+    server_id: &str,
+) {
+    if shared.is_stop_ingress() {
+        return;
+    }
+    let sequence = shared.workspace_server_operation_sequence(cwd, server_id);
+    let _operation = sequence.lock().await;
+    if shared.is_stop_ingress() {
+        return;
+    }
+    let Some(digest) = shared.workspace_server_identity_digest(cwd, server_id) else {
+        return;
+    };
+    let epoch = shared.workspace_server_fence_epoch(cwd, server_id);
+    let Some(store) = scope.service::<dyn DataStore>() else {
+        return;
+    };
+    if store.data_root().is_err() {
+        return;
+    }
+    let ns = enable_namespace();
+    // Project opt-in record lives ONLY under the disjoint `"ws."+hex` key — never a global `<id>` key.
+    let key = shared.workspace_enable_key(cwd, server_id);
+    match store.get(DataScope::Local, &ns, key.as_str()).await {
+        Ok(Some(entry)) => match classify_record(&entry.value, &digest) {
+            DataStoreRecordState::Enabled(record_digest) => {
+                shared.apply_workspace_verified_datastore_state(
+                    cwd,
+                    server_id,
+                    DataStoreRecordState::Enabled(record_digest),
+                    epoch,
+                );
+            }
+            DataStoreRecordState::Mismatch => {
+                let _ = store
+                    .remove(
+                        DataScope::Local,
+                        &ns,
+                        key.as_str(),
+                        DataExpectation::Revision(entry.revision),
+                    )
+                    .await;
+                shared.apply_workspace_verified_datastore_state(
+                    cwd,
+                    server_id,
+                    DataStoreRecordState::Disabled,
+                    epoch,
+                );
+            }
+            _ => {
+                shared.apply_workspace_verified_datastore_state(
+                    cwd,
+                    server_id,
+                    DataStoreRecordState::Disabled,
+                    epoch,
+                );
+            }
+        },
+        Ok(None) => {
+            shared.apply_workspace_verified_datastore_state(
+                cwd,
+                server_id,
+                DataStoreRecordState::Absent,
+                epoch,
+            );
+        }
+        Err(_) => {
+            shared.apply_workspace_verified_datastore_state(
+                cwd,
+                server_id,
+                DataStoreRecordState::Disabled,
+                epoch,
+            );
+        }
+    }
+}
+
+fn workspace_attempt_stale(
+    shared: &McpShared,
+    cwd: &Path,
+    server_id: &str,
+    generation: u64,
+    connection_epoch: u64,
+    digest: &str,
+) -> bool {
+    shared.is_stop_ingress()
+        || !shared.is_workspace_server_enabled(cwd, server_id)
+        || shared.workspace_connection_epoch(cwd, server_id) != connection_epoch
+        || shared.workspace_server_identity_digest(cwd, server_id).as_deref() != Some(digest)
+        || shared
+            .workspace_server_connect_snapshot(cwd, server_id)
+            .map(|(current_generation, _, _, _)| current_generation)
+            != Some(generation)
+}
+
+// Spec: MCP-API-02, MCP-API-03 — supervised per-(workspace, server_id) worker.
+async fn run_project_server_worker(
+    shared: Arc<McpShared>,
+    discovery: Arc<Discovery>,
+    canonical_cwd: PathBuf,
+    server_id: String,
+    scope: Scope,
+    worker_cancel: CancellationToken,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let cwd = canonical_cwd.as_path();
+    let mut wake_rx = shared.subscribe_wake();
+    let mut backoff_secs = 1u64;
+    let mut unpublished_once = false;
+
+    'worker: loop {
+        if worker_cancel.is_cancelled()
+            || *stop_rx.borrow()
+            || shared.is_stop_ingress()
+            || scope.cancellation().is_cancelled()
+        {
+            break;
+        }
+
+        let configured_digest = shared.workspace_server_identity_digest(cwd, &server_id);
+        if configured_digest.is_some() && !shared.is_stop_ingress() {
+            reconcile_workspace_datastore_entry(&shared, &scope, cwd, &server_id).await;
+        }
+
+        if configured_digest.is_none()
+            || !shared.is_workspace_server_enabled(cwd, &server_id)
+            || shared.is_stop_ingress()
+        {
+            if !unpublished_once || shared.current_workspace_connection(cwd, &server_id).is_some() {
+                discovery.clear_workspace_server(cwd, &server_id);
+                unpublished_once = true;
+            }
+            tokio::select! {
+                _ = worker_cancel.cancelled() => break 'worker,
+                _ = scope.cancellation().cancelled() => break 'worker,
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow_and_update() { break 'worker; }
+                }
+                changed = wake_rx.changed() => {
+                    if changed.is_err() { break 'worker; }
+                }
+            }
+            continue 'worker;
+        }
+        unpublished_once = false;
+
+        let Some((generation, connection_epoch, digest, entry_cfg)) =
+            shared.workspace_server_connect_snapshot(cwd, &server_id)
+        else {
+            discovery.clear_workspace_server(cwd, &server_id);
+            continue 'worker;
+        };
+        let Some(pin) = shared.workspace_server_pin(cwd, &server_id) else {
+            discovery.clear_workspace_server(cwd, &server_id);
+            continue 'worker;
+        };
+        let attempt_id = shared.next_attempt_id();
+        let attempt_cancel = CancellationToken::new();
+        let vault = shared.vault();
+
+        let connect_future = McpConnection::connect(
+            transport_config(&entry_cfg),
+            revision_for(&entry_cfg),
+            generation,
+            attempt_id,
+            vault,
+            attempt_cancel.clone(),
+        );
+        tokio::pin!(connect_future);
+        let connected = loop {
+            tokio::select! {
+                result = &mut connect_future => break result,
+                _ = attempt_cancel.cancelled() => {
+                    attempt_cancel.cancel();
+                    continue 'worker;
+                }
+                _ = worker_cancel.cancelled() => {
+                    attempt_cancel.cancel();
+                    break 'worker;
+                }
+                _ = scope.cancellation().cancelled() => {
+                    attempt_cancel.cancel();
+                    break 'worker;
+                }
+                changed = stop_rx.changed() => {
+                    let stop = changed.is_err() || *stop_rx.borrow_and_update();
+                    if stop {
+                        attempt_cancel.cancel();
+                        break 'worker;
+                    }
+                }
+                changed = wake_rx.changed() => {
+                    if changed.is_err() {
+                        attempt_cancel.cancel();
+                        break 'worker;
+                    }
+                    reconcile_workspace_datastore_entry(&shared, &scope, cwd, &server_id).await;
+                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                        attempt_cancel.cancel();
+                        continue 'worker;
+                    }
+                }
+            }
+        };
+
+        let Ok(conn) = connected else {
+            attempt_cancel.cancel();
+            backoff_sleep(backoff_secs, &scope, &worker_cancel, &mut stop_rx, &mut wake_rx).await;
+            backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+            continue 'worker;
+        };
+
+        if !shared.install_workspace_live_connection(
+            cwd,
+            &server_id,
+            generation,
+            connection_epoch,
+            attempt_id,
+            conn.clone(),
+            attempt_cancel.clone(),
+        ) {
+            attempt_cancel.cancel();
+            shared.remove_workspace_live_connection(cwd, &server_id, attempt_id);
+            conn.close().await;
+            continue 'worker;
+        }
+
+        let mut list_rx = conn.subscribe_list_changed();
+        let _ = list_rx.borrow_and_update();
+
+        let published = tokio::select! {
+            result = discovery.discover_workspace_and_publish(
+                cwd,
+                &server_id,
+                &digest,
+                generation,
+                attempt_id,
+                pin.clone(),
+                conn.as_ref(),
+                attempt_cancel.clone(),
+            ) => result.ok().unwrap_or(false),
+            _ = worker_cancel.cancelled() => false,
+            _ = attempt_cancel.cancelled() => false,
+            _ = scope.cancellation().cancelled() => false,
+        };
+
+        if !published {
+            attempt_cancel.cancel();
+            shared.remove_workspace_live_connection(cwd, &server_id, attempt_id);
+            discovery.clear_workspace_server(cwd, &server_id);
+            conn.close().await;
+            if worker_cancel.is_cancelled() || *stop_rx.borrow() || shared.is_stop_ingress() {
+                break 'worker;
+            }
+            if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                continue 'worker;
+            }
+            backoff_sleep(backoff_secs, &scope, &worker_cancel, &mut stop_rx, &mut wake_rx).await;
+            backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+            continue 'worker;
+        }
+
+        backoff_secs = 1;
+        let mut closed_rx = conn.subscribe_closed();
+        let mut clean_restart = false;
+
+        'session: loop {
+            if conn.is_closed() || *closed_rx.borrow_and_update() {
+                break 'session;
+            }
+            if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                clean_restart = true;
+                break 'session;
+            }
+            tokio::select! {
+                _ = attempt_cancel.cancelled() => {
+                    clean_restart = true;
+                    break 'session;
+                }
+                _ = worker_cancel.cancelled() => {
+                    clean_restart = true;
+                    break 'session;
+                }
+                _ = scope.cancellation().cancelled() => {
+                    clean_restart = true;
+                    break 'session;
+                }
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow_and_update() {
+                        clean_restart = true;
+                        break 'session;
+                    }
+                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                        clean_restart = true;
+                        break 'session;
+                    }
+                }
+                changed = closed_rx.changed() => {
+                    if changed.is_err() || *closed_rx.borrow_and_update() || conn.is_closed() {
+                        break 'session;
+                    }
+                }
+                changed = wake_rx.changed() => {
+                    if changed.is_err() {
+                        break 'session;
+                    }
+                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                        clean_restart = true;
+                        break 'session;
+                    }
+                    reconcile_workspace_datastore_entry(&shared, &scope, cwd, &server_id).await;
+                    if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest) {
+                        clean_restart = true;
+                        break 'session;
+                    }
+                }
+                changed = list_rx.changed() => {
+                    if changed.is_err() {
+                        break 'session;
+                    }
+                    let refresh = discovery.discover_workspace_and_publish(
+                        cwd,
+                        &server_id,
+                        &digest,
+                        generation,
+                        attempt_id,
+                        pin.clone(),
+                        conn.as_ref(),
+                        attempt_cancel.clone(),
+                    );
+                    tokio::pin!(refresh);
+                    let refreshed = loop {
+                        tokio::select! {
+                            result = &mut refresh => break result.unwrap_or(false),
+                            _ = worker_cancel.cancelled() => {
+                                attempt_cancel.cancel();
+                                break false;
+                            }
+                            _ = attempt_cancel.cancelled() => break false,
+                            _ = scope.cancellation().cancelled() => {
+                                attempt_cancel.cancel();
+                                break false;
+                            }
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow_and_update() {
+                                    attempt_cancel.cancel();
+                                    break false;
+                                }
+                            }
+                        }
+                    };
+                    if !refreshed {
+                        if workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest)
+                            || attempt_cancel.is_cancelled()
+                            || worker_cancel.is_cancelled()
+                            || *stop_rx.borrow()
+                            || scope.cancellation().is_cancelled()
+                        {
+                            clean_restart = true;
+                        }
+                        break 'session;
+                    }
+                }
+            }
+        }
+
+        attempt_cancel.cancel();
+        shared.remove_workspace_live_connection(cwd, &server_id, attempt_id);
+        discovery.clear_workspace_server(cwd, &server_id);
+        conn.close().await;
+
+        if worker_cancel.is_cancelled()
+            || *stop_rx.borrow()
+            || shared.is_stop_ingress()
+            || scope.cancellation().is_cancelled()
+        {
+            break 'worker;
+        }
+        if clean_restart
+            || workspace_attempt_stale(&shared, cwd, &server_id, generation, connection_epoch, &digest)
+        {
+            continue 'worker;
+        }
+        backoff_sleep(backoff_secs, &scope, &worker_cancel, &mut stop_rx, &mut wake_rx).await;
+        backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+    }
+
+    let held = shared.take_workspace_live_connection(cwd, &server_id);
+    discovery.clear_workspace_server(cwd, &server_id);
+    if let Some(conn) = held {
+        conn.close().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1513,114 @@ mod tests {
         .await;
         assert!(workers.is_empty());
         let _ = coord_stop_tx.send(true);
+    }
+
+    fn w08_ws_entries(
+        cwd: &Path,
+        layer: &Arc<rcode_core::ConfigSnapshot>,
+        global: &crate::config::McpConfig,
+    ) -> BTreeMap<String, crate::state::WorkspaceServerEntry> {
+        let mut out = BTreeMap::new();
+        for (id, cfg) in crate::config::parse_project_servers(
+            layer.document(),
+            &ConfigResolutionContext::new(None),
+            global,
+            cwd,
+        ) {
+            let local_id = id.as_str().strip_prefix("ws-").unwrap().to_string();
+            let identity_digest = crate::bindings::project_identity_digest(cwd, &id, &cfg);
+            out.insert(
+                id.as_str().to_string(),
+                crate::state::WorkspaceServerEntry {
+                    local_id,
+                    config: cfg,
+                    identity_digest,
+                    pin: crate::discovery::WorkspaceToolPin {
+                        canonical_cwd: cwd.to_path_buf(),
+                        layer: rcode_config_contract::ConfigSourceLayer::ProjectShared,
+                        pinned_revision: 1,
+                        pinned_layer: Arc::clone(layer),
+                        pinned_trust_generation: 1,
+                    },
+                },
+            );
+        }
+        out
+    }
+
+    fn w08_layer(servers: serde_json::Value) -> Arc<rcode_core::ConfigSnapshot> {
+        rcode_core::ConfigSnapshot::detached(
+            serde_json::json!({ "mcp": { "servers": servers } }).as_object().unwrap().clone(),
+            1,
+            0,
+        )
+    }
+
+    #[tokio::test]
+    async fn w08_workspace_local_disable_first_isolates_workspaces_and_global() {
+        let (_scope, shared, supervisor) = harness(Arc::new(SnapshotStore::default()));
+        let cwd_a = PathBuf::from("/tmp/w08-dis-a");
+        let cwd_b = PathBuf::from("/tmp/w08-dis-b");
+        let layer = w08_layer(serde_json::json!({
+            "srv": { "transport": "stdio", "command": "ws-bin" }
+        }));
+        let global_cfg = shared.config_snapshot().1;
+        shared.apply_workspace_servers(&cwd_a, w08_ws_entries(&cwd_a, &layer, &global_cfg));
+        shared.apply_workspace_servers(&cwd_b, w08_ws_entries(&cwd_b, &layer, &global_cfg));
+
+        let epoch_a = shared.workspace_server_fence_epoch(&cwd_a, "ws-srv");
+        let epoch_b = shared.workspace_server_fence_epoch(&cwd_b, "ws-srv");
+        let global_epoch = shared.server_fence_epoch("srv");
+        assert_ne!(
+            shared.workspace_enable_key(&cwd_a, "ws-srv"),
+            shared.workspace_enable_key(&cwd_b, "ws-srv"),
+            "per-workspace enable keys must differ across canonical cwd"
+        );
+
+        supervisor.local_disable_workspace_first(&cwd_a, "ws-srv");
+
+        assert!(shared.workspace_server_fence_epoch(&cwd_a, "ws-srv") > epoch_a);
+        assert!(!shared.is_workspace_server_enabled(&cwd_a, "ws-srv"));
+        assert_eq!(shared.workspace_server_fence_epoch(&cwd_b, "ws-srv"), epoch_b);
+        assert_eq!(shared.server_fence_epoch("srv"), global_epoch);
+        // Disabling fences the instance without deleting its admitted registry config or global.
+        assert!(shared.workspace_server_connect_snapshot(&cwd_a, "ws-srv").is_some());
+        assert!(shared.server_identity_digest("srv").is_some());
+    }
+
+    #[tokio::test]
+    async fn w08_late_global_literal_cutover_removes_only_colliding_project_id() {
+        let (_scope, shared, _supervisor) = harness(Arc::new(SnapshotStore::default()));
+        let cwd = PathBuf::from("/tmp/w08-cut-a");
+        let layer = w08_layer(serde_json::json!({
+            "g": { "transport": "stdio", "command": "proj-g" },
+            "keep": { "transport": "stdio", "command": "proj-keep" }
+        }));
+        let before = shared.config_snapshot().1;
+        shared.apply_workspace_servers(&cwd, w08_ws_entries(&cwd, &layer, &before));
+        assert!(shared.workspace_server_connect_snapshot(&cwd, "ws-g").is_some());
+        assert!(shared.workspace_server_connect_snapshot(&cwd, "ws-keep").is_some());
+
+        let next = parse_mcp_config(
+            &serde_json::json!({
+                "mcp": { "servers": {
+                    "srv": { "transport": "stdio", "command": "srv-bin" },
+                    "ws-g": { "transport": "stdio", "command": "global-ws-g" }
+                } }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            &ConfigResolutionContext::new(None),
+            None,
+        )
+        .unwrap();
+        assert!(shared.apply_config(next));
+
+        assert!(shared.workspace_server_connect_snapshot(&cwd, "ws-g").is_none());
+        assert!(!shared.workspace_worker_ids().contains(&(cwd.clone(), "ws-g".to_string())));
+        assert!(shared.workspace_server_connect_snapshot(&cwd, "ws-keep").is_some());
+        assert!(shared.server_identity_digest("ws-g").is_some());
+        assert!(shared.server_identity_digest("srv").is_some());
     }
 }

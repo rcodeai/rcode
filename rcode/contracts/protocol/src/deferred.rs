@@ -10,6 +10,7 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -107,10 +108,16 @@ impl fmt::Debug for DeferredToolOwnerToken {
     }
 }
 
+struct DeferredToolOwnerState {
+    generation: u64,
+    workspace: Option<PathBuf>,
+}
+
 struct DeferredToolSetState {
     revision: u64,
-    owners: HashMap<u64, u64>,
+    owners: HashMap<u64, DeferredToolOwnerState>,
     snapshot: DeferredToolSnapshot,
+    scoped_entries: HashMap<PathBuf, BTreeMap<String, (u64, DeferredToolDeclaration)>>,
 }
 
 struct DeferredToolSetInner {
@@ -151,17 +158,29 @@ impl DeferredToolSet {
                     revision: 0,
                     owners: HashMap::new(),
                     snapshot,
+                    scoped_entries: HashMap::new(),
                 }),
             }),
         }
     }
 
     pub fn create_owner(&self) -> DeferredToolOwnerToken {
+        self.create_owner_inner(None)
+    }
+
+    pub fn create_scoped_owner(&self, workspace: &Path) -> DeferredToolOwnerToken {
+        self.create_owner_inner(Some(workspace.to_path_buf()))
+    }
+
+    fn create_owner_inner(&self, workspace: Option<PathBuf>) -> DeferredToolOwnerToken {
         let owner_id = mint_nonzero(&NEXT_OWNER_ID, "deferred owner identity")
             .expect("process-unique deferred owner id space exhausted");
         let generation = mint_nonzero(&NEXT_OWNER_GENERATION, "deferred owner generation")
             .expect("process-unique deferred generation space exhausted");
-        lock_unpoisoned(&self.inner.state).owners.insert(owner_id, generation);
+        lock_unpoisoned(&self.inner.state).owners.insert(
+            owner_id,
+            DeferredToolOwnerState { generation, workspace },
+        );
         DeferredToolOwnerToken { set_identity: self.inner.identity.clone(), owner_id, generation }
     }
 
@@ -184,15 +203,33 @@ impl DeferredToolSet {
 
         let next_owner_generation = mint_nonzero(&NEXT_OWNER_GENERATION, "deferred owner generation")?;
         let mut guard = lock_unpoisoned(&self.inner.state);
-        if !Arc::ptr_eq(&self.inner.identity, &token.set_identity)
-            || guard.owners.get(&token.owner_id).copied() != Some(token.generation)
-        {
-            return Err(external_error("invalid or stale deferred owner token"));
-        }
+        let workspace = match guard.owners.get(&token.owner_id) {
+            Some(owner)
+                if Arc::ptr_eq(&self.inner.identity, &token.set_identity)
+                    && owner.generation == token.generation =>
+            {
+                owner.workspace.clone()
+            }
+            _ => return Err(external_error("invalid or stale deferred owner token")),
+        };
         for declaration in &declarations {
             if let Some((existing_owner, _)) = guard.snapshot.entries.get(declaration.name()) {
                 if *existing_owner != token.owner_id {
-                    return Err(external_error("deferred tool name owned by another owner"));
+                    return Err(external_error("deferred tool name owned by global owner"));
+                }
+            }
+            if let Some(ws) = workspace.as_ref() {
+                if let Some(existing_owner) = guard
+                    .scoped_entries
+                    .get(ws)
+                    .and_then(|entries| entries.get(declaration.name()))
+                    .map(|(owner_id, _)| *owner_id)
+                {
+                    if existing_owner != token.owner_id {
+                        return Err(external_error(
+                            "deferred tool name owned by another owner in workspace partition",
+                        ));
+                    }
                 }
             }
         }
@@ -201,22 +238,40 @@ impl DeferredToolSet {
             .checked_add(1)
             .ok_or_else(|| limit_error("deferred set revision"))?;
 
-        let mut next_entries: BTreeMap<String, (u64, DeferredToolDeclaration)> = guard
+        let mut next_global: BTreeMap<String, (u64, DeferredToolDeclaration)> = guard
             .snapshot
             .entries
             .iter()
             .filter(|(_, (owner_id, _))| *owner_id != token.owner_id)
             .map(|(name, (owner_id, declaration))| (name.clone(), (*owner_id, declaration.clone())))
             .collect();
-        for declaration in declarations {
-            next_entries.insert(declaration.name().to_string(), (token.owner_id, declaration));
+        if workspace.is_none() {
+            for declaration in &declarations {
+                next_global.insert(
+                    declaration.name().to_string(),
+                    (token.owner_id, declaration.clone()),
+                );
+            }
+        }
+        if let Some(ws) = workspace.as_ref() {
+            let partition = guard.scoped_entries.entry(ws.clone()).or_default();
+            partition.retain(|_, (owner_id, _)| *owner_id != token.owner_id);
+            for declaration in declarations {
+                partition.insert(declaration.name().to_string(), (token.owner_id, declaration));
+            }
+            if partition.is_empty() {
+                guard.scoped_entries.remove(ws);
+            }
         }
         let retired_snapshot = guard.snapshot.clone();
-        guard.owners.insert(token.owner_id, next_owner_generation);
+        guard.owners.insert(
+            token.owner_id,
+            DeferredToolOwnerState { generation: next_owner_generation, workspace },
+        );
         guard.revision = next_revision;
         guard.snapshot = DeferredToolSnapshot {
             revision: next_revision,
-            entries: Arc::new(next_entries),
+            entries: Arc::new(next_global),
         };
         drop(guard);
         drop(retired_snapshot);
@@ -234,6 +289,31 @@ impl DeferredToolSet {
 
     pub fn snapshot(&self) -> DeferredToolSnapshot {
         lock_unpoisoned(&self.inner.state).snapshot.clone()
+    }
+
+    pub fn get_for_scope(&self, scope: &Scope, name: &str) -> Option<DeferredToolDeclaration> {
+        self.snapshot_for_scope(scope).get(name)
+    }
+
+    pub fn snapshot_for_scope(&self, scope: &Scope) -> DeferredToolSnapshot {
+        let directory = scope
+            .get_inherited(&crate::keys::SESSION_META)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.directory);
+        let guard = lock_unpoisoned(&self.inner.state);
+        let mut entries = (*guard.snapshot.entries).clone();
+        if let Some(ws) = directory.as_ref() {
+            if let Some(partition) = guard.scoped_entries.get(ws) {
+                for (name, entry) in partition {
+                    entries.entry(name.clone()).or_insert_with(|| entry.clone());
+                }
+            }
+        }
+        DeferredToolSnapshot {
+            revision: guard.revision,
+            entries: Arc::new(entries),
+        }
     }
 }
 
@@ -514,6 +594,10 @@ impl ProjectedNativeToolSet {
 pub trait DeferredToolPresentationPolicy: Send + Sync {
     fn tool_mode(&self, deferred_name: &str) -> DeferredToolMode;
     fn always_show_schema(&self) -> bool;
+
+    fn tool_mode_for_scope(&self, _scope: &Scope, deferred_name: &str) -> DeferredToolMode {
+        self.tool_mode(deferred_name)
+    }
 }
 
 /// Provider-confirmed detail-read selection authority (sole method `confirm_detail_read`).
@@ -796,5 +880,200 @@ mod tests {
         assert!(clone.try_settle(second));
         drop(receipt);
         assert_eq!(clone.outcome("call-2").map(|r| r.output), Some("unrelated".into()));
+    }
+
+    fn scope_for_workspace(directory: Option<&str>) -> Scope {
+        let root = Scope::new_root(Default::default());
+        let session = root.fork();
+        session.set_local(
+            &crate::keys::SESSION_META,
+            crate::SessionMeta {
+                session_id: SessionId("s-w08".into()),
+                title: None,
+                directory: directory.map(std::path::PathBuf::from),
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            },
+        );
+        session
+    }
+
+    #[test]
+    fn w08_scoped_partitions_isolate_workspaces_and_none_directory() {
+        let set = DeferredToolSet::new();
+        let registry = ToolRegistry::new();
+        let ws_a = std::path::Path::new("/canonical/ws-a");
+        let ws_b = std::path::Path::new("/canonical/ws-b");
+        let owner_a = set.create_scoped_owner(ws_a);
+        let owner_b = set.create_scoped_owner(ws_b);
+        let global = set.create_owner();
+
+        let decl_a = declaration("ws-same");
+        let decl_b = declaration("ws-same");
+        let token_a = set.replace_owner(&registry, &owner_a, vec![decl_a.clone(), declaration("ws-only-a")]).unwrap();
+        let token_b = set.replace_owner(&registry, &owner_b, vec![decl_b.clone()]).unwrap();
+        assert_ne!(decl_a.version(), decl_b.version());
+
+        // Legacy global-only views fail closed and never expose scoped entries.
+        assert!(set.get("ws-same").is_none());
+        assert!(set.snapshot().get("ws-only-a").is_none());
+
+        let global_decl = declaration("ws-global");
+        set.replace_owner(&registry, &global, vec![global_decl.clone()]).unwrap();
+
+        let scope_a = scope_for_workspace(Some("/canonical/ws-a"));
+        let scope_b = scope_for_workspace(Some("/canonical/ws-b"));
+        let scope_none = scope_for_workspace(None);
+        let bare_scope = Scope::new_root(Default::default());
+
+        assert_eq!(set.get_for_scope(&scope_a, "ws-same").map(|d| d.version()), Some(decl_a.version()));
+        assert_eq!(set.get_for_scope(&scope_b, "ws-same").map(|d| d.version()), Some(decl_b.version()));
+        assert!(set.get_for_scope(&scope_a, "ws-only-a").is_some());
+        assert!(set.get_for_scope(&scope_b, "ws-only-a").is_none());
+        assert!(set.get_for_scope(&scope_none, "ws-same").is_none());
+        assert!(set.get_for_scope(&bare_scope, "ws-same").is_none());
+        assert_eq!(set.get_for_scope(&scope_none, "ws-global").map(|d| d.version()), Some(global_decl.version()));
+        assert_eq!(set.get_for_scope(&scope_b, "ws-global").map(|d| d.version()), Some(global_decl.version()));
+
+        // Empty replacement revokes only that owner's partition entries.
+        set.replace_owner(&registry, &token_a, Vec::new()).unwrap();
+        assert!(set.get_for_scope(&scope_a, "ws-same").is_none());
+        assert!(set.get_for_scope(&scope_a, "ws-only-a").is_none());
+        assert_eq!(set.get_for_scope(&scope_b, "ws-same").map(|d| d.version()), Some(decl_b.version()));
+        assert_eq!(set.get_for_scope(&scope_a, "ws-global").map(|d| d.version()), Some(global_decl.version()));
+        assert!(set.replace_owner(&registry, &owner_a, vec![declaration("ws-same")]).is_err());
+        let _ = token_b;
+    }
+
+    #[test]
+    fn w08_alias_collision_both_orders_global_priority_and_cutover() {
+        let registry = ToolRegistry::new();
+
+        // Order 1: global first -> scoped collision with global rejected with zero mutation.
+        let set = DeferredToolSet::new();
+        let global = set.create_owner();
+        let global_x = declaration("ws-x");
+        set.replace_owner(&registry, &global, vec![global_x.clone()]).unwrap();
+        let scoped = set.create_scoped_owner(std::path::Path::new("/ws/a"));
+        let keep = declaration("ws-keep");
+        let scoped_tok = set.replace_owner(&registry, &scoped, vec![keep.clone()]).unwrap();
+        let rev_before = set.snapshot().revision();
+        assert!(set.replace_owner(&registry, &scoped_tok, vec![keep.clone(), declaration("ws-x")]).is_err());
+        assert_eq!(set.snapshot().revision(), rev_before);
+        let scope_a = scope_for_workspace(Some("/ws/a"));
+        assert!(set.get_for_scope(&scope_a, "ws-x").map(|d| d.version()) == Some(global_x.version()));
+        assert!(set.get_for_scope(&scope_a, "ws-keep").is_some());
+        // Same-partition other-owner collision is also rejected without touching prior state.
+        let other_scoped = set.create_scoped_owner(std::path::Path::new("/ws/a"));
+        assert!(set.replace_owner(&registry, &other_scoped, vec![declaration("ws-keep")]).is_err());
+        assert_eq!(set.get_for_scope(&scope_a, "ws-keep").map(|d| d.version()), Some(keep.version()));
+
+        // Order 2: project first -> late global succeeds and wins any transient overlap.
+        let set2 = DeferredToolSet::new();
+        let project = set2.create_scoped_owner(std::path::Path::new("/ws/a"));
+        let proj_x = declaration("ws-x");
+        let proj_keep = declaration("ws-keep");
+        let proj_tok = set2.replace_owner(&registry, &project, vec![proj_x.clone(), proj_keep.clone()]).unwrap();
+        let scope_a2 = scope_for_workspace(Some("/ws/a"));
+        assert_eq!(set2.get_for_scope(&scope_a2, "ws-x").map(|d| d.version()), Some(proj_x.version()));
+
+        let global2 = set2.create_owner();
+        let late_global_x = declaration("ws-x");
+        let global2_tok = set2.replace_owner(&registry, &global2, vec![late_global_x.clone()]).expect("late global never blocked by scoped");
+        assert_eq!(set2.get("ws-x").map(|d| d.version()), Some(late_global_x.version()));
+        assert_eq!(set2.get_for_scope(&scope_a2, "ws-x").map(|d| d.version()), Some(late_global_x.version()));
+        assert_eq!(set2.snapshot_for_scope(&scope_a2).get("ws-x").map(|d| d.version()), Some(late_global_x.version()));
+
+        // Publisher cutover omits only colliding alias; non-colliding project tool stays.
+        let proj_tok2 = set2.replace_owner(&registry, &proj_tok, vec![proj_keep.clone()]).unwrap();
+        assert_eq!(set2.get_for_scope(&scope_a2, "ws-x").map(|d| d.version()), Some(late_global_x.version()));
+        assert_eq!(set2.get_for_scope(&scope_a2, "ws-keep").map(|d| d.version()), Some(proj_keep.version()));
+
+        // Global withdrawal permits later project re-admission; other workspace never sees project names.
+        set2.replace_owner(&registry, &global2_tok, Vec::new()).unwrap();
+        let proj_tok3 = set2.replace_owner(&registry, &proj_tok2, vec![proj_x.clone(), proj_keep.clone()]).unwrap();
+        assert_eq!(set2.get_for_scope(&scope_a2, "ws-x").map(|d| d.version()), Some(proj_x.version()));
+        let scope_b2 = scope_for_workspace(Some("/ws/b"));
+        assert!(set2.get_for_scope(&scope_b2, "ws-keep").is_none());
+        let _ = proj_tok3;
+    }
+
+    #[test]
+    fn w08_lost_hint_withdrawal_and_live_selection_eligibility() {
+        let set = DeferredToolSet::new();
+        let registry = ToolRegistry::new();
+        let project = set.create_scoped_owner(std::path::Path::new("/ws/a"));
+        let decl = declaration("ws-pick");
+        let sibling = declaration("ws-pick-sib");
+        let token = set.replace_owner(&registry, &project, vec![decl.clone(), sibling.clone()]).unwrap();
+        let scope_a = scope_for_workspace(Some("/ws/a"));
+        let overlay = ToolOverlay::new();
+
+        let selections = NativeToolSelections::new(SessionId("s-w08-sel".into()));
+        selections.select(&decl, Some("mcp://schemas/ref".into())).unwrap();
+        selections.select(&sibling, None).unwrap();
+        let sel_snap = selections.snapshot();
+        let deferred_snap = set.snapshot_for_scope(&scope_a);
+        assert!(selections.resolve_selected_tool(&registry, &deferred_snap, "ws-pick", &overlay, None).is_some());
+        assert_eq!(selections.resolve_eligible(&registry, &deferred_snap, &overlay, None).len(), 2);
+        let projected = ProjectedNativeToolSet::new(sel_snap.iter().cloned().collect()).unwrap();
+        assert!(projected.resolve_projected_tool(&registry, &deferred_snap, &sel_snap, "ws-pick", &overlay, None).is_some());
+
+        // Live registry reservation blocks only that name at lookup; dropping the handle never releases it.
+        let reservation = registry.reserve("ws-pick").unwrap();
+        let fresh = set.snapshot_for_scope(&scope_a);
+        assert!(selections.resolve_selected_tool(&registry, &fresh, "ws-pick", &overlay, None).is_none());
+        let eligible = selections.resolve_eligible(&registry, &fresh, &overlay, None);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].name(), "ws-pick-sib");
+        drop(reservation);
+        assert!(selections.resolve_selected_tool(&registry, &set.snapshot_for_scope(&scope_a), "ws-pick", &overlay, None).is_none());
+
+        // Partial withdrawal without any hint/callback: fresh scope views and resolvers omit only withdrawn alias.
+        set.replace_owner(&registry, &token, vec![sibling.clone()]).unwrap();
+        assert!(set.get_for_scope(&scope_a, "ws-pick").is_none());
+        let withdrawn_view = set.snapshot_for_scope(&scope_a);
+        assert!(selections.resolve_selected_tool(&registry, &withdrawn_view, "ws-pick", &overlay, None).is_none());
+        assert!(projected.resolve_projected_tool(&registry, &withdrawn_view, &sel_snap, "ws-pick", &overlay, None).is_none());
+        assert!(selections.resolve_selected_tool(&registry, &withdrawn_view, "ws-pick-sib", &overlay, None).is_some());
+        assert!(selections.snapshot().get("ws-pick").is_some(), "stale selection is omitted, never silently refreshed");
+        assert!(set.replace_owner(&registry, &token, vec![decl]).is_err());
+    }
+
+    #[test]
+    fn w08_presentation_policy_tool_mode_for_scope_seam() {
+        struct GlobalOnly;
+        impl DeferredToolPresentationPolicy for GlobalOnly {
+            fn tool_mode(&self, deferred_name: &str) -> DeferredToolMode {
+                if deferred_name == "ws-dyn" { DeferredToolMode::Dynamic } else { DeferredToolMode::Auto }
+            }
+            fn always_show_schema(&self) -> bool { false }
+        }
+        struct ScopedOverride;
+        impl DeferredToolPresentationPolicy for ScopedOverride {
+            fn tool_mode(&self, _deferred_name: &str) -> DeferredToolMode { DeferredToolMode::Auto }
+            fn always_show_schema(&self) -> bool { true }
+            fn tool_mode_for_scope(&self, scope: &Scope, deferred_name: &str) -> DeferredToolMode {
+                let ws = scope.get_inherited(&crate::keys::SESSION_META).ok().flatten().and_then(|m| m.directory);
+                if ws.as_deref() == Some(std::path::Path::new("/ws/a")) && deferred_name == "ws-native" {
+                    DeferredToolMode::Native
+                } else {
+                    self.tool_mode(deferred_name)
+                }
+            }
+        }
+
+        let policy: Arc<dyn DeferredToolPresentationPolicy> = Arc::new(GlobalOnly);
+        let scope_a = scope_for_workspace(Some("/ws/a"));
+        assert_eq!(policy.tool_mode_for_scope(&scope_a, "ws-dyn"), DeferredToolMode::Dynamic);
+        assert_eq!(policy.tool_mode_for_scope(&scope_a, "ws-native"), DeferredToolMode::Auto);
+
+        let policy: Arc<dyn DeferredToolPresentationPolicy> = Arc::new(ScopedOverride);
+        let scope_b = scope_for_workspace(Some("/ws/b"));
+        assert_eq!(policy.tool_mode_for_scope(&scope_a, "ws-native"), DeferredToolMode::Native);
+        assert_eq!(policy.tool_mode_for_scope(&scope_b, "ws-native"), DeferredToolMode::Auto);
+        assert!(policy.always_show_schema());
     }
 }
