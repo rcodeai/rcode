@@ -1,10 +1,11 @@
+use crate::workspace;
 use rcode_config_contract::{
-    parse_editor_path, BindingRegistry, ConfigEditor, InputSyntax, MapKeyCompletion,
+    parse_editor_path, BindingRegistry, ConfigEditor, ConfigScope, InputSyntax, MapKeyCompletion,
     PresentationMetadata, SafePathCandidate, UnknownFields,
 };
 use rcode_core::Scope;
 use rcode_protocol::{
-    classify_command_name, parse_command, CommandHistory, CommandInputContext, CommandInputSource,
+    classify_command_name, parse_command, CommandContext, CommandHistory, CommandInputContext, CommandInputSource,
     CommandInvocation, CommandRawSyntaxSource, CommandSpec, RawArraySyntax, RawFloatSyntax,
     RawIntegerSyntax, RawMapKeyCompletion, RawMapKeySyntax, RawMapSyntax, RawObjectFieldSyntax,
     RawObjectSyntax, RawOneOfSyntax, RawSyntax, RawSyntaxEntry, RawUnknownFields,
@@ -177,7 +178,16 @@ fn spelling_boundaries(path: &str) -> Vec<SegmentBoundary> {
     boundaries
 }
 
-const SHOW_LONG_OPTIONS: [&str; 5] = ["--source", "--apply", "--pending", "--origin", "--default"];
+const SHOW_LONG_OPTIONS: [&str; 8] = [
+    "--source",
+    "--apply",
+    "--pending",
+    "--origin",
+    "--default",
+    "--effective-origin",
+    "--scope",
+    "--target",
+];
 
 // Mirrors option scanning for completion context: show options may appear anywhere alongside the
 // optional path, and only positional words select the path slot.
@@ -207,7 +217,7 @@ fn positional_preceding(context: &CommandInputContext) -> (Vec<&str>, bool) {
         positional.push(word);
         index += 1;
     }
-    if positional.first().copied() == Some("show") {
+    if matches!(positional.first().copied(), Some("show" | "set" | "unset")) {
         return (positional, pending_value);
     }
     (words, false)
@@ -355,8 +365,10 @@ pub(super) async fn input_sources_for_input(scope: &Scope, context: &CommandInpu
     let mut keys = Vec::new();
     if let Some((_, parent)) = path_position(context) {
         if opted_root(&catalog, &parent).is_some() {
-            if let Some(editor) = scope.service::<dyn ConfigEditor>() {
-                if let Ok(candidates) = editor.complete_path(&parent).await {
+            if let (Some(ws_scope), Some(editor)) =
+                (completion_workspace_scope(scope).await, scope.service::<dyn ConfigEditor>())
+            {
+                if let Ok(candidates) = editor.complete_path_scoped(&parent, ws_scope).await {
                     keys = candidates.into_iter().find(|candidate| candidate.path.segments() == parent)
                         .map_or_else(Vec::new, |candidate| candidate.configured_keys);
                 }
@@ -366,9 +378,20 @@ pub(super) async fn input_sources_for_input(scope: &Scope, context: &CommandInpu
     path_candidates(&catalog, context, &keys)
 }
 
+/// Resolves the workspace completion scope only from the child Scope's trusted CommandContext.
+async fn completion_workspace_scope(scope: &Scope) -> Option<ConfigScope> {
+    let session_id = scope.service::<CommandContext>()?.session_id.clone()?;
+    let canonical_cwd = workspace::active_workspace_cwd(scope, Some(&session_id)).await?;
+    Some(ConfigScope::Workspace { canonical_cwd })
+}
+
 fn selected_path(context: &CommandInputContext) -> Option<&str> {
-    (context.preceding.first().map(String::as_str) == Some("set"))
-        .then(|| context.preceding.get(1).map(String::as_str)).flatten()
+    let (positional, _) = positional_preceding(context);
+    if positional.first().copied() == Some("set") {
+        positional.get(1).copied()
+    } else {
+        None
+    }
 }
 
 pub(super) fn checkpoint_raw_for_input(scope: &Scope, context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
@@ -397,8 +420,10 @@ pub(super) async fn raw_for_input(scope: &Scope, context: &CommandInputContext) 
         || selected_path(context) != Some(marker.key_value.as_str()) { return sources; }
     let Ok(path) = parse_editor_path(&marker.key_value) else { return sources };
     if opted_root(&catalog, path.segments()).is_none() { return sources; }
-    if let Some(editor) = scope.service::<dyn ConfigEditor>() {
-        if let Ok(candidates) = editor.complete_path(path.segments()).await {
+    if let (Some(ws_scope), Some(editor)) =
+        (completion_workspace_scope(scope).await, scope.service::<dyn ConfigEditor>())
+    {
+        if let Ok(candidates) = editor.complete_path_scoped(path.segments(), ws_scope).await {
             if let Some(entry) = sources.first_mut().and_then(|source| source.entries.first_mut()) {
                 entry.configured_keys = candidates.into_iter()
                     .find(|candidate| candidate.path.segments() == path.segments())
@@ -559,7 +584,7 @@ pub(super) fn refine_history(
     };
 
     let action = argument(&invocation, "action").map(|argument| argument.value.as_str());
-    if action == Some("set") {
+    if action == Some("set") || invocation.options.iter().any(|option| option.name == "target") {
         return process_only(eligibility);
     }
     if matches!(action, Some("show" | "unset")) {

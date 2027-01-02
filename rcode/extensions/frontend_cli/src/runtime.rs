@@ -3175,11 +3175,17 @@ impl Ui {
             .registered_caller_for_input(input)
             .is_some()
         {
-            self.command_inputs = Arc::new(
-                self.command_registry
-                    .command_inputs_at(&self.scope, input, cursor)
-                    .await,
-            );
+            let completion_scope = self.scope.fork();
+            completion_scope.register_service::<CommandContext>(Arc::new(CommandContext {
+                session_id: lock(&self.state).focused.clone(),
+                ..CommandContext::default()
+            }))?;
+            let inputs = self
+                .command_registry
+                .command_inputs_at(&completion_scope, input, cursor)
+                .await;
+            drop(completion_scope);
+            self.command_inputs = Arc::new(inputs);
         }
         self.command_inputs_key = Some((input.to_string(), cursor));
         Ok(())
@@ -7444,6 +7450,7 @@ impl Ui {
             .await
     }
 
+    #[cfg(test)]
     async fn render_operation_message(
         &mut self,
         message: &rcode_protocol::OperationMessage,
@@ -7708,6 +7715,17 @@ impl Ui {
         self.pending_confirmation = None;
         self.surface.set_input_preview_generation(None);
     }
+
+    fn clear_consumed_ingress_confirmation(&mut self, generation: u64) {
+        if self
+            .pending_confirmation
+            .as_ref()
+            .is_some_and(|pending| pending.generation == generation)
+        {
+            self.pending_confirmation = None;
+            self.surface.set_input_preview_generation(None);
+        }
+    }
     async fn write_private_command_message(&mut self, text: &str) -> CoreResult<()> {
         self.write_local_message(LocalMessage::PrivateCommand(CommandOutput::presented(
             Presentation::message(text),
@@ -7784,16 +7802,18 @@ impl Ui {
                 })
             })
             && self.command_caller.has_confirmation();
-        if confirmation_matches {
-            self.pending_confirmation = None;
-            self.surface.set_input_preview_generation(None);
-        } else if !reload_terminal
-            && (confirmation != CommandConfirmation::Confirm
-                || self.pending_confirmation.is_none()
-                || !self.command_caller.has_confirmation())
-        {
-            self.discard_pending_confirmation();
-        }
+        let ingress_confirm_generation = if confirmation_matches {
+            preview_generation
+        } else {
+            if !reload_terminal
+                && (confirmation != CommandConfirmation::Confirm
+                    || self.pending_confirmation.is_none()
+                    || !self.command_caller.has_confirmation())
+            {
+                self.discard_pending_confirmation();
+            }
+            None
+        };
         let confirmation_unarmed =
             confirmation == CommandConfirmation::Confirm && !confirmation_matches;
         if confirmation_unarmed {
@@ -7880,6 +7900,7 @@ impl Ui {
                             registry,
                             help_syntax,
                             confirmation,
+                            ingress_confirm_generation,
                         )
                         .await;
                 }
@@ -8680,6 +8701,7 @@ impl Ui {
         prepared: PreparedCommand,
         command_name: String,
         confirmation: CommandConfirmation,
+        ingress_confirm_generation: Option<u64>,
     ) -> CoreResult<LineOutcome> {
         let reload_action = prepared.terminal() == CommandTerminal::Reload;
         if self.control.is_latched() {
@@ -8793,6 +8815,10 @@ impl Ui {
             } else {
                 self.discard_pending_confirmation();
             }
+        } else if let Some(generation) = ingress_confirm_generation {
+            if !self.command_caller.has_confirmation() {
+                self.clear_consumed_ingress_confirmation(generation);
+            }
         } else if !reload_action {
             self.discard_pending_confirmation();
         }
@@ -8812,6 +8838,7 @@ impl Ui {
         registry: Arc<CommandRegistry>,
         help_syntax: Option<CommandSyntax>,
         confirmation: CommandConfirmation,
+        ingress_confirm_generation: Option<u64>,
     ) -> CoreResult<LineOutcome> {
         let feedback = prepared.feedback();
         let kind = prepared.kind();
@@ -8820,7 +8847,13 @@ impl Ui {
             Some(rcode_protocol::RegisteredCommand::Caller(_))
         ) {
             return self
-                .dispatch_caller_command(registry, prepared, name, confirmation)
+                .dispatch_caller_command(
+                    registry,
+                    prepared,
+                    name,
+                    confirmation,
+                    ingress_confirm_generation,
+                )
                 .await;
         }
         let reload_action =
@@ -17979,6 +18012,10 @@ mod ws_notice_tests {
 #[cfg(all(test, feature = "tui"))]
 #[path = "focus_tests.rs"]
 mod focus_tests;
+
+#[cfg(test)]
+#[path = "w10_tests.rs"]
+mod w10_tests;
 
 #[cfg(all(test, feature = "tui"))]
 #[path = "tool_preview_tests.rs"]

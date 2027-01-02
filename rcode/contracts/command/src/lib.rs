@@ -495,8 +495,42 @@ pub fn config_command_spec() -> CommandSpec {
     for index in [0, 1, 2, 4, 5, 6] {
         spec.grammar.alternatives[index].input_policy = Some(persistent_policy);
     }
-    spec.grammar.alternatives[1].options = config_show_options();
+    let mut show_options = config_show_options();
+    show_options.push(config_scope_option());
+    spec.grammar.alternatives[1].options = show_options;
+    spec.grammar.alternatives[2].options = vec![config_scope_option()];
+    for index in [3, 4, 5] {
+        spec.grammar.alternatives[index].options = vec![config_target_option()];
+    }
     spec
+}
+
+fn config_scope_option() -> CommandOptionSpec {
+    choice_option(
+        "scope",
+        "Select configuration scope",
+        &[
+            ("global", "Use the global configuration scope"),
+            (
+                "workspace",
+                "Use the attached session workspace configuration scope",
+            ),
+        ],
+    )
+}
+
+fn config_target_option() -> CommandOptionSpec {
+    choice_option(
+        "target",
+        "Select the project configuration file target",
+        &[
+            (
+                "project-shared",
+                "Target the shared project configuration file",
+            ),
+            ("project-local", "Target the local project configuration file"),
+        ],
+    )
 }
 
 /// Returns the canonical descriptor for Agent's `/inject` command.
@@ -712,6 +746,14 @@ fn config_show_options() -> Vec<CommandOptionSpec> {
                 ("environment-override", "Value from an environment override"),
                 ("extension-override", "Value from an extension override"),
                 ("temporary-overlay", "Value from a temporary overlay"),
+                (
+                    "project-shared",
+                    "Value from project-shared configuration sources",
+                ),
+                (
+                    "project-local",
+                    "Value from project-local configuration sources",
+                ),
             ],
         ),
         choice_option(
@@ -732,6 +774,15 @@ fn config_show_options() -> Vec<CommandOptionSpec> {
         ),
         config_show_boolean_option("origin", "Filter settings by origin field presence"),
         config_show_boolean_option("default", "Filter settings by default field presence"),
+        choice_option(
+            "effective-origin",
+            "Filter settings by effective origin",
+            &[
+                ("global", "Effective origin is global"),
+                ("workspace", "Effective origin is workspace"),
+                ("mixed", "Effective origin is mixed"),
+            ],
+        ),
     ]
 }
 
@@ -1649,7 +1700,33 @@ mod tests {
         for index in [0, 1, 2, 4, 5, 6] {
             expected.grammar.alternatives[index].input_policy = Some(persistent_policy);
         }
-        expected.grammar.alternatives[1].options = vec![
+        let scope_option = || {
+            expected_choice_option(
+                "scope",
+                "Select configuration scope",
+                &[
+                    ("global", "Use the global configuration scope"),
+                    (
+                        "workspace",
+                        "Use the attached session workspace configuration scope",
+                    ),
+                ],
+            )
+        };
+        let target_option = || {
+            expected_choice_option(
+                "target",
+                "Select the project configuration file target",
+                &[
+                    (
+                        "project-shared",
+                        "Target the shared project configuration file",
+                    ),
+                    ("project-local", "Target the local project configuration file"),
+                ],
+            )
+        };
+        let mut show_options = vec![
             expected_choice_option(
                 "source",
                 "Filter settings by their effective source",
@@ -1664,6 +1741,14 @@ mod tests {
                     ),
                     ("extension-override", "Value from an extension override"),
                     ("temporary-overlay", "Value from a temporary overlay"),
+                    (
+                        "project-shared",
+                        "Value from project-shared configuration sources",
+                    ),
+                    (
+                        "project-local",
+                        "Value from project-local configuration sources",
+                    ),
                 ],
             ),
             expected_choice_option(
@@ -1702,7 +1787,22 @@ mod tests {
                     ("false", "Match when the field is known absent"),
                 ],
             ),
+            expected_choice_option(
+                "effective-origin",
+                "Filter settings by effective origin",
+                &[
+                    ("global", "Effective origin is global"),
+                    ("workspace", "Effective origin is workspace"),
+                    ("mixed", "Effective origin is mixed"),
+                ],
+            ),
         ];
+        show_options.push(scope_option());
+        expected.grammar.alternatives[1].options = show_options;
+        expected.grammar.alternatives[2].options = vec![scope_option()];
+        for index in [3, 4, 5] {
+            expected.grammar.alternatives[index].options = vec![target_option()];
+        }
         let config = config_command_spec();
         assert_eq!(config, expected);
 
@@ -2149,6 +2249,8 @@ mod tests {
             "environment-override",
             "extension-override",
             "temporary-overlay",
+            "project-shared",
+            "project-local",
         ] {
             let input = format!("/config show ui.title --source {source}");
             let invocation = parse(&input);
@@ -2236,6 +2338,17 @@ mod tests {
             "/config save --pending true",
             "/config reload --source file",
             "/config --source file",
+            "/config show --effective-origin",
+            "/config show --effective-origin local",
+            "/config show --effective-origin true",
+            "/config show --effective-origin global --effective-origin mixed",
+            "/config show --origin global",
+            "/config show --scope",
+            "/config show --scope local",
+            "/config show --scope global --scope workspace",
+            "/config status --scope",
+            "/config status --scope local",
+            "/config set --scope global ui.title value",
         ] {
             assert_rejected(&spec, input);
         }
@@ -2323,6 +2436,8 @@ mod tests {
             "--pending",
             "--origin",
             "--default",
+            "--effective-origin",
+            "--scope",
         ];
         for input in ["/", "/co", "/config"] {
             let result = completion(input);
@@ -2407,6 +2522,8 @@ mod tests {
             ("--pending", "Filter settings by pending field presence"),
             ("--origin", "Filter settings by origin field presence"),
             ("--default", "Filter settings by default field presence"),
+            ("--effective-origin", "Filter settings by effective origin"),
+            ("--scope", "Select configuration scope"),
         ] {
             assert_eq!(description("/config show ", option), text);
             assert_eq!(description("/config show --", option), text);
@@ -2428,11 +2545,19 @@ mod tests {
             ),
             ("extension-override", "Value from an extension override"),
             ("temporary-overlay", "Value from a temporary overlay"),
+            (
+                "project-shared",
+                "Value from project-shared configuration sources",
+            ),
+            (
+                "project-local",
+                "Value from project-local configuration sources",
+            ),
         ] {
             assert_eq!(description("/config show --source ", value), text);
         }
         let source_candidates = offered("/config show --source ");
-        assert_eq!(source_candidates.len(), 7, "{source_candidates:?}");
+        assert_eq!(source_candidates.len(), 9, "{source_candidates:?}");
         assert!(!has("/config show --source ", "session-override"));
         assert!(!has("/config show --source ", "agent-override"));
         assert!(!has("/config show --source session", "session-override"));
@@ -2490,4 +2615,330 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn w10_config_alternatives_and_workspace_options_match_contract() {
+        let spec = config_command_spec();
+        assert_eq!(spec.grammar.alternatives.len(), 7);
+        let expected_actions = ["", "show", "status", "set", "unset", "save", "reload"];
+        for (index, action) in expected_actions.iter().enumerate() {
+            let alternative = &spec.grammar.alternatives[index];
+            if index == 0 {
+                assert!(alternative.arguments.is_empty());
+            } else {
+                let CommandArgKind::Literal { value, .. } = &alternative.arguments[0].kind else {
+                    panic!("alternative {index} must start with a literal action");
+                };
+                assert_eq!(value, action);
+            }
+            for option in &alternative.options {
+                assert!(!option.repeatable, "option {} must be non-repeatable", option.name);
+                assert!(option.short.is_none());
+                assert_eq!(option.long, option.name);
+                assert!(!option.description.trim().is_empty());
+                let CommandOptionArity::Value { kind, candidate_source } = &option.arity else {
+                    panic!("option {} must take a value", option.name);
+                };
+                assert!(candidate_source.is_none());
+                let CommandArgKind::Choice { values } = kind else {
+                    panic!("option {} must use Choice values", option.name);
+                };
+                assert!(!values.is_empty());
+                for choice in values {
+                    assert!(!choice.value.trim().is_empty());
+                    assert!(!choice.description.trim().is_empty());
+                }
+            }
+        }
+
+        let option_names = |index: usize| -> Vec<&str> {
+            spec.grammar.alternatives[index]
+                .options
+                .iter()
+                .map(|option| option.name.as_str())
+                .collect()
+        };
+        assert!(option_names(0).is_empty());
+        assert_eq!(
+            option_names(1),
+            [
+                "source",
+                "apply",
+                "pending",
+                "origin",
+                "default",
+                "effective-origin",
+                "scope"
+            ]
+        );
+        assert_eq!(option_names(2), ["scope"]);
+        assert_eq!(option_names(3), ["target"]);
+        assert_eq!(option_names(4), ["target"]);
+        assert_eq!(option_names(5), ["target"]);
+        assert!(option_names(6).is_empty());
+
+        for input in [
+            "/config show --scope global",
+            "/config show --scope workspace ui.title --source project-shared --effective-origin workspace",
+            "/config status --scope workspace",
+            "/config status --scope global",
+            "/config set --target project-shared ui.title { a = 1 }",
+            "/config unset --target project-local ui.title",
+            "/config unset ui.title --target project-local",
+            "/config save --target project-shared",
+            "/config save confirm --target project-local",
+            "/config save --target project-local confirm",
+        ] {
+            assert!(parse_command(input, std::slice::from_ref(&spec)).is_ok(), "{input}");
+        }
+
+        for input in [
+            "/config --scope global",
+            "/config reload --scope global",
+            "/config reload --target project-local",
+            "/config show --workspace",
+            "/config show --workspace /tmp/ws",
+            "/config status --workspace /tmp/ws",
+            "/config set --workspace /tmp/ws ui.title 1",
+            "/config unset --workspace /tmp/ws ui.title",
+            "/config save --workspace /tmp/ws",
+            "/config show --dir /tmp/ws",
+            "/config set --dir /tmp/ws ui.title 1",
+            "/config show --target project-shared",
+            "/config status --target project-local",
+            "/config set --scope workspace ui.title 1",
+            "/config unset ui.title --scope workspace",
+            "/config save --scope workspace",
+            "/config set --target shared ui.title 1",
+            "/config set --target local ui.title 1",
+            "/config unset --target shared ui.title",
+            "/config save --target local",
+            "/config save confirm --target shared",
+            "/config set --target ui.title 1",
+            "/config set --target project-shared --target project-local ui.title 1",
+            "/config unset ui.title --target project-shared --target project-local",
+            "/config save --target project-shared --target project-local",
+        ] {
+            // RawRemainder swallows trailing text on `set` after the path, so rejections
+            // above must place the offending option before the raw value slot.
+            assert_rejected(&spec, input);
+        }
+    }
+
+    #[test]
+    fn w10_config_raw_toml_terminator_and_history_echo_safety() {
+        let spec = config_command_spec();
+        let parse = |input: &str| {
+            parse_command(input, std::slice::from_ref(&spec))
+                .unwrap_or_else(|_| panic!("expected parse: {input}"))
+        };
+
+        let invocation = parse("/config set --target project-local ui.title { value = \"--target project-shared\" }");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [
+                ("action", "set"),
+                ("path", "ui.title"),
+                ("value", "{ value = \"--target project-shared\" }"),
+            ]
+        );
+        assert_eq!(option_pairs(&invocation), [("target", Some("project-local"))]);
+
+        // Once the raw remainder starts, apparent options are verbatim raw TOML text.
+        let invocation = parse("/config set ui.title --target project-local");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [
+                ("action", "set"),
+                ("path", "ui.title"),
+                ("value", "--target project-local"),
+            ]
+        );
+        assert!(invocation.options.is_empty());
+
+        let invocation = parse("/config set -- ui.title -- -1");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [("action", "set"), ("path", "ui.title"), ("value", "-- -1")]
+        );
+        assert!(invocation.options.is_empty());
+
+        let invocation = parse("/config set --target project-shared -- -dash.key = \"unterminated");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [
+                ("action", "set"),
+                ("path", "-dash.key"),
+                ("value", "= \"unterminated"),
+            ]
+        );
+        assert_eq!(option_pairs(&invocation), [("target", Some("project-shared"))]);
+
+        let invocation = parse("/config unset -- --target");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [("action", "unset"), ("path", "--target")]
+        );
+        assert!(invocation.options.is_empty());
+
+        let process_policy = CommandInputPolicy {
+            history: CommandHistory::Process,
+            echo: false,
+        };
+        let persistent_policy = CommandInputPolicy {
+            history: CommandHistory::Persistent,
+            echo: false,
+        };
+        for input in [
+            "/config set ui.title 1",
+            "/config set --target project-shared ui.title 1",
+            "/config show --scope bogus",
+            "/config status --scope",
+            "/config set --workspace /tmp ui.title 1",
+            "/config save --target shared",
+            "/config save --target project-local --target project-shared",
+        ] {
+            assert_eq!(
+                rcode_protocol::command_input_policy(input, std::slice::from_ref(&spec)),
+                process_policy,
+                "{input}"
+            );
+        }
+        for input in [
+            "/config",
+            "/config show --scope workspace --source project-local",
+            "/config status --scope workspace",
+            "/config unset ui.title --target project-local",
+            "/config save --target project-local confirm",
+            "/config reload",
+        ] {
+            let policy = rcode_protocol::command_input_policy(
+                input,
+                std::slice::from_ref(&spec),
+            );
+            assert_eq!(policy.echo, false, "{input}");
+            assert_eq!(policy.history, persistent_policy.history, "{input}");
+        }
+    }
+
+    #[test]
+    fn w10_config_completion_workspace_options_and_raw_tail_safety() {
+        let config = config_command_spec();
+        let commands = [config];
+        let context = CommandCompletionContext {
+            contextual_candidates: BTreeMap::from([(
+                "config_paths".to_string(),
+                vec![CommandCandidateValue {
+                    value: "ui.title".to_string(),
+                    label: "ui.title".to_string(),
+                    description: "Window title".to_string(),
+                }],
+            )]),
+            ..CommandCompletionContext::default()
+        };
+        let completion = |input: &str| {
+            rcode_protocol::complete_input(input, input.len(), &commands, &context)
+                .unwrap_or_else(|| panic!("missing completions for {input:?}"))
+        };
+        let offered = |input: &str| -> Vec<String> {
+            completion(input)
+                .candidates
+                .into_iter()
+                .map(|candidate| candidate.insert_text)
+                .collect()
+        };
+        let has = |input: &str, insert_text: &str| {
+            offered(input).iter().any(|item| item == insert_text)
+        };
+        let description = |input: &str, insert_text: &str| {
+            completion(input)
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.insert_text == insert_text)
+                .unwrap_or_else(|| panic!("missing {insert_text:?} for {input:?}"))
+                .description
+        };
+
+        for input in [
+            "/config ",
+            "/config show ",
+            "/config status ",
+            "/config set ",
+            "/config unset ",
+            "/config save ",
+            "/config reload ",
+        ] {
+            assert!(!has(input, "--workspace"), "{input}");
+            assert!(!offered(input).iter().any(|item| item.contains("workspace")), "{input}");
+        }
+
+        assert!(has("/config show ", "--scope"));
+        assert!(has("/config status ", "--scope"));
+        assert!(!has("/config set ", "--scope"));
+        assert!(!has("/config unset ", "--scope"));
+        assert!(!has("/config save ", "--scope"));
+        assert!(!has("/config reload ", "--scope"));
+
+        assert!(has("/config set ", "--target"));
+        assert!(has("/config unset ", "--target"));
+        assert!(has("/config unset ui.title ", "--target"));
+        assert!(has("/config save ", "--target"));
+        assert!(has("/config save confirm ", "--target"));
+        assert!(!has("/config show ", "--target"));
+        assert!(!has("/config status ", "--target"));
+        assert!(!has("/config reload ", "--target"));
+
+        assert_eq!(description("/config status ", "--scope"), "Select configuration scope");
+        assert_eq!(
+            description("/config save ", "--target"),
+            "Select the project configuration file target"
+        );
+        assert_eq!(
+            description("/config show --scope ", "global"),
+            "Use the global configuration scope"
+        );
+        assert_eq!(
+            description("/config status --scope ", "workspace"),
+            "Use the attached session workspace configuration scope"
+        );
+        assert!(!has("/config show --scope ", "local"));
+        assert!(has("/config show --scope w", "workspace"));
+        assert!(!has("/config show --scope w", "global"));
+
+        assert_eq!(description("/config set --target ", "project-shared"), "Target the shared project configuration file");
+        assert_eq!(description("/config set --target ", "project-local"), "Target the local project configuration file");
+        assert_eq!(offered("/config set --target ").len(), 2);
+        assert!(!has("/config set --target ", "shared"));
+        assert!(!has("/config save --target ", "local"));
+        assert!(has("/config set --target project-s", "project-shared"));
+        assert!(!has("/config set --target project-s", "project-local"));
+
+        assert_eq!(
+            description("/config show --effective-origin ", "global"),
+            "Effective origin is global"
+        );
+        assert_eq!(
+            description("/config show --effective-origin ", "workspace"),
+            "Effective origin is workspace"
+        );
+        assert_eq!(
+            description("/config show --effective-origin ", "mixed"),
+            "Effective origin is mixed"
+        );
+        assert_eq!(offered("/config show --effective-origin ").len(), 3);
+        assert_eq!(offered("/config show --origin ").len(), 2);
+        assert!(!has("/config show --origin ", "global"));
+        assert!(!has("/config ", "--effective-origin"));
+        assert!(!has("/config ", "--scope"));
+
+        assert!(!has("/config status --scope global ", "--scope"));
+        assert!(!has("/config unset ui.title --target project-shared ", "--target"));
+        assert!(!has("/config show --effective-origin global ", "--effective-origin"));
+
+        assert!(!has("/config set ui.title ", "--target"));
+        assert!(!has("/config set ui.title --", "--target"));
+        assert!(!has("/config set ui.title --ta", "--target"));
+        assert!(!has("/config set -- ", "--target"));
+        assert!(!has("/config unset -- ", "--target"));
+        assert!(has("/config set --target project-local ", "ui.title"));
+    }
 }

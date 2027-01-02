@@ -5464,6 +5464,394 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     assert!(!caller.has_confirmation());
 }
 
+#[derive(Clone)]
+struct W10Token {
+    target: String,
+    identity: Arc<u64>,
+}
+
+#[derive(Default)]
+struct W10Shared {
+    nonce: std::sync::atomic::AtomicU64,
+    commits: std::sync::atomic::AtomicUsize,
+    armed_identity: Mutex<Option<usize>>,
+    seen_identity: Mutex<Option<usize>>,
+}
+
+struct W10GuardCommand {
+    spec: CommandSpec,
+    shared: Arc<W10Shared>,
+}
+
+#[async_trait]
+impl CallerCommand for W10GuardCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation {
+        match invocation.arguments[0].value.as_str() {
+            "preview-ws-a" => CommandConfirmation::Preview,
+            value if value.starts_with("confirm-") => CommandConfirmation::Confirm,
+            _ => CommandConfirmation::None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        _ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        use std::sync::atomic::Ordering;
+        let mode = invocation.arguments[0].value.as_str();
+        if mode == "preview-ws-a" {
+            let nonce = self.shared.nonce.fetch_add(1, Ordering::SeqCst);
+            let identity = Arc::new(nonce);
+            *self.shared.armed_identity.lock().expect("identity lock") =
+                Some(Arc::as_ptr(&identity) as usize);
+            caller.set_confirmation(W10Token {
+                target: "ws-a".to_string(),
+                identity,
+            });
+            return Ok(CallerCommandResult {
+                operation_id: None,
+                output: CommandOutput {
+                    content: "preview".to_string(),
+                    is_error: false,
+                    extra: Map::new(),
+                    presentation: None,
+                },
+            });
+        }
+        let mut content = "none".to_string();
+        match mode {
+            "confirm-ws-a" => {
+                if let Some(token) = caller.take_confirmation_if::<W10Token>(|token| {
+                    *self.shared.seen_identity.lock().expect("identity lock") =
+                        Some(Arc::as_ptr(&token.identity) as usize);
+                    token.target == "ws-a"
+                }) {
+                    self.shared.commits.fetch_add(1, Ordering::SeqCst);
+                    content = format!("consumed:{}", *token.identity);
+                }
+            }
+            "confirm-wrong-target" => {
+                if caller
+                    .take_confirmation_if::<W10Token>(|token| {
+                        *self.shared.seen_identity.lock().expect("identity lock") =
+                            Some(Arc::as_ptr(&token.identity) as usize);
+                        token.target == "ws-b"
+                    })
+                    .is_some()
+                {
+                    panic!("ws-b predicate must not match a ws-a token");
+                }
+                content = "mismatch".to_string();
+            }
+            "confirm-wrong-type" => {
+                assert!(caller
+                    .take_confirmation_if::<u64>(|_| {
+                        panic!("predicate must not run for wrong token type")
+                    })
+                    .is_none());
+            }
+            "confirm-early" => {}
+            "confirm-error" => {
+                return Err(CoreError::External {
+                    extension: "w10-test".to_string(),
+                    message: "abort before guarded mismatch".to_string(),
+                });
+            }
+            "confirm-discard" => {
+                caller.discard_confirmation();
+                assert!(caller
+                    .take_confirmation_if::<W10Token>(|_| true)
+                    .is_none());
+            }
+            "confirm-legacy" => {
+                if caller.take_confirmation::<W10Token>().is_some() {
+                    self.shared.commits.fetch_add(1, Ordering::SeqCst);
+                    content = "legacy-consumed".to_string();
+                }
+            }
+            "plain-none" => {
+                assert!(caller
+                    .take_confirmation_if::<W10Token>(|_| panic!("None mode predicate"))
+                    .is_none());
+            }
+            _ => unreachable!("unexpected W10 test mode"),
+        }
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content,
+                is_error: false,
+                extra: Map::new(),
+                presentation: None,
+            },
+        })
+    }
+}
+
+fn w10_registry() -> (CommandRegistry, Arc<W10Shared>) {
+    let registry = CommandRegistry::new();
+    let shared = Arc::new(W10Shared::default());
+    for name in ["/alpha", "/beta"] {
+        registry
+            .register_caller(Arc::new(W10GuardCommand {
+                spec: caller_spec(name, &[]),
+                shared: Arc::clone(&shared),
+            }))
+            .expect("W10 command registers");
+    }
+    (registry, shared)
+}
+
+fn w10_run(
+    registry: &CommandRegistry,
+    caller: &mut CommandCaller,
+    input: &str,
+) -> CoreResult<CallerCommandResult> {
+    let scope = Scope::new_root(Map::new());
+    let context = CommandContext::default();
+    let prepared = registry.prepare(input).expect("W10 command prepares");
+    poll_ready(registry.execute_caller(
+        &scope,
+        caller,
+        None,
+        &context,
+        prepared,
+    ))
+}
+
+#[test]
+fn w10_take_confirmation_if_consumes_once_and_ordinary_confirmation_survives() {
+    let (registry, shared) = w10_registry();
+    let mut caller = CommandCaller::default();
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+    assert!(caller.has_confirmation());
+
+    let consumed = w10_run(&registry, &mut caller, "/alpha confirm-ws-a").expect("confirm ok");
+    assert!(consumed.output.content.starts_with("consumed:"));
+    assert!(!consumed.output.is_error);
+    assert!(!caller.has_confirmation());
+
+    let repeated = w10_run(&registry, &mut caller, "/alpha confirm-ws-a").expect("confirm ok");
+    assert_eq!(repeated.output.content, "none");
+    assert!(!caller.has_confirmation());
+    assert_eq!(shared.commits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+    let legacy = w10_run(&registry, &mut caller, "/alpha confirm-legacy").expect("legacy ok");
+    assert_eq!(legacy.output.content, "legacy-consumed");
+    assert!(!caller.has_confirmation());
+}
+
+#[test]
+fn w10_take_confirmation_if_mismatch_retains_identity_for_later_confirm() {
+    let (registry, shared) = w10_registry();
+    let mut caller = CommandCaller::default();
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+    let armed_ptr = (*shared.armed_identity.lock().expect("identity lock"))
+        .expect("armed identity recorded");
+
+    let mismatch =
+        w10_run(&registry, &mut caller, "/alpha confirm-wrong-target").expect("mismatch is Ok");
+    assert_eq!(mismatch.output.content, "mismatch");
+    assert!(!mismatch.output.is_error);
+    assert!(caller.has_confirmation());
+    assert_eq!(
+        *shared.seen_identity.lock().expect("identity lock"),
+        Some(armed_ptr),
+        "predicate saw the original token identity"
+    );
+
+    let consumed = w10_run(&registry, &mut caller, "/alpha confirm-ws-a").expect("confirm ok");
+    assert_eq!(
+        *shared.seen_identity.lock().expect("identity lock"),
+        Some(armed_ptr),
+        "later confirm consumed the exact original retained token"
+    );
+    assert!(consumed.output.content.starts_with("consumed:"));
+    assert!(!caller.has_confirmation());
+    assert_eq!(shared.commits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn w10_take_confirmation_if_rejects_owner_type_and_classification_without_retain() {
+    let (registry, _shared) = w10_registry();
+    let mut caller = CommandCaller::default();
+
+    // Non-Confirm classification never invokes predicate and Preview semantics stay unchanged.
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+    w10_run(&registry, &mut caller, "/alpha plain-none").expect("none ok");
+    assert!(caller.has_confirmation());
+
+    // Wrong type on owner command: predicate not called, ordinary Confirm drop clears slot.
+    let wrong_type =
+        w10_run(&registry, &mut caller, "/alpha confirm-wrong-type").expect("wrong type ok");
+    assert_eq!(wrong_type.output.content, "none");
+    assert!(!caller.has_confirmation());
+
+    // Wrong command owner: predicate not called, beta's guard never steals or retains alpha's entry.
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+    w10_run(&registry, &mut caller, "/beta confirm-wrong-target").expect("other owner ok");
+    assert!(caller.has_confirmation());
+    w10_run(&registry, &mut caller, "/alpha confirm-early").expect("owner early ok");
+    assert!(!caller.has_confirmation());
+}
+
+#[test]
+fn w10_retained_entry_cleared_by_early_return_error_or_discard() {
+    let (registry, _shared) = w10_registry();
+    for (terminator, expect_err) in [
+        ("/alpha confirm-early", false),
+        ("/alpha confirm-error", true),
+        ("/alpha confirm-discard", false),
+    ] {
+        let mut caller = CommandCaller::default();
+        w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+        let mismatch = w10_run(&registry, &mut caller, "/alpha confirm-wrong-target");
+        assert!(mismatch.is_ok() && caller.has_confirmation());
+        let result = w10_run(&registry, &mut caller, terminator);
+        assert_eq!(result.is_err(), expect_err);
+        assert!(
+            !caller.has_confirmation(),
+            "guard drop after {terminator} must clear the slot"
+        );
+    }
+}
+
+#[test]
+fn w10_take_confirmation_if_contended_yields_single_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (registry, shared) = w10_registry();
+    let scope = Arc::new(Scope::new_root(Map::new()));
+    let context = Arc::new(CommandContext::default());
+
+    // Mixed predicate-false and predicate-true attempts: exactly one winner consumes.
+    let caller = Arc::new(Mutex::new(CommandCaller::default()));
+    w10_run(&registry, &mut caller.lock().expect("caller lock"), "/alpha preview-ws-a")
+        .expect("preview ok");
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let successes = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|threads| {
+        for index in 0..8 {
+            let caller = Arc::clone(&caller);
+            let registry = &registry;
+            let scope = Arc::clone(&scope);
+            let context = Arc::clone(&context);
+            let barrier = Arc::clone(&barrier);
+            let successes = Arc::clone(&successes);
+            threads.spawn(move || {
+                let prepared = registry
+                    .prepare(if index % 2 == 0 {
+                        "/alpha confirm-ws-a"
+                    } else {
+                        "/alpha confirm-wrong-target"
+                    })
+                    .expect("prepare");
+                barrier.wait();
+                let result = poll_ready(registry.execute_caller(
+                    &scope,
+                    &mut *caller.lock().expect("caller lock"),
+                    None,
+                    &context,
+                    prepared,
+                ))
+                .expect("contended confirm returns Ok");
+                if result.output.content.starts_with("consumed:") {
+                    successes.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(successes.load(Ordering::SeqCst), 1);
+    assert_eq!(shared.commits.load(Ordering::SeqCst), 1);
+    assert!(!caller.lock().expect("caller lock").has_confirmation());
+
+    // All predicate-false losers leave the single unconsumed slot armed until a winner arrives.
+    w10_run(&registry, &mut caller.lock().expect("caller lock"), "/alpha preview-ws-a")
+        .expect("preview ok");
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            let caller = Arc::clone(&caller);
+            let registry = &registry;
+            let scope = Arc::clone(&scope);
+            let context = Arc::clone(&context);
+            let barrier = Arc::clone(&barrier);
+            threads.spawn(move || {
+                let prepared = registry
+                    .prepare("/alpha confirm-wrong-target")
+                    .expect("prepare");
+                barrier.wait();
+                let result = poll_ready(registry.execute_caller(
+                    &scope,
+                    &mut *caller.lock().expect("caller lock"),
+                    None,
+                    &context,
+                    prepared,
+                ))
+                .expect("mismatch returns Ok");
+                assert_eq!(result.output.content, "mismatch");
+            });
+        }
+    });
+    assert!(caller.lock().expect("caller lock").has_confirmation());
+    let winner = w10_run(
+        &registry,
+        &mut caller.lock().expect("caller lock"),
+        "/alpha confirm-ws-a",
+    )
+    .expect("final confirm ok");
+    assert!(winner.output.content.starts_with("consumed:"));
+    assert!(!caller.lock().expect("caller lock").has_confirmation());
+}
+
+#[test]
+fn w10_frontend_generation_postcondition_retains_only_matching_generation() {
+    let (registry, _shared) = w10_registry();
+    let mut caller = CommandCaller::default();
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+
+    let g = 41_u64;
+    let mut armed_generation = Some(g);
+    let _ = w10_run(&registry, &mut caller, "/alpha confirm-wrong-target");
+    if !caller.has_confirmation() && armed_generation == Some(g) {
+        armed_generation = None;
+    }
+    assert_eq!(armed_generation, Some(g));
+    assert!(caller.has_confirmation());
+
+    // A concurrent newer generation g' is never clobbered when g's token is invalidated.
+    let newer = 42_u64;
+    caller.discard_confirmation();
+    armed_generation = Some(newer);
+    if !caller.has_confirmation() && armed_generation == Some(g) {
+        armed_generation = None;
+    }
+    assert_eq!(armed_generation, Some(newer));
+
+    // Re-armed preview is still consumed once with generation g.
+    w10_run(&registry, &mut caller, "/alpha preview-ws-a").expect("preview ok");
+    armed_generation = Some(g);
+    let result = w10_run(&registry, &mut caller, "/alpha confirm-ws-a").expect("confirm ok");
+    assert!(result.output.content.starts_with("consumed:"));
+    if !caller.has_confirmation() && armed_generation == Some(g) {
+        armed_generation = None;
+    }
+    assert_eq!(armed_generation, None);
+
+    assert_eq!(
+        serde_json::to_value(CommandContext::default()).expect("context json"),
+        json!({})
+    );
+}
+
 static RAW_ENUM_CHOICES: &'static [&'static str] = &["alpha", "beta", "two,three"];
 
 fn raw_syntax_spec() -> CommandSpec {

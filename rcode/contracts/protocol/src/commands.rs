@@ -611,6 +611,7 @@ pub struct CommandCaller {
 struct PendingConfirmation {
     owner: String,
     value: Box<dyn Any + Send + Sync>,
+    retain_on_drop: bool,
 }
 
 #[derive(Clone)]
@@ -653,6 +654,7 @@ impl CommandCaller {
         *confirmation_slot_lock(&self.confirmation) = Some(PendingConfirmation {
             owner: active.command,
             value: Box::new(value),
+            retain_on_drop: false,
         });
     }
 
@@ -665,6 +667,35 @@ impl CommandCaller {
         let mut slot = confirmation_slot_lock(&self.confirmation);
         let pending = slot.as_ref()?;
         if pending.owner != active.command || !pending.value.is::<T>() {
+            return None;
+        }
+        slot.take()?
+            .value
+            .downcast::<T>()
+            .ok()
+            .map(|value| *value)
+    }
+
+    /// Atomically takes a matching pending confirmation under `Confirm`.
+    ///
+    /// An explicit predicate mismatch retains the exact entry across `Confirm` guard drop;
+    /// every other unmatched `Confirm` drop path clears it as before.
+    pub fn take_confirmation_if<T: Send + Sync + 'static>(
+        &mut self,
+        matches: impl FnOnce(&T) -> bool,
+    ) -> Option<T> {
+        let active = confirmation_owner_lock(&self.confirmation_owner).clone()?;
+        if active.classification != CommandConfirmation::Confirm {
+            return None;
+        }
+        let mut slot = confirmation_slot_lock(&self.confirmation);
+        let pending = slot.as_mut()?;
+        if pending.owner != active.command {
+            return None;
+        }
+        let value = pending.value.downcast_ref::<T>()?;
+        if !matches(value) {
+            pending.retain_on_drop = true;
             return None;
         }
         slot.take()?
@@ -739,11 +770,15 @@ impl Drop for ConfirmationOwnerGuard {
             || (self.classification == CommandConfirmation::Preview && !self.keep_preview)
         {
             let mut confirmation = confirmation_slot_lock(&self.confirmation_slot);
-            if confirmation
-                .as_ref()
-                .is_some_and(|pending| pending.owner == self.owner)
+            if let Some(pending) = confirmation
+                .as_mut()
+                .filter(|pending| pending.owner == self.owner)
             {
-                *confirmation = None;
+                if pending.retain_on_drop {
+                    pending.retain_on_drop = false;
+                } else {
+                    *confirmation = None;
+                }
             }
         }
         *confirmation_owner_lock(&self.owner_slot) = self.previous.take();

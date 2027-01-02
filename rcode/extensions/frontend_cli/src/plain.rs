@@ -346,6 +346,21 @@ impl Surface for PlainSurface {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl PlainSurface {
+    pub(crate) fn armed_preview_generation(&self) -> Option<u64> {
+        *self
+            .input_preview_generation
+            .lock()
+            .expect("preview generation lock is not poisoned")
+    }
+
+    pub(crate) fn set_interactive_for_test(&mut self, interactive: bool) {
+        self.interactive = interactive;
+    }
+}
+
 impl Drop for PlainSurface {
     fn drop(&mut self) {
         if let Some(reader) = &self.input_reader {

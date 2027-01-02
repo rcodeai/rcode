@@ -9407,6 +9407,7 @@ async fn new_shared_command_trust_presentation_once_with_extra_and_correlated_ev
             registry,
             None,
             CommandConfirmation::None,
+            None,
         )
         .await
         .expect("/new shared command dispatches");

@@ -179,6 +179,7 @@ impl CallerConnection {
             connection: Arc::clone(self),
             generation,
             command_name: current.command_name.clone(),
+            completed: false,
         })
     }
 
@@ -244,19 +245,24 @@ impl CallerConnection {
         lock_or_recover(&self.preview).current = None;
     }
 
-    fn claim_confirmation(&self, generation: u64, command_name: &str) -> bool {
-        let mut preview = lock_or_recover(&self.preview);
-        let matches = !preview.disconnected
+    fn matches_confirmation(&self, generation: u64, command_name: &str) -> bool {
+        let preview = lock_or_recover(&self.preview);
+        !preview.disconnected
             && !preview.outbound_closed
             && preview.current.as_ref().is_some_and(|current| {
                 current.generation == generation
                     && current.published
                     && current.command_name == command_name
-            });
-        if matches {
+            })
+    }
+
+    fn clear_preview_generation(&self, generation: u64, command_name: &str) {
+        let mut preview = lock_or_recover(&self.preview);
+        if preview.current.as_ref().is_some_and(|current| {
+            current.generation == generation && current.command_name == command_name
+        }) {
             preview.current = None;
         }
-        matches
     }
 
     fn stop_ingress(self: &Arc<Self>) {
@@ -401,11 +407,12 @@ struct MatchedPreviewProof {
     connection: Arc<CallerConnection>,
     generation: u64,
     command_name: String,
+    completed: bool,
 }
 
 impl Drop for MatchedPreviewProof {
     fn drop(&mut self) {
-        if self.connection.fail_preview(self.generation) {
+        if !self.completed && self.connection.fail_preview(self.generation) {
             discard_confirmation_after_failed_preview(&self.connection);
         }
     }
@@ -2292,7 +2299,16 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
     );
     let cursor = cursor.unwrap_or(input.len());
     let completion = if input_targets_caller(&registry, &input) {
-        let inputs = registry.command_inputs_at(scope, &input, cursor).await;
+        let completion_scope = scope.fork();
+        completion_scope
+            .register_service::<CommandContext>(Arc::new(CommandContext {
+                session_id: session_id.clone(),
+                extra: Default::default(),
+            }))
+            .map_err(|_| RpcError::internal())?;
+        let inputs = registry
+            .command_inputs_at(&completion_scope, &input, cursor)
+            .await;
         let sources = inputs.completion_sources(&input);
         let raw_syntax = inputs.raw_syntax_sources(&input).collect::<Vec<_>>();
         complete_input_with_catalog_and_raw_syntax(
@@ -2450,20 +2466,21 @@ async fn command_execute(
                 state.caller.clear_preview();
                 caller.discard_confirmation();
             }
+            let mut matched_proof: Option<MatchedPreviewProof> = None;
+            let mut confirm_generation: Option<u64> = None;
             if is_confirmation {
                 let proof = confirmation_proof.ok_or_else(fixed_value_error)?;
-                if proof.command_name != command_name || !caller.has_confirmation() {
+                if proof.command_name != command_name
+                    || !caller.has_confirmation()
+                    || !state.caller.matches_confirmation(proof.generation, &command_name)
+                {
                     if state.caller.fail_preview(proof.generation) {
                         caller.discard_confirmation();
                     }
                     return Err(fixed_value_error());
                 }
-                if !state.caller.claim_confirmation(proof.generation, &command_name) {
-                    if state.caller.fail_preview(proof.generation) {
-                        caller.discard_confirmation();
-                    }
-                    return Err(fixed_value_error());
-                }
+                confirm_generation = Some(proof.generation);
+                matched_proof = Some(proof);
             }
             let (issued_operation_id, operation) = if reload_terminal {
                 let (operation_id, operation) = operation_context(scope, state.source)?;
@@ -2487,12 +2504,15 @@ async fn command_execute(
                     });
                 }
             };
+            if let Some(mut proof) = matched_proof.take() {
+                proof.completed = true;
+            }
             let has_pending = caller.has_confirmation();
-            if is_confirmation {
-                if has_pending {
-                    caller.discard_confirmation();
+            if is_confirmation && !has_pending {
+                if let Some(generation) = confirm_generation {
+                    state.caller
+                        .clear_preview_generation(generation, &command_name);
                 }
-                state.caller.clear_preview();
             }
             let preview = if is_preview && has_pending && result.operation_id.is_none() {
                 match request_id {
@@ -2512,7 +2532,7 @@ async fn command_execute(
                 if is_preview {
                     caller.discard_confirmation();
                 }
-                if is_preview || !has_pending {
+                if is_preview || (!is_confirmation && !has_pending) {
                     state.caller.clear_preview();
                 }
                 None
@@ -4066,4 +4086,44 @@ mod tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod w10_preview_tests {
+    use super::*;
+
+    #[test]
+    fn w10_preview_claim_clears_only_matching_generation_and_command() {
+        let connection = CallerConnection::new(OperationSource::rpc(), IngressGate::new());
+        let install = |generation: u64, published: bool| {
+            lock_or_recover(&connection.preview).current = Some(PreviewProof {
+                generation,
+                command_name: "/w10-save".to_string(),
+                response_flushed: published,
+                published,
+            });
+        };
+
+        install(7, true);
+        assert!(connection.matches_confirmation(7, "/w10-save"));
+        assert!(!connection.matches_confirmation(6, "/w10-save"));
+        assert!(!connection.matches_confirmation(7, "/other"));
+
+        install(7, false);
+        assert!(!connection.matches_confirmation(7, "/w10-save"));
+
+        install(8, true);
+        connection.clear_preview_generation(7, "/w10-save");
+        assert!(lock_or_recover(&connection.preview)
+            .current
+            .as_ref()
+            .is_some_and(|current| current.generation == 8));
+        assert!(connection.matches_confirmation(8, "/w10-save"));
+
+        connection.clear_preview_generation(8, "/other");
+        assert!(connection.matches_confirmation(8, "/w10-save"));
+        connection.clear_preview_generation(8, "/w10-save");
+        assert!(lock_or_recover(&connection.preview).current.is_none());
+        assert!(!connection.matches_confirmation(8, "/w10-save"));
+    }
 }

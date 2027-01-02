@@ -26834,3 +26834,729 @@ async fn ws_notice_retirement_on_close_incarnation_and_unbind() {
         finish_run(task).await.expect("connection shutdown");
     }
 }
+
+struct W10CompletionFixtureCommand {
+    spec: CommandSpec,
+    observed: Arc<Mutex<Vec<(Option<String>, bool)>>>,
+}
+
+impl W10CompletionFixtureCommand {
+    fn new(observed: Arc<Mutex<Vec<(Option<String>, bool)>>>) -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/w10-complete".to_string(),
+                aliases: Vec::new(),
+                summary: "session-aware completion fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![CommandArgSpec {
+                            name: "item".to_string(),
+                            syntax_label: None,
+                            kind: CommandArgKind::Token,
+                            cardinality: CommandArgCardinality::Required,
+                            candidate_source: Some(CommandCandidateSource::Context {
+                                key: "w10.items".to_string(),
+                            }),
+                            raw_syntax: None,
+                        }],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+            observed,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CallerCommand for W10CompletionFixtureCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn input_sources_for_input(
+        &self,
+        scope: &Scope,
+        _input: &rcode_protocol::CommandInputContext,
+    ) -> Vec<CommandInputSource> {
+        let injected = scope.service::<CommandContext>();
+        let session = injected
+            .as_ref()
+            .and_then(|ctx| ctx.session_id.as_ref())
+            .map(|session_id| session_id.0.clone());
+        let extra_empty = injected.as_ref().is_some_and(|ctx| ctx.extra.is_empty());
+        lock_or_recover(&self.observed).push((session.clone(), extra_empty));
+        let value = match &session {
+            Some(id) => format!("item-{id}"),
+            None => "item-none".to_string(),
+        };
+        vec![CommandInputSource {
+            key: "w10.items",
+            candidates: vec![SegmentedCandidate {
+                value: value.clone(),
+                boundaries: Vec::new(),
+                label: value,
+                description: "session-scoped fixture candidate".to_string(),
+            }],
+            list_separator: None,
+        }]
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content: "unused".to_string(),
+                is_error: false,
+                extra: serde_json::Map::new(),
+                presentation: None,
+            },
+        })
+    }
+}
+
+// Spec: DMN-ACC-27(d) / DMN-API-03 / PROTO-API-08.
+#[tokio::test]
+async fn w10_caller_completion_isolates_session_context_across_concurrent_requests() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(W10CompletionFixtureCommand::new(Arc::clone(
+            &observed,
+        ))))
+        .expect("register completion fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    assert!(scope.service::<CommandContext>().is_none());
+
+    let (mut first, first_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = injected_stdio_client(&extension, &scope).await;
+
+    let session_a = SessionId::new("w10-session-A".to_string());
+    let session_b = SessionId::new("w10-session-B".to_string());
+    // Issue each request without awaiting responses so requests overlap on the server.
+    let expected_sessions = [
+        Some(session_a.clone()),
+        Some(session_b.clone()),
+        None,
+        Some(session_a.clone()),
+        Some(session_b.clone()),
+        None,
+        Some(session_a.clone()),
+        Some(session_b.clone()),
+    ];
+    let mut expected_a = BTreeMap::new();
+    let mut expected_b = BTreeMap::new();
+    let mut ids_a = Vec::new();
+    let mut ids_b = Vec::new();
+    for (index, session_id) in expected_sessions.into_iter().enumerate() {
+        let mut params = json!({ "input": "/w10-complete ", "cursor": "/w10-complete ".len() });
+        if let Some(session_id) = &session_id {
+            params["session_id"] = json!(session_id.0.clone());
+        }
+        let expected_value = match &session_id {
+            Some(id) => format!("item-{}", id.0),
+            None => "item-none".to_string(),
+        };
+        if index < 4 {
+            let id = first.send_request("command.complete", params).await;
+            expected_a.insert(id, expected_value);
+            ids_a.push(id);
+        } else {
+            let id = second.send_request("command.complete", params).await;
+            expected_b.insert(id, expected_value);
+            ids_b.push(id);
+        }
+    }
+
+    let ((responses_a, notes_a), (responses_b, notes_b)) =
+        tokio::join!(first.read_until_responses(&ids_a), second.read_until_responses(&ids_b));
+    assert!(notes_a.is_empty(), "unexpected completion notifications: {notes_a:?}");
+    assert!(notes_b.is_empty(), "unexpected completion notifications: {notes_b:?}");
+    let check_response = |response: &Value, expected_map: &BTreeMap<u64, String>| {
+        let id = response["id"].as_u64().expect("numeric response id");
+        assert_eq!(response["jsonrpc"], json!("2.0"));
+        assert_eq!(response.as_object().map(|o| o.len()), Some(3));
+        let candidates = response["result"]["candidates"]
+            .as_array()
+            .expect("CompletionResult candidates array");
+        let expected_value = expected_map[&id].as_str();
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate["insert_text"] == json!(expected_value)), "missing {expected_value} in {candidates:?}");
+        for other in ["item-w10-session-A", "item-w10-session-B", "item-none"] {
+            if other != expected_value {
+                assert!(!candidates
+                    .iter()
+                    .any(|candidate| candidate["insert_text"] == json!(other)), "leaked {other} into {id}");
+            }
+        }
+    };
+    for response in &responses_a {
+        check_response(response, &expected_a);
+    }
+    for response in &responses_b {
+        check_response(response, &expected_b);
+    }
+    assert!(scope.service::<CommandContext>().is_none());
+    let log = lock_or_recover(&observed);
+    assert_eq!(log.len(), 8);
+    assert!(log.iter().all(|(_, extra_empty)| *extra_empty));
+
+    scope.request_shutdown();
+    finish_run(first_task).await.expect("first completion connection shutdown");
+    finish_run(second_task).await.expect("second completion connection shutdown");
+}
+
+struct W10GuardedSaveCommand {
+    spec: CommandSpec,
+    commits: Arc<Mutex<Vec<(String, Option<SessionId>)>>>,
+}
+
+#[derive(Clone)]
+struct W10SaveContinuation {
+    target: String,
+    session_id: Option<SessionId>,
+}
+
+impl W10GuardedSaveCommand {
+    fn new(commits: Arc<Mutex<Vec<(String, Option<SessionId>)>>>) -> Self {
+        let literal = |value: &str| CommandArgSpec {
+            name: value.to_string(),
+            syntax_label: None,
+            kind: CommandArgKind::Literal {
+                value: value.to_string(),
+                description: format!("Run {value} on the W10 guarded save fixture"),
+            },
+            cardinality: CommandArgCardinality::Required,
+            candidate_source: None,
+            raw_syntax: None,
+        };
+        Self {
+            spec: CommandSpec {
+                name: "/w10-save".to_string(),
+                aliases: Vec::new(),
+                summary: "guarded save fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![
+                        CommandAlternative {
+                            arguments: vec![literal("preview")],
+                            options: Vec::new(),
+                            input_policy: None,
+                        },
+                        CommandAlternative {
+                            arguments: vec![
+                                literal("confirm"),
+                                CommandArgSpec {
+                                    name: "target".to_string(),
+                                    syntax_label: None,
+                                    kind: CommandArgKind::Token,
+                                    cardinality: CommandArgCardinality::Required,
+                                    candidate_source: None,
+                                    raw_syntax: None,
+                                },
+                            ],
+                            options: Vec::new(),
+                            input_policy: None,
+                        },
+                    ],
+                },
+                input_policy: Default::default(),
+            },
+            commits,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CallerCommand for W10GuardedSaveCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation {
+        match invocation.arguments.first().map(|arg| arg.value.as_str()) {
+            Some("preview") => CommandConfirmation::Preview,
+            Some("confirm") => CommandConfirmation::Confirm,
+            _ => CommandConfirmation::None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        context: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        let plain = |content: String| CommandOutput {
+            content,
+            is_error: false,
+            extra: serde_json::Map::new(),
+            presentation: None,
+        };
+        match invocation.arguments[0].value.as_str() {
+            "preview" => {
+                caller.set_confirmation(W10SaveContinuation {
+                    target: "shared".to_string(),
+                    session_id: context.session_id.clone(),
+                });
+                Ok(CallerCommandResult {
+                    operation_id: None,
+                    output: plain("save preview ready".to_string()),
+                })
+            }
+            "confirm" => {
+                let requested_target = invocation.arguments[1].value.clone();
+                let session_id = context.session_id.clone();
+                let matched = caller.take_confirmation_if(|token: &W10SaveContinuation| {
+                    token.target == requested_target && token.session_id == session_id
+                });
+                match matched {
+                    Some(token) => {
+                        lock_or_recover(&self.commits)
+                            .push((token.target.clone(), token.session_id.clone()));
+                        Ok(CallerCommandResult {
+                            operation_id: None,
+                            output: plain(format!("committed {}", token.target)),
+                        })
+                    }
+                    None => Ok(CallerCommandResult {
+                        operation_id: None,
+                        output: plain("save target/session mismatch; preview retained".to_string()),
+                    }),
+                }
+            }
+            _ => Ok(CallerCommandResult {
+                operation_id: None,
+                output: plain("unknown".to_string()),
+            }),
+        }
+    }
+}
+
+async fn w10_save_setup(
+    commits: Arc<Mutex<Vec<(String, Option<SessionId>)>>>,
+) -> (Arc<Scope>, Arc<FrontendDaemonExtension>) {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        ..DaemonConfig::default()
+    };
+    let scope = Arc::new(Scope::new_root(document(&config)));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(W10GuardedSaveCommand::new(commits)))
+        .expect("register guarded save fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register save command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    (scope, extension)
+}
+
+async fn w10_execute(
+    client: &mut DuplexJsonClient,
+    input: &str,
+    session_id: Option<&SessionId>,
+) -> (Value, Vec<Value>) {
+    let mut params = json!({ "input": input });
+    if let Some(session_id) = session_id {
+        params["session_id"] = json!(session_id.0.clone());
+    }
+    let id = client.send_request("command.execute", params).await;
+    client.read_until_response(id).await
+}
+
+// Spec: DMN-ACC-27(a) / DMN-API-03 / PROTO-API-08.
+#[tokio::test]
+async fn w10_confirmation_mismatch_retains_generation_until_matching_consume() {
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let (scope, extension) = w10_save_setup(Arc::clone(&commits)).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+    let session_a = SessionId::new("w10-save-A".to_string());
+    let session_b = SessionId::new("w10-save-B".to_string());
+
+    let preview_id = client
+        .send_request("command.execute", json!({ "input": "/w10-save preview", "session_id": session_a.0.clone() }))
+        .await;
+    let (preview, preview_notes) = client.read_until_response(preview_id).await;
+    assert_eq!(preview["result"]["content"], json!("save preview ready"));
+    assert!(preview_notes.is_empty());
+    client.read_confirmation_ready(preview_id).await;
+
+    for (input, session) in [
+        ("/w10-save confirm local", Some(&session_a)),
+        ("/w10-save confirm shared", Some(&session_b)),
+        ("/w10-save confirm shared", None),
+    ] {
+        let (mismatch, notes) = w10_execute(&mut client, input, session).await;
+        assert_eq!(
+            mismatch["result"]["content"],
+            json!("save target/session mismatch; preview retained")
+        );
+        assert!(mismatch["result"].get("operation_id").is_none());
+        assert!(notes.is_empty(), "unexpected notices during mismatch: {notes:?}");
+        ws_notice_expect_no_frame(&mut client).await;
+    }
+
+    let (committed, notes) =
+        w10_execute(&mut client, "/w10-save confirm shared", Some(&session_a)).await;
+    assert_eq!(committed["result"]["content"], json!("committed shared"));
+    assert!(committed["result"].get("operation_id").is_none());
+    assert!(notes.is_empty());
+    assert_eq!(
+        lock_or_recover(&commits).as_slice(),
+        &[("shared".to_string(), Some(session_a.clone()))]
+    );
+
+    // The preview and continuation are consumed once; replay fails closed on the cleared slot.
+    let (replay, replay_notes) =
+        w10_execute(&mut client, "/w10-save confirm shared", Some(&session_a)).await;
+    assert_fixed_error(&replay, -32000, "Operation failed");
+    assert!(replay_notes.is_empty());
+    assert_eq!(lock_or_recover(&commits).len(), 1);
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("guarded save connection shutdown");
+}
+
+// Spec: DMN-ACC-27(b/c) / DMN-API-03 / PROTO-API-08.
+#[tokio::test]
+async fn w10_concurrent_confirmations_consume_once_and_keep_cross_connection_private() {
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let (scope, extension) = w10_save_setup(Arc::clone(&commits)).await;
+    let (mut first, first_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = injected_stdio_client(&extension, &scope).await;
+    let session_a = SessionId::new("w10-race-A".to_string());
+
+    for round in 1..=2usize {
+        let preview_id = first
+            .send_request("command.execute", json!({ "input": "/w10-save preview", "session_id": session_a.0.clone() }))
+            .await;
+        first.read_until_response(preview_id).await;
+        first.read_confirmation_ready(preview_id).await;
+
+        // Cross-connection confirm cannot claim or invalidate the origin's preview.
+        let (foreign, foreign_notes) =
+            w10_execute(&mut second, "/w10-save confirm shared", Some(&session_a)).await;
+        assert_fixed_error(&foreign, -32000, "Operation failed");
+        assert!(foreign_notes.is_empty());
+
+        // Predicate-false loser (wrong target on origin, or winner's consume) must not break winner.
+        let wrong_target_id = first
+            .send_request("command.execute", json!({ "input": "/w10-save confirm local", "session_id": session_a.0.clone() }))
+            .await;
+        let mut racing_ids = Vec::new();
+        for _ in 0..4 {
+            let params = json!({ "input": "/w10-save confirm shared", "session_id": session_a.0.clone() });
+            racing_ids.push(first.send_request("command.execute", params).await);
+        }
+        let mut all_ids = vec![wrong_target_id];
+        all_ids.extend(racing_ids);
+        let (responses, notifications) = first.read_until_responses(&all_ids).await;
+        assert!(notifications
+            .iter()
+            .all(|frame| frame["method"] != json!("command.confirmation_ready")), "unexpected re-arm notification: {notifications:?}");
+        let committed = responses
+            .iter()
+            .filter(|frame| frame["result"]["content"] == json!("committed shared"))
+            .count();
+        let mismatches = responses
+            .iter()
+            .filter(|frame| {
+                frame["result"]["content"]
+                    == json!("save target/session mismatch; preview retained")
+            })
+            .count();
+        let failed = responses
+            .iter()
+            .filter(|frame| frame["error"]["code"] == json!(-32000))
+            .count();
+        assert_eq!(committed, 1, "exactly one commit must win: {responses:?}");
+        assert_eq!(mismatches, 1, "wrong-target loser retains, others fail closed: {responses:?}");
+        assert_eq!(failed, 3, "post-consume losers fail closed: {responses:?}");
+        assert_eq!(lock_or_recover(&commits).len(), round);
+
+        let (replay, _) =
+            w10_execute(&mut first, "/w10-save confirm shared", Some(&session_a)).await;
+        assert_fixed_error(&replay, -32000, "Operation failed");
+    }
+    assert_eq!(lock_or_recover(&commits).len(), 2);
+
+    scope.request_shutdown();
+    finish_run(first_task).await.expect("first racing connection shutdown");
+    finish_run(second_task).await.expect("second racing connection shutdown");
+}
+
+// Spec: DMN-ACC-25 / DMN-API-03 / MCP-API-03.
+#[tokio::test]
+async fn w10_mcp_approval_wire_displays_effective_ws_names_without_trust_side_effects() {
+    let scope = Scope::new_root(document(&api_test_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope
+        .register_service::<ApprovalBroker>(broker.clone())
+        .expect("register broker");
+    let permissions = BTreeSet::from(["fs.read".to_string()]);
+    scope
+        .register_service::<dyn rcode_workspace_trust_contract::WorkspaceTrustGate>(Arc::new(
+            StaticTrustGate {
+                permissions: permissions.clone(),
+            },
+        ))
+        .expect("register static trust gate");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["meta"]["session_id"]
+        .as_str()
+        .expect("created session id")
+        .to_owned();
+    let subscribe = owner
+        .send_request("approval.subscribe", json!({"session_id": session}))
+        .await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+
+    let reference = "mcp://tools/abcdef0123456789abcdef0123456789";
+    let ws_decision = broker.request(
+        SessionId::new(&session),
+        AgentId::new("agent-root"),
+        TurnId::new("turn-ws"),
+        "ws-call".into(),
+        "call workspace remote tool",
+        ApprovalOperation::McpTool {
+            server_id: "ws-files-4d2c".to_string(),
+            tool_name: "ws-read_file".to_string(),
+            reference: reference.to_string(),
+            binding_version: 23,
+        },
+    );
+    let global_decision = broker.request(
+        SessionId::new(&session),
+        AgentId::new("agent-root"),
+        TurnId::new("turn-global"),
+        "global-call".into(),
+        "call global remote tool",
+        ApprovalOperation::McpTool {
+            server_id: "files".to_string(),
+            tool_name: "read_file".to_string(),
+            reference: reference.to_string(),
+            binding_version: 23,
+        },
+    );
+
+    let list = owner.send_request("approval.list", json!({"session_id": session})).await;
+    let (listed, list_notes) = owner.read_until_response(list).await;
+    assert!(list_notes.is_empty());
+    let items = listed["result"].as_array().expect("approval items array");
+    let ws_item = items
+        .iter()
+        .find(|item| item["operation"]["server_id"] == json!("ws-files-4d2c"))
+        .expect("ws- server item listed verbatim");
+    assert_eq!(
+        ws_item["operation"],
+        json!({
+            "type": "mcp_tool",
+            "server_id": "ws-files-4d2c",
+            "tool_name": "ws-read_file",
+            "reference": reference,
+            "binding_version": 23,
+        })
+    );
+    assert!(ws_item.get("preview").is_none());
+    assert!(items
+        .iter()
+        .any(|item| item["operation"]["server_id"] == json!("files")
+            && item["operation"]["tool_name"] == json!("read_file")));
+
+    let ws_request_id = ws_item["request_id"].as_str().expect("ws request id");
+    let allow = owner
+        .send_request("approval.respond", json!({"request_id": ws_request_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow).await.0["result"], json!({}));
+    assert_eq!(ws_decision.await, ApprovalDecision::Allow);
+
+    let list_after = owner.send_request("approval.list", json!({"session_id": session})).await;
+    let (listed_after, _) = owner.read_until_response(list_after).await;
+    let remaining = listed_after["result"].as_array().expect("remaining approvals");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["operation"]["server_id"], json!("files"));
+
+    // Resolve the remaining global item so no approval continuation leaks at teardown.
+    let global_id = remaining[0]["request_id"].as_str().expect("global request id");
+    let deny = owner
+        .send_request("approval.respond", json!({"request_id": global_id, "allow": false}))
+        .await;
+    owner.read_until_response(deny).await;
+    assert_eq!(global_decision.await, ApprovalDecision::Deny(None));
+
+    let gate = scope
+        .service::<dyn rcode_workspace_trust_contract::WorkspaceTrustGate>()
+        .expect("trust gate service");
+    assert_eq!(gate.snapshot(std::path::Path::new("/tmp")).permissions, permissions);
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("approval owner connection shutdown");
+}
+
+// Spec: DMN-ACC-04 / DMN-ACC-06 / DMN-EXC-04 (wire display notices and explicit subscription).
+#[tokio::test]
+async fn w10_frontend_presentation_display_requires_explicit_session_subscription() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let operation_ids = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(CallerFixtureCommand::new(
+            "/review",
+            "/rev",
+            "review-only",
+            calls,
+            operation_ids,
+        )))
+        .expect("register review fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut subscriber, subscriber_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut other_subscriber, other_task) = injected_stdio_client(&extension, &scope).await;
+
+    let session_id = subscriber.create_session("w10-display-target").await;
+    let other_session_id = subscriber.create_session("w10-display-other").await;
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("target session scope");
+    let other_scope = controller
+        .session_scope(&SessionId::new(other_session_id.clone()))
+        .expect("other session scope");
+
+    // No global enrollment or implicit enrollment from command results is permitted.
+    let (global_sub, _) = subscriber
+        .subscribe_global_events(&["frontend.presentation"])
+        .await;
+    assert_fixed_error(&global_sub, -32602, "Invalid params");
+
+    let (reply, reply_notes) = w10_execute(&mut subscriber, "/review popup", None).await;
+    assert_eq!(reply["result"]["presentation"]["target"], json!("popup"));
+    assert_eq!(reply["result"]["presentation"]["template"], json!("popup-safe"));
+    assert!(reply_notes.is_empty());
+
+    let (sub_a, notes_a) = subscriber
+        .subscribe_session_events(&session_id, &["frontend.presentation"])
+        .await;
+    assert!(notes_a.is_empty());
+    assert_eq!(sub_a["result"]["scope"], json!({ "session_id": session_id }));
+    let (sub_b, _) = other_subscriber
+        .subscribe_session_events(&other_session_id, &["frontend.presentation"])
+        .await;
+    assert_eq!(sub_b["result"]["scope"], json!({ "session_id": other_session_id }));
+
+    // Repeating the command with explicit session subscriptions active still emits no notice.
+    let (second_reply, second_reply_notes) =
+        w10_execute(&mut subscriber, "/review popup", None).await;
+    assert_eq!(second_reply["result"]["content"], json!("popup-safe"));
+    assert!(second_reply_notes.is_empty());
+
+    let presentation = Presentation::popup("w10 {literal}");
+    let expected_content = presentation.plain_text();
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &session_scope,
+            "w10_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(session_id.clone()),
+                presentation: presentation.clone(),
+            },
+        )
+        .await
+        .expect("publish target session presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain presentation observers");
+
+    let notice = subscriber.read_next_frame().await;
+    assert_eq!(notice["method"], json!("frontend.presentation"));
+    assert_eq!(
+        notice["params"],
+        json!({
+            "session_id": session_id,
+            "presentation": { "target": "popup", "template": "w10 {literal}" },
+            "content": expected_content,
+        })
+    );
+
+    // other_subscriber only gets its own explicitly subscribed session's notice afterwards.
+    other_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &other_scope,
+            "w10_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(other_session_id.clone()),
+                presentation: Presentation::message("other-session-only"),
+            },
+        )
+        .await
+        .expect("publish other session presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain other presentation");
+    let other_notice = other_subscriber.read_next_frame().await;
+    assert_eq!(other_notice["method"], json!("frontend.presentation"));
+    assert_eq!(other_notice["params"]["session_id"], json!(other_session_id));
+    assert_eq!(
+        other_notice["params"]["presentation"]["template"],
+        json!("other-session-only")
+    );
+    ws_notice_expect_no_frame(&mut subscriber).await;
+
+    scope.request_shutdown();
+    finish_run(subscriber_task).await.expect("subscriber shutdown");
+    finish_run(other_task).await.expect("other subscriber shutdown");
+}

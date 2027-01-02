@@ -168,6 +168,32 @@ async fn config_skill_is_discoverable_without_user_configuration_and_loads_lazil
         .expect("shutdown config loader");
 }
 
+#[test]
+fn w10_config_skill_guide_covers_scoped_command_and_vfs() {
+    let guide = crate::config_skill::GUIDE;
+    for required in [
+        "/config show --scope workspace",
+        "--scope global|workspace",
+        "--target project-shared",
+        "--target project-local",
+        "/config save confirm --target project-shared",
+        "--effective-origin",
+        "project-shared-temporary-overlay",
+        "project-local-temporary-overlay",
+        "FieldScope::Workspace",
+        "config://project/local/batch",
+        "config://global/batch",
+        "/trust grant <permission> [directory]",
+        "/mcp enable ws-<id>",
+        "ws-<raw_tool_name>",
+    ] {
+        assert!(guide.contains(required), "guide missing {required}");
+    }
+    assert!(guide.contains("WITHOUT consuming the token"));
+    assert!(!guide.contains("config://values/"));
+    assert!(!guide.contains("config://batch"));
+}
+
 #[tokio::test]
 async fn config_skill_collision_respects_ambiguous_id_rejection() {
     let extension = test_extension(MapEnvironment::new(), None);

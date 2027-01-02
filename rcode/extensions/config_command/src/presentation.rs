@@ -1,12 +1,10 @@
 use crate::completion::display_path;
 use rcode_config_contract::{
-    parse_editor_path, parse_editor_show_path, BindingRegistry, ConfigEditor, Disclosure,
+    parse_editor_path, parse_editor_show_path, BindingRegistry, ConfigEditor, ConfigScope, Disclosure,
     DisplayRole, EditorError, EditorStatus, EffectiveOrigin, Inspection, InspectionUnavailable,
-    NestedMemberInspection,
-    PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
-    PresentationRow, PresentationView, ProtectedEntry, ProtectedPathSegment, SafeDisplayValue,
-    SaveWarning,
-    SourceFlags,
+    NestedMemberInspection, PresentationBatch, PresentationEvidence, PresentationInput,
+    PresentationRequest, PresentationRow, PresentationView, ProjectFile, ProtectedEntry,
+    ProtectedPathSegment, SafeDisplayValue, SaveWarning, SourceFlags,
 };
 use rcode_core::{ConfigDiagnostic, ConfigPath, CoreError, Scope};
 use rcode_protocol::{CommandInvocation, CommandSpec, Presentation};
@@ -97,6 +95,7 @@ pub(super) struct ShowFilters {
     apply: Option<ApplyFilter>,
     pending: Option<bool>,
     origin: Option<bool>,
+    effective_origin: Option<EffectiveOrigin>,
     default: Option<bool>,
 }
 
@@ -109,6 +108,8 @@ enum SourceFilter {
     EnvironmentOverride,
     ExtensionOverride,
     TemporaryOverlay,
+    ProjectShared,
+    ProjectLocal,
 }
 
 #[derive(Clone, Copy)]
@@ -131,6 +132,8 @@ impl SourceFilter {
             "environment-override" => Self::EnvironmentOverride,
             "extension-override" => Self::ExtensionOverride,
             "temporary-overlay" => Self::TemporaryOverlay,
+            "project-shared" => Self::ProjectShared,
+            "project-local" => Self::ProjectLocal,
             _ => return None,
         })
     }
@@ -144,7 +147,26 @@ impl SourceFilter {
             Self::EnvironmentOverride => flags.environment_override,
             Self::ExtensionOverride => flags.extension_override,
             Self::TemporaryOverlay => flags.temporary_overlay,
+            Self::ProjectShared => flags.matches_project_shared_filter(),
+            Self::ProjectLocal => flags.matches_project_local_filter(),
         }
+    }
+}
+
+fn effective_origin_filter(value: &str) -> Option<EffectiveOrigin> {
+    match value {
+        "global" => Some(EffectiveOrigin::Global),
+        "workspace" => Some(EffectiveOrigin::Workspace),
+        "mixed" => Some(EffectiveOrigin::Mixed),
+        _ => None,
+    }
+}
+
+fn effective_origin_label(origin: EffectiveOrigin) -> &'static str {
+    match origin {
+        EffectiveOrigin::Global => "global",
+        EffectiveOrigin::Workspace => "workspace",
+        EffectiveOrigin::Mixed => "mixed",
     }
 }
 
@@ -186,7 +208,11 @@ impl ShowFilters {
                 "apply" => filters.apply = Some(ApplyFilter::parse(value)?),
                 "pending" => filters.pending = Some(parse_presence(value)?),
                 "origin" => filters.origin = Some(parse_presence(value)?),
+                "effective-origin" => {
+                    filters.effective_origin = Some(effective_origin_filter(value)?)
+                }
                 "default" => filters.default = Some(parse_presence(value)?),
+                "scope" => {}
                 _ => return None,
             }
         }
@@ -198,6 +224,7 @@ impl ShowFilters {
             || self.apply.is_some()
             || self.pending.is_some()
             || self.origin.is_some()
+            || self.effective_origin.is_some()
             || self.default.is_some()
     }
 
@@ -212,8 +239,15 @@ impl ShowFilters {
             (Some(filter), Disclosure::Known(apply)) => filter.matches(*apply),
             (Some(_), Disclosure::Withheld) => false,
         };
+        let effective_origin = match self.effective_origin {
+            None => true,
+            Some(expected) => {
+                matches!(row.effective_origin, Disclosure::Known(actual) if actual == expected)
+            }
+        };
         source
             && apply
+            && effective_origin
             && presence_matches(self.pending, &row.pending)
             && presence_matches(self.origin, &row.origin)
             && presence_matches(self.default, &row.default)
@@ -304,6 +338,14 @@ pub(super) fn no_pending_confirmation() -> Rendered {
 
 pub(super) fn invalid_confirmation() -> Rendered {
     Rendered::message(INVALID_CONFIRMATION, Role::Error, true)
+}
+
+pub(super) fn stale_confirmation() -> Rendered {
+    Rendered::message(
+        "Save confirmation was not consumed: the requested target or session does not match the pending preview.",
+        Role::Notice,
+        false,
+    )
 }
 
 pub(super) fn change_submitted() -> Rendered {
@@ -435,22 +477,48 @@ fn suggested_action(error: &EditorError, action: EditorAction) -> &'static str {
 }
 
 pub(super) async fn show(scope: &Scope, path: Option<&str>, filters: ShowFilters) -> Rendered {
+    show_scoped(scope, path, filters, ConfigScope::Global).await
+}
+
+pub(super) async fn show_scoped(
+    scope: &Scope,
+    path: Option<&str>,
+    filters: ShowFilters,
+    config_scope: ConfigScope,
+) -> Rendered {
     let path_supplied = path.is_some();
     let field = path.and_then(canonical_show_field);
     if let Some(editor) = scope.service::<dyn ConfigEditor>() {
-        return match editor.inspect(path.map(str::to_owned)).await {
+        let result = match config_scope {
+            ConfigScope::Global => editor.inspect(path.map(str::to_owned)).await,
+            workspace @ ConfigScope::Workspace { .. } => {
+                editor.inspect_scoped(path.map(str::to_owned), workspace).await
+            }
+        };
+        return match result {
             Ok(inspection) => render_inspection(&inspection, path_supplied, field.as_deref(), filters),
             Err(error) => editor_error(&error, EditorAction::Show, field.as_deref()),
         };
+    }
+    if matches!(config_scope, ConfigScope::Workspace { .. }) {
+        return unavailable();
     }
     show_owner_defaults(scope, path, filters).await
 }
 
 pub(super) async fn status(scope: &Scope) -> Rendered {
+    status_scoped(scope, ConfigScope::Global).await
+}
+
+pub(super) async fn status_scoped(scope: &Scope, config_scope: ConfigScope) -> Rendered {
     let Some(editor) = scope.service::<dyn ConfigEditor>() else {
         return unavailable();
     };
-    match editor.status().await {
+    let result = match config_scope {
+        ConfigScope::Global => editor.status().await,
+        workspace @ ConfigScope::Workspace { .. } => editor.status_scoped(workspace).await,
+    };
+    match result {
         Ok(status) => render_status(&status),
         Err(error) => editor_error(&error, EditorAction::Status, None),
     }
@@ -460,6 +528,7 @@ pub(super) fn save_confirmation(
     warnings: &[SaveWarning],
     paths: &[ConfigPath],
     masked_paths: &[ConfigPath],
+    target: Option<ProjectFile>,
 ) -> Rendered {
     let mut rendered = Rendered::popup();
     push_role(
@@ -467,6 +536,12 @@ pub(super) fn save_confirmation(
         "Save confirmation required:",
         Role::Heading,
     );
+    if let Some(file) = target {
+        push_static(&mut rendered.presentation, "\n");
+        push_role(&mut rendered.presentation, "Target:", Role::Label);
+        push_static(&mut rendered.presentation, " ");
+        push_role(&mut rendered.presentation, project_target_label(file), Role::Value);
+    }
     for warning in warnings {
         push_static(&mut rendered.presentation, "\n");
         let message = match warning {
@@ -490,10 +565,79 @@ pub(super) fn save_confirmation(
     push_path_list(&mut rendered.presentation, "Staged paths:", paths);
     push_path_list(&mut rendered.presentation, "Masked paths:", masked_paths);
     push_static(&mut rendered.presentation, "\n");
-    push_role(
-        &mut rendered.presentation,
-        "Run /config save confirm to continue.",
-        Role::Notice,
+    match target {
+        None => push_role(
+            &mut rendered.presentation,
+            "Run /config save confirm to continue.",
+            Role::Notice,
+        ),
+        Some(file) => {
+            let command = format!(
+                "Run /config save confirm --target {} to continue.",
+                project_target_option(file)
+            );
+            push_role(&mut rendered.presentation, &command, Role::Notice);
+        }
+    }
+    rendered
+}
+
+fn project_target_label(file: ProjectFile) -> &'static str {
+    match file {
+        ProjectFile::Shared => "project shared",
+        ProjectFile::Local => "project local",
+    }
+}
+
+fn project_target_option(file: ProjectFile) -> &'static str {
+    match file {
+        ProjectFile::Shared => "project-shared",
+        ProjectFile::Local => "project-local",
+    }
+}
+
+fn project_target_file(file: ProjectFile) -> &'static str {
+    match file {
+        ProjectFile::Shared => ".rcode/config.toml",
+        ProjectFile::Local => ".rcode/config.local.toml",
+    }
+}
+
+pub(super) fn project_saved(
+    file: ProjectFile,
+    entry_count: usize,
+    saved_but_masked: usize,
+    revision: u64,
+) -> Rendered {
+    let mut rendered = Rendered {
+        presentation: Presentation::message(String::new()),
+        is_error: false,
+    };
+    rendered.presentation.template.push_str(role_prefix(Role::Notice));
+    let _ = write!(
+        rendered.presentation.template,
+        "Saved {entry_count} entries to {} ({}); {saved_but_masked} remain in the project overlay; workspace publication revision {revision}.{{reset}}",
+        project_target_label(file),
+        project_target_file(file),
+    );
+    rendered
+}
+
+pub(super) fn project_saved_unpublished(
+    file: ProjectFile,
+    entry_count: usize,
+    saved_but_masked: usize,
+) -> Rendered {
+    let mut rendered = Rendered {
+        presentation: Presentation::message(String::new()),
+        is_error: false,
+    };
+    rendered.presentation.template.push_str(role_prefix(Role::Notice));
+    let _ = write!(
+        rendered.presentation.template,
+        "Saved {entry_count} entries to {} ({}) on disk, but this save committed no new workspace publication ({saved_but_masked} remain in the project overlay). The confirmation token is consumed and the file was not rolled back. Do not retry automatically; reconcile with fresh /config show or /config status reads before any new explicit save.{{reset}}",
+        project_target_label(file),
+        project_target_file(file),
     );
     rendered
 }
@@ -688,6 +832,11 @@ fn render_annotation(
     push_role(presentation, "source: ", Role::Annotation);
     render_source(presentation, &row.source);
     if include_effective {
+        if let Disclosure::Known(origin) = row.effective_origin {
+            push_role(presentation, "; ", Role::Annotation);
+            push_role(presentation, "effective origin: ", Role::Annotation);
+            push_role(presentation, effective_origin_label(origin), Role::Value);
+        }
         if let Disclosure::Known(Some(pending)) = &row.pending {
             push_role(presentation, "; ", Role::Annotation);
             push_role(presentation, "pending: ", Role::Annotation);
@@ -695,7 +844,7 @@ fn render_annotation(
         }
         if let Disclosure::Known(Some(origin)) = &row.origin {
             push_role(presentation, "; ", Role::Annotation);
-            push_role(presentation, "origin: ", Role::Annotation);
+            push_role(presentation, "next-lower origin: ", Role::Annotation);
             push_projected_value(presentation, origin);
         }
     }
@@ -1589,7 +1738,7 @@ mod tests {
         assert!(text.starts_with("Safe configuration settings:\n\n[frontend]\n"));
         assert!(text.contains("\"theme.{red}\" = \"default prompt\""));
         assert!(text.contains(
-            "(default: \"default prompt\"; apply: immediate; source: built-in default, extension override)"
+            "(default: \"default prompt\"; apply: immediate; source: built-in default, extension override; effective origin: global)"
         ));
         assert_eq!(
             inspection.presentation.target,
@@ -1728,7 +1877,7 @@ extra = <hidden>
             ConfigPath::new(["providers", "token"]).unwrap(),
         ];
         let masked = vec![ConfigPath::new(["providers", "token"]).unwrap()];
-        let preview = save_confirmation(&[SaveWarning::MaskedEntry], &staged, &masked);
+        let preview = save_confirmation(&[SaveWarning::MaskedEntry], &staged, &masked, None);
         let text = preview.presentation.plain_text();
         assert!(text.contains("Staged paths:\n  - frontend.theme\n  - providers.token"));
         assert!(text.contains("Masked paths:\n  - providers.token"));
@@ -1967,7 +2116,7 @@ extra = <hidden>
             r#"Safe configuration settings:
 
 [frontend]
-"theme.{red}" = <table> (default: <table>; apply: immediate; source: file, environment override; pending: <table>; origin: <table>)
+"theme.{red}" = <table> (default: <table>; apply: immediate; source: file, environment override; effective origin: global; pending: <table>; next-lower origin: <table>)
 
 > [frontend."theme.{red}"] (effective: file, environment override)
 > color = "red"
@@ -2044,7 +2193,7 @@ extra = <hidden>
             r#"Safe configuration settings:
 
 [llm_providers]
-providers = <table> (default: none; apply: immediate; source: file)
+providers = <table> (default: none; apply: immediate; source: file; effective origin: global)
 
 > [llm_providers.providers] (effective: file)
 > preset-primary = <table>
@@ -2108,7 +2257,7 @@ providers = <table> (default: none; apply: immediate; source: file)
             r#"Safe configuration settings:
 
 [section]
-root = <table> (default: none; apply: immediate; source: file)
+root = <table> (default: none; apply: immediate; source: file; effective origin: global)
 
 > [section.root] (effective: file)
 > alpha = <table>
@@ -2154,7 +2303,7 @@ root = <table> (default: none; apply: immediate; source: file)
             r#"Safe configuration settings:
 
 [section]
-root = <array of tables> (default: none; apply: immediate; source: file)
+root = <array of tables> (default: none; apply: immediate; source: file; effective origin: global)
 
 > [[section.root]] (effective: file)
 > id = "a"
@@ -2192,7 +2341,7 @@ root = <array of tables> (default: none; apply: immediate; source: file)
             r#"Safe configuration settings:
 
 [section]
-root = <table> (default: none; apply: immediate; source: file)
+root = <table> (default: none; apply: immediate; source: file; effective origin: global)
 
 > [section.root] (effective: file)
 > servers = <array of tables>
@@ -2223,7 +2372,7 @@ root = <table> (default: none; apply: immediate; source: file)
             r#"Safe configuration settings:
 
 [frontend]
-"theme.{red}" = <table> (default: none; apply: immediate; source: file)
+"theme.{red}" = <table> (default: none; apply: immediate; source: file; effective origin: global)
 
 > [frontend."theme.{red}"] (effective: file)"#
         );
@@ -2240,7 +2389,7 @@ root = <table> (default: none; apply: immediate; source: file)
             r#"Safe configuration settings:
 
 [frontend]
-"theme.{red}" = [] (default: []; apply: immediate; source: built-in default)"#
+"theme.{red}" = [] (default: []; apply: immediate; source: built-in default; effective origin: global)"#
         );
         assert!(!text.contains("> "));
 
@@ -2315,7 +2464,7 @@ root = <table> (default: none; apply: immediate; source: file)
             r#"Safe configuration settings:
 
 [frontend]
-"theme.{red}" = <table> (default: none; apply: immediate; source: file; pending: <table>; origin: <table>)
+"theme.{red}" = <table> (default: none; apply: immediate; source: file; effective origin: global; pending: <table>; next-lower origin: <table>)
 
 > [frontend."theme.{red}"] (effective: file)
 > child = <table>
@@ -2499,5 +2648,240 @@ root = <table> (default: none; apply: immediate; source: file)
         .is_empty());
         assert!(!ShowFilters::default().is_filtered());
         assert!(source("file").is_filtered());
+    }
+
+    #[test]
+    fn w10_project_source_filters_match_exact_triples_and_labels() {
+        use rcode_config_contract::SourceFlags;
+        let shared_cases = [
+            (SourceFlags { project_shared_file: true, ..SourceFlags::default() }, "project-shared-file"),
+            (SourceFlags { project_shared_extension: true, ..SourceFlags::default() }, "project-shared-extension"),
+            (SourceFlags { project_shared_temporary_overlay: true, ..SourceFlags::default() }, "project-shared-temporary-overlay"),
+        ];
+        let local_cases = [
+            (SourceFlags { project_local_file: true, ..SourceFlags::default() }, "project-local-file"),
+            (SourceFlags { project_local_extension: true, ..SourceFlags::default() }, "project-local-extension"),
+            (SourceFlags { project_local_temporary_overlay: true, ..SourceFlags::default() }, "project-local-temporary-overlay"),
+        ];
+        let shared_filter = SourceFilter::parse("project-shared").unwrap();
+        let local_filter = SourceFilter::parse("project-local").unwrap();
+        assert!(SourceFilter::parse("session-override").is_none());
+        assert!(SourceFilter::parse("agent-override").is_none());
+        for (flags, label) in shared_cases {
+            assert!(shared_filter.matches(flags));
+            assert!(!local_filter.matches(flags));
+            assert!(single_contributing_layer(flags));
+            assert_eq!(source_flags_text(flags), label);
+        }
+        for (flags, label) in local_cases {
+            assert!(local_filter.matches(flags));
+            assert!(!shared_filter.matches(flags));
+            assert!(single_contributing_layer(flags));
+            assert_eq!(source_flags_text(flags), label);
+        }
+        assert!(!shared_filter.matches(SourceFlags { temporary_overlay: true, ..SourceFlags::default() }));
+        assert!(!local_filter.matches(SourceFlags { file: true, ..SourceFlags::default() }));
+
+        let mut auxiliary_only = row("aux");
+        auxiliary_only.source = Disclosure::Known(SourceFlags::default());
+        auxiliary_only.pending_source = Disclosure::Known(SourceFlags {
+            project_shared_file: true,
+            ..SourceFlags::default()
+        });
+        auxiliary_only.origin_source = Disclosure::Known(SourceFlags {
+            project_local_file: true,
+            ..SourceFlags::default()
+        });
+        assert!(!ShowFilters { source: Some(shared_filter), ..ShowFilters::default() }.matches(&auxiliary_only));
+        assert!(!ShowFilters { source: Some(local_filter), ..ShowFilters::default() }.matches(&auxiliary_only));
+    }
+
+    #[test]
+    fn w10_effective_origin_filter_and_labels_differ_from_next_lower_origin() {
+        let parse_filters = |input: &str| {
+            let spec = rcode_command_contract::config_command_spec();
+            let parsed = rcode_protocol::parse_command(input, std::slice::from_ref(&spec))
+                .expect("valid strict show invocation");
+            ShowFilters::from_invocation(&parsed).expect("supported show filters")
+        };
+        let workspace_filter = parse_filters(
+            "/config show --scope workspace --source project-shared --effective-origin workspace",
+        );
+        assert_eq!(workspace_filter.effective_origin, Some(EffectiveOrigin::Workspace));
+
+        let mut workspace_row = row("value");
+        workspace_row.effective_origin = Disclosure::Known(EffectiveOrigin::Workspace);
+        workspace_row.source = Disclosure::Known(SourceFlags {
+            project_shared_file: true,
+            ..SourceFlags::default()
+        });
+        workspace_row.origin = Disclosure::Known(Some(SafeDisplayValue::boolean(false)));
+        let mut withheld_origin = row("withheld");
+        withheld_origin.key = PresentationKey::new("withheld", FieldPath::new(&["test", "withheld"]));
+        withheld_origin.effective_origin = Disclosure::Withheld;
+        withheld_origin.origin = Disclosure::Withheld;
+        let rows = [workspace_row, withheld_origin];
+
+        let selected: Vec<_> = rows.iter().filter(|r| workspace_filter.matches(r)).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].key.name(), "test.setting");
+        let origin_presence = ShowFilters { origin: Some(true), ..ShowFilters::default() };
+        assert_eq!(rows.iter().filter(|r| origin_presence.matches(r)).count(), 1);
+        let origin_absent = ShowFilters { origin: Some(false), ..ShowFilters::default() };
+        assert_eq!(rows.iter().filter(|r| origin_absent.matches(r)).count(), 0);
+
+        let rendered = render_show(&[rows[0].clone()], &[], true, false).presentation.plain_text();
+        assert!(rendered.contains("effective origin: workspace"));
+        assert!(rendered.contains("next-lower origin: false"));
+        let withheld_text = render_show(&[rows[1].clone()], &[], true, false).presentation.plain_text();
+        assert!(!withheld_text.contains("effective origin:"));
+
+        for (value, expected) in [
+            ("global", EffectiveOrigin::Global),
+            ("workspace", EffectiveOrigin::Workspace),
+            ("mixed", EffectiveOrigin::Mixed),
+        ] {
+            assert_eq!(effective_origin_filter(value), Some(expected));
+        }
+        assert_eq!(effective_origin_filter("session"), None);
+    }
+
+    #[test]
+    fn w10_project_save_previews_and_receipts_are_target_scoped_without_fake_revision() {
+        let staged = vec![ConfigPath::new(["workspace", "value"]).unwrap()];
+        let masked = vec![ConfigPath::new(["workspace", "value"]).unwrap()];
+        let root = save_confirmation(&[], &staged, &masked, None).presentation.plain_text();
+        assert!(!root.contains("Target:"));
+        assert!(root.contains("Run /config save confirm to continue."));
+
+        let shared_preview = save_confirmation(
+            &[SaveWarning::MaskedEntry],
+            &staged,
+            &masked,
+            Some(ProjectFile::Shared),
+        )
+        .presentation
+        .plain_text();
+        assert!(shared_preview.contains("Target: project shared"));
+        assert!(shared_preview.contains("Staged paths:\n  - workspace.value"));
+        assert!(shared_preview.contains("Masked paths:\n  - workspace.value"));
+        assert!(shared_preview.contains("Run /config save confirm --target project-shared to continue."));
+
+        let local_preview = save_confirmation(&[], &staged, &masked, Some(ProjectFile::Local))
+            .presentation
+            .plain_text();
+        assert!(local_preview.contains("Target: project local"));
+        assert!(local_preview.contains("--target project-local"));
+
+        let saved = project_saved(ProjectFile::Local, 3, 1, 42).presentation.plain_text();
+        assert!(saved.contains("project local (.rcode/config.local.toml)"));
+        assert!(saved.contains("3 entries"));
+        assert!(saved.contains("1 remain in the project overlay"));
+        assert!(saved.contains("revision 42"));
+        assert!(!saved.to_lowercase().contains("reload"));
+
+        let unpublished = project_saved_unpublished(ProjectFile::Shared, 3, 2).presentation.plain_text();
+        assert!(unpublished.contains("project shared (.rcode/config.toml)"));
+        assert!(unpublished.contains("3 entries"));
+        assert!(unpublished.contains("2 remain in the project overlay"));
+        assert!(!unpublished.contains("revision"));
+        assert!(!unpublished.to_lowercase().contains("reload"));
+        assert!(unpublished.contains("Do not retry automatically"));
+        assert!(unpublished.contains("confirmation token is consumed"));
+
+        let stale = stale_confirmation();
+        assert!(!stale.is_error);
+        assert!(stale.presentation.plain_text().contains("was not consumed"));
+    }
+
+    #[test]
+    fn w10_scoped_show_and_status_use_scoped_editor_methods_without_global_fallback() {
+        use rcode_config_contract::{
+            EditOutcome, EditorFuture, EditorMutationFuture, SafePathCandidate, SaveConfirmation,
+            SaveOutcome,
+        };
+        use rcode_protocol::OperationSource;
+        use std::future::Future;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ScopedRecorder {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl ConfigEditor for ScopedRecorder {
+            fn inspect<'a>(&'a self, _path: Option<String>) -> EditorFuture<'a, Inspection> {
+                self.calls.lock().unwrap().push("inspect".to_string());
+                Box::pin(async { Ok(Inspection { rows: vec![], protected: vec![], unavailable: None, nested: None, effective_origin: Disclosure::Withheld }) })
+            }
+            fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
+                self.calls.lock().unwrap().push("status".to_string());
+                Box::pin(async { Err(EditorError::SourceUnavailable) })
+            }
+            fn complete_path<'a>(&'a self, _prefix: &'a [String]) -> EditorFuture<'a, Vec<SafePathCandidate>> { unimplemented!() }
+            fn set<'a>(&'a self, _path: String, _value: String, _source: OperationSource) -> EditorMutationFuture<'a, EditOutcome> { unimplemented!() }
+            fn unset<'a>(&'a self, _path: String, _source: OperationSource) -> EditorMutationFuture<'a, EditOutcome> { unimplemented!() }
+            fn save<'a>(&'a self, _token: Option<SaveConfirmation>, _source: OperationSource) -> EditorMutationFuture<'a, SaveOutcome> { unimplemented!() }
+            fn inspect_scoped<'a>(&'a self, _path: Option<String>, config_scope: ConfigScope) -> EditorFuture<'a, Inspection> {
+                self.calls.lock().unwrap().push(format!("inspect_scoped:{config_scope:?}"));
+                Box::pin(async {
+                    Ok(Inspection {
+                        rows: vec![row("workspace-value")],
+                        protected: vec![],
+                        unavailable: None,
+                        nested: None,
+                        effective_origin: Disclosure::Known(EffectiveOrigin::Workspace),
+                    })
+                })
+            }
+            fn status_scoped<'a>(&'a self, config_scope: ConfigScope) -> EditorFuture<'a, EditorStatus> {
+                self.calls.lock().unwrap().push(format!("status_scoped:{config_scope:?}"));
+                Box::pin(async {
+                    Ok(EditorStatus {
+                        effective_version: 42,
+                        pending_paths: vec![],
+                        override_hint: rcode_config_contract::OverrideHint::None,
+                        save: rcode_config_contract::SaveStatus { unsaved_entries: 0, saved_but_masked_entries: 0, unsaved_paths: vec![], saved_but_masked_paths: vec![] },
+                    })
+                })
+            }
+            fn complete_path_scoped<'a>(&'a self, _prefix: &'a [String], _scope: ConfigScope) -> EditorFuture<'a, Vec<SafePathCandidate>> { unimplemented!() }
+            fn set_project<'a>(&'a self, _path: String, _value: String, _target: rcode_config_contract::ProjectTarget, _source: OperationSource) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> { unimplemented!() }
+            fn unset_project<'a>(&'a self, _path: String, _target: rcode_config_contract::ProjectTarget, _source: OperationSource) -> EditorMutationFuture<'a, rcode_config_contract::ProjectEditOutcome> { unimplemented!() }
+            fn save_project<'a>(&'a self, _token: Option<SaveConfirmation>, _target: rcode_config_contract::ProjectTarget, _source: OperationSource) -> EditorMutationFuture<'a, rcode_config_contract::ProjectSaveOutcome> { unimplemented!() }
+        }
+        fn block_on<F: Future>(future: F) -> F::Output {
+            struct Noop;
+            impl Wake for Noop {
+                fn wake(self: Arc<Self>) {}
+            }
+            let waker = Waker::from(Arc::new(Noop));
+            let mut cx = Context::from_waker(&waker);
+            let mut future = std::pin::pin!(future);
+            loop {
+                match future.as_mut().poll(&mut cx) {
+                    Poll::Ready(value) => return value,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        scope.register_service::<dyn ConfigEditor>(Arc::new(ScopedRecorder { calls: Arc::clone(&calls) })).unwrap();
+        let workspace = ConfigScope::Workspace { canonical_cwd: "/tmp/w10-presentation".into() };
+        let shown = block_on(show_scoped(&scope, None, ShowFilters::default(), workspace.clone()));
+        assert!(shown.presentation.plain_text().contains("workspace-value"));
+        let status = block_on(status_scoped(&scope, workspace.clone()));
+        assert!(status.presentation.plain_text().contains("Effective version: 42"));
+        let global = block_on(show(&scope, None, ShowFilters::default()));
+        assert!(!global.presentation.plain_text().contains("workspace-value"));
+        let recorded = calls.lock().unwrap();
+        assert!(recorded[0].starts_with("inspect_scoped:"));
+        assert!(recorded[1].starts_with("status_scoped:"));
+        assert_eq!(recorded[2], "inspect");
+
+        let empty_scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let unavailable = block_on(show_scoped(&empty_scope, None, ShowFilters::default(), workspace));
+        assert_eq!(unavailable.presentation.plain_text(), CONFIG_UNAVAILABLE);
     }
 }

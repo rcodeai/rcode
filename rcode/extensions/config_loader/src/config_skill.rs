@@ -62,11 +62,11 @@ fn builtin_metadata() -> CoreResult<SkillMetadata> {
         },
         version: SkillVersion::new(SKILL_VERSION).map_err(|_| unavailable_error())?,
         name: "Configure rcode".to_string(),
-        description: "Discover, read guides for, inspect, edit, and validate rcode settings through config:// routes; virtual changes stay temporary until explicitly saved."
+        description: "Discover, read guides for, inspect, edit, and validate rcode settings through config:// routes and scoped /config; virtual changes stay temporary in GlobalTemp or project Temp until explicitly saved."
             .to_string(),
         tags: vec!["config".to_string(), "settings".to_string()],
         when_to_use: Some(
-            "When discovering configuration keys, reading owner usage guides or safe values, requesting temporary setting changes, or understanding how to persist configuration edits."
+            "When discovering configuration keys, reading owner guides or safe global/workspace values, staging GlobalTemp or project Temp changes via config:// or /config --target, or choosing the matching global or targeted project save."
                 .to_string(),
         ),
         allowed_tools: None,

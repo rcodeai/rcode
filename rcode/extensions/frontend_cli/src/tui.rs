@@ -12435,6 +12435,70 @@ impl<B: Backend + Send> Drop for TuiSurface<B> {
     }
 }
 
+#[cfg(test)]
+impl TuiSurface<ratatui::backend::TestBackend> {
+    pub(crate) fn new_test(config: &CliConfig) -> Self {
+        let terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+            .expect("test terminal");
+        let (_sender, keys) = mpsc::unbounded_channel();
+        Self {
+            terminal,
+            model: TuiModel::new(config),
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        }
+    }
+
+    pub(crate) fn armed_preview_generation(&self) -> Option<u64> {
+        *self
+            .input_preview_generation
+            .lock()
+            .expect("input preview generation lock is not poisoned")
+    }
+
+    pub(crate) fn set_completion_input_for_test(&mut self, input: &str) {
+        self.model.input = input.to_string();
+        self.model.cursor = input.chars().count();
+        self.model.note_input_change();
+    }
+
+    pub(crate) fn completion_insert_texts_for_test(&self) -> Vec<String> {
+        self.model
+            .completion_popup()
+            .map(|popup| {
+                popup
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.insert_text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn visible_text_for_test(&self) -> String {
+        let mut text = String::new();
+        for line in self.model.transcript_visual_lines(120) {
+            for span in line.spans {
+                text.push_str(&span.content);
+            }
+            text.push('\n');
+        }
+        let buffer = self.terminal.backend().buffer();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        text
+    }
+}
+
 #[async_trait]
 impl<B> Surface for TuiSurface<B>
 where
