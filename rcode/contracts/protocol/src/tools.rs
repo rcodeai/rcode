@@ -343,6 +343,14 @@ pub trait Tool: Send + Sync {
     fn requires_description(&self) -> bool {
         false
     }
+    /// Whether the Auto background transfer deadline continues to run while a user approval is
+    /// pending. Defaults to `true`; opt-out tools suspend Auto while pending. Delegating calls use
+    /// the target tool's policy.
+    ///
+    /// Spec: PROTO-API-04
+    fn auto_during_approval(&self) -> bool {
+        true
+    }
     /// Declares display-only presentation hints for one invocation; undeclared tools use the
     /// generic collapsible projection.
     ///
@@ -1469,5 +1477,14 @@ mod tests {
         assert_eq!(zeta_definitions.load(Ordering::SeqCst), 1);
         assert_eq!(alpha_definitions.load(Ordering::SeqCst), 1);
         assert_eq!(hidden_definitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bg_wait_tool_auto_during_approval_defaults_true() {
+        let tool = CountingTool {
+            name: "policy",
+            definitions: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(tool.auto_during_approval());
     }
 }

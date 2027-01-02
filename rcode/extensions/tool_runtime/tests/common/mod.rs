@@ -478,6 +478,7 @@ impl Tool for LongOutputTool {
 #[derive(Default)]
 pub struct SpawnerMock {
     pub parent_scope: Mutex<Option<ScopeId>>,
+    pub parent_lineage: Mutex<Option<Vec<ScopeId>>>,
     pub captured_policy: Mutex<Option<Option<WorkspacePolicy>>>,
     pub last_spec: Mutex<Option<SubagentSpec>>,
     pub last_resume: Mutex<Option<SubagentResume>>,
@@ -496,6 +497,7 @@ impl SpawnerMock {
         captured_policy: Option<&WorkspacePolicy>,
     ) -> CoreResult<SubagentResult> {
         *self.parent_scope.lock().unwrap() = Some(parent_scope.id());
+        *self.parent_lineage.lock().unwrap() = Some(parent_scope.lineage().to_vec());
         *self.captured_policy.lock().unwrap() = Some(captured_policy.cloned());
         if let Some(started) = &self.started {
             started.notify_one();

@@ -379,7 +379,20 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
         "child agent id: child-1\nsubagent status: completed\nsubagent output"
     );
 
-    assert_eq!(*spawner.parent_scope.lock().unwrap(), Some(caller.id()));
+    let parent_id = spawner
+        .parent_scope
+        .lock()
+        .unwrap()
+        .expect("recorded parent scope");
+    let parent_lineage = spawner
+        .parent_lineage
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("recorded parent lineage");
+    assert_ne!(parent_id, caller.id());
+    assert_eq!(parent_lineage.last(), Some(&parent_id));
+    assert!(parent_lineage.contains(&caller.id()));
     let spec = spawner
         .last_spec
         .lock()

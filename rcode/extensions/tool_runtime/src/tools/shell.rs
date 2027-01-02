@@ -13,11 +13,12 @@ use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    validate_tool_description, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
-    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPreview,
-    ToolPreviewKind, ToolResultDisplay, ToolResultSegment, WorkspacePolicy, PRIVATE_RESULT_MAX_BYTES,
-    TOOL_DESCRIPTION_ARGUMENT, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS,
-    TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES, TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS,
+    validate_tool_description, ApprovalWaitTracker, ParamType, Tool, ToolCallRequest,
+    ToolCallResult, ToolDefinition, ToolPresentationHandle, ToolPresentationHints,
+    ToolPresentationMode, ToolPreview, ToolPreviewKind, ToolResultDisplay, ToolResultSegment,
+    WorkspacePolicy, PRIVATE_RESULT_MAX_BYTES, TOOL_DESCRIPTION_ARGUMENT,
+    TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS, TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
+    TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -249,7 +250,13 @@ impl ShellTool {
         };
 
         let timeout_ms = workspace_policy.default_timeout_ms;
-        let timed = tokio::time::timeout(Duration::from_millis(timeout_ms), execution);
+        let budget = Duration::from_millis(timeout_ms);
+        let tracker = ApprovalWaitTracker::from_scope(scope);
+        let timed = crate::executor_bgtask::with_approval_paused_timeout(
+            tracker.as_ref(),
+            budget,
+            execution,
+        );
         pin_mut!(timed);
         let cancelled = scope.cancellation().cancelled();
         pin_mut!(cancelled);

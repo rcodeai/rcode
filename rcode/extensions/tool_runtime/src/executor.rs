@@ -23,8 +23,9 @@ use futures_util::stream::{self, StreamExt};
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
 use rcode_protocol::{
     hooks, keys, run_bgtask_factory_with_delivery, topics, accept_bgtask_wait_receipt,
-    install_bgtask_wait_receipts, release_bgtask_wait_receipt, AgentId, BgTaskDelays,
-    BgTaskFuture, BgTaskInvocation, ChildDisplayEvent, InlineResultDelivery, PrivateResultAccess,
+    install_bgtask_wait_receipts, release_bgtask_wait_receipt, AgentId, ApprovalWaitTracker,
+    BgTaskDelays, BgTaskFuture, BgTaskInvocation, ChildDisplayEvent, InlineResultDelivery,
+    PrivateResultAccess, ToolApprovalBatchMonitor,
     SessionController, SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent,
     ToolCallCompletedEvent, ToolFileVisitedEvent,
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolDefinition, ToolErrorHookPayload,
@@ -52,6 +53,9 @@ static NEXT_STANDALONE_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 /// Internal-only invocation argument carrying the validated optional description to bound
 /// filesystem tools for approval display. It never appears in provider schemas or tool calls.
 pub(crate) const DESCRIPTION_ARGUMENT: &str = "__rcode_description";
+
+/// Ordered per-call model-visible error for a mixed `auto_during_approval` batch rejection.
+const MIXED_AUTO_DURING_APPROVAL_MESSAGE: &str = "mixed auto_during_approval policies in tool batch: tools allowing Auto during user approval and tools opting out of it cannot run together; split the batch into separate batches that each use a single auto_during_approval policy";
 
 fn next_standalone_execution_id() -> String {
     let sequence = NEXT_STANDALONE_EXECUTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -845,6 +849,10 @@ impl Tool for TargetIdentityTool {
         self.target.requires_description()
     }
 
+    fn auto_during_approval(&self) -> bool {
+        self.target.auto_during_approval()
+    }
+
     fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
         self.target.presentation(&self.target_call(call))
     }
@@ -920,6 +928,89 @@ struct ManagedMeta {
     status: ToolPresentationStatus,
     feedback: ToolFeedback,
     after_rewritten: bool,
+}
+
+/// Removes this call's foreground voter from the batch approval monitor on every exit path.
+struct ApprovalVoterGuard {
+    monitor: Option<ToolApprovalBatchMonitor>,
+    key: String,
+}
+
+/// Exact initial provider resolution captured at batch preflight.
+#[derive(Clone)]
+struct FrozenInitialResolution {
+    tool: Arc<dyn Tool>,
+    definition: ToolDefinition,
+    direct_native_deferred: Option<(String, u64, ToolDefinition)>,
+}
+
+/// Exact bridge target resolution captured at batch preflight.
+#[derive(Clone)]
+struct FrozenBridgeResolution {
+    target_name: String,
+    tool: Arc<dyn Tool>,
+    definition: ToolDefinition,
+    deferred: Option<(String, u64, ToolDefinition)>,
+}
+
+/// Provider admission pinned by batch preflight and reused through execution so hooks or
+/// concurrent registry/overlay changes cannot swap in an unchecked provider or policy.
+#[derive(Clone)]
+struct FrozenCallAdmission {
+    initial: FrozenInitialResolution,
+    bridge: Option<FrozenBridgeResolution>,
+    policy: bool,
+}
+
+/// Exact pre-capture rejection recorded at preflight for an unadmitted multi-batch call.
+#[derive(Clone)]
+struct PreflightDenial {
+    message: String,
+    with_start: bool,
+}
+
+impl PreflightDenial {
+    fn with_start(message: String) -> Self {
+        Self {
+            message,
+            with_start: true,
+        }
+    }
+
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            with_start: false,
+        }
+    }
+}
+
+/// Per-call admission decision carried from preflight into execution.
+#[derive(Clone)]
+enum CallAdmissionPlan {
+    /// Single-call batch: unchanged preexisting resolution path, no preflight override.
+    Legacy,
+    /// Multi-call preflight-admitted provider: execute this exact pinned provider.
+    Frozen(FrozenCallAdmission),
+    /// Multi-call preflight-unresolved provider: emit this exact denial; never re-resolve.
+    Denied(PreflightDenial),
+}
+
+impl CallAdmissionPlan {
+    fn frozen(&self) -> Option<&FrozenCallAdmission> {
+        match self {
+            Self::Frozen(admission) => Some(admission),
+            Self::Legacy | Self::Denied(_) => None,
+        }
+    }
+}
+
+impl Drop for ApprovalVoterGuard {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.monitor.as_ref() {
+            monitor.remove(&self.key);
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1051,6 +1142,39 @@ impl ToolRuntimeExecutor {
         presentations: Vec<ToolPresentationHandle>,
         owners: Option<Vec<ToolPresentationOwner>>,
     ) -> CoreResult<Vec<ToolCallResult>> {
+        // TOOL-API-03 / PROTO-API-04: resolve and freeze each admitted call's provider/target at
+        // preflight, rejecting mixed auto_during_approval policies before any execution, batch/call
+        // event, hook effect, approval, or background owner admission. Non-admissible calls carry
+        // `None` (no policy vote) and follow the ordinary pre-capture rejection path below.
+        let preflight_admissions = self.preflight_batch_admissions(scope, &calls);
+        let mut saw_auto_during = false;
+        let mut saw_opt_out = false;
+        for plan in &preflight_admissions {
+            if let Some(admission) = plan.frozen() {
+                if admission.policy {
+                    saw_auto_during = true;
+                } else {
+                    saw_opt_out = true;
+                }
+            }
+        }
+        if saw_auto_during && saw_opt_out {
+            for presentation in &presentations {
+                presentation.discard_extra();
+            }
+            return Ok(calls
+                .iter()
+                .map(|call| ToolCallResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: MIXED_AUTO_DURING_APPROVAL_MESSAGE.to_string(),
+                    is_error: true,
+                    truncated: false,
+                    images: Vec::new(),
+                })
+                .collect());
+        }
+
         install_bgtask_wait_receipts(scope);
         self.publish(
             scope,
@@ -1076,10 +1200,11 @@ impl ToolRuntimeExecutor {
             .into_iter()
             .zip(presentations)
             .zip(owners)
-            .map(|((call, presentation), owner)| (call, presentation, owner))
+            .zip(preflight_admissions)
+            .map(|(((call, presentation), owner), frozen)| (call, presentation, owner, frozen))
             .collect::<Vec<_>>();
         let ordered = stream::iter(pairs.into_iter().enumerate().map(
-            |(index, (call, presentation, owner))| {
+            |(index, (call, presentation, owner, frozen))| {
                 let caller = caller;
                 async move {
                     (
@@ -1090,6 +1215,7 @@ impl ToolRuntimeExecutor {
                             call,
                             presentation,
                             owner,
+                            frozen,
                         )
                         .await,
                     )
@@ -1123,6 +1249,303 @@ impl ToolRuntimeExecutor {
         Ok(results)
     }
 
+    /// Resolves and freezes each call's provider admission at preflight for multi-call batches.
+    /// Unadmitted calls record their exact pre-capture denial (`Denied`) so dispatch never
+    /// re-resolves a provider that appeared later via hooks or registry changes. Single-call
+    /// batches return `Legacy` so preexisting single-call behavior is completely unchanged.
+    fn preflight_batch_admissions(
+        &self,
+        scope: &Scope,
+        calls: &[ToolCallRequest],
+    ) -> Vec<CallAdmissionPlan> {
+        if calls.len() < 2 {
+            return vec![CallAdmissionPlan::Legacy; calls.len()];
+        }
+        let Ok(allowed_tools) = sample_allowed_tools(scope) else {
+            return vec![CallAdmissionPlan::Legacy; calls.len()];
+        };
+        let overlay = ToolOverlay::merge_inherited(scope).unwrap_or_default();
+        let registry = scope
+            .service::<ToolRegistry>()
+            .unwrap_or_else(|| Arc::clone(&self.registry));
+        let epoch = scope
+            .get_inherited::<rcode_protocol::ToolCacheEpoch>(&keys::TOOL_CACHE_EPOCH)
+            .ok()
+            .flatten();
+        let deferred_set = scope
+            .get_inherited::<DeferredToolSet>(&keys::TOOL_DEFERRED)
+            .ok()
+            .flatten();
+        let deferred_snapshot = deferred_set
+            .as_ref()
+            .map(|set| set.snapshot_for_scope(scope));
+        let selections = scope
+            .get_inherited::<NativeToolSelections>(&keys::NATIVE_TOOL_SELECTIONS)
+            .ok()
+            .flatten();
+        let selection_snapshot = selections.as_ref().map(NativeToolSelections::snapshot);
+        let projected_native = scope
+            .get_inherited::<ProjectedNativeToolSet>(&keys::TOOL_PROJECTED_NATIVE)
+            .ok()
+            .flatten();
+        let flags = self.tool_flags.sample();
+
+        // Non-bridge resolution never inspects `arguments`, so caching by tool name alone cannot
+        // conflate argument shapes. Bridge calls depend on outer arguments and bypass the cache.
+        let mut cache: std::collections::HashMap<String, CallAdmissionPlan> =
+            std::collections::HashMap::new();
+        calls
+            .iter()
+            .map(|call| {
+                if call.name != DYNAMIC_TOOL_BRIDGE_NAME {
+                    if let Some(hit) = cache.get(&call.name) {
+                        return hit.clone();
+                    }
+                }
+                let plan = match self.resolve_preflight_call(
+                    scope,
+                    &registry,
+                    &overlay,
+                    allowed_tools.as_deref(),
+                    epoch.as_ref(),
+                    deferred_snapshot.as_ref(),
+                    selection_snapshot.as_ref(),
+                    projected_native.as_ref(),
+                    flags.enable_dynamic_tool,
+                    flags.enable_bgtask,
+                    call,
+                ) {
+                    Ok(admission) => CallAdmissionPlan::Frozen(admission),
+                    Err(denial) => CallAdmissionPlan::Denied(denial),
+                };
+                if call.name != DYNAMIC_TOOL_BRIDGE_NAME {
+                    cache.insert(call.name.clone(), plan.clone());
+                }
+                plan
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_preflight_call(
+        &self,
+        scope: &Scope,
+        registry: &Arc<ToolRegistry>,
+        overlay: &ToolOverlay,
+        allowed_tools: Option<&[String]>,
+        epoch: Option<&rcode_protocol::ToolCacheEpoch>,
+        deferred_snapshot: Option<&rcode_protocol::DeferredToolSnapshot>,
+        selection_snapshot: Option<&rcode_protocol::NativeToolSelectionSnapshot>,
+        projected_native: Option<&ProjectedNativeToolSet>,
+        enable_dynamic_tool: bool,
+        enable_bgtask: bool,
+        call: &ToolCallRequest,
+    ) -> Result<FrozenCallAdmission, PreflightDenial> {
+        let denied_start = |message: String| Err(PreflightDenial::with_start(message));
+        if allowed_tools.is_some_and(|allowed| !allowed.iter().any(|name| name == &call.name)) {
+            return denied_start(format!(
+                "tool '{}' is not allowed for this agent",
+                call.name
+            ));
+        }
+        let is_deferred_name = deferred_snapshot
+            .and_then(|snapshot| snapshot.get(&call.name))
+            .is_some()
+            || selection_snapshot
+                .and_then(|snapshot| snapshot.get(&call.name))
+                .is_some();
+        let (tool, definition, direct_native_deferred) = if is_deferred_name {
+            let resolved = match (deferred_snapshot, selection_snapshot, projected_native) {
+                (Some(deferred), Some(selections), Some(projected)) => {
+                    deferred::resolve_direct_native(
+                        scope,
+                        registry,
+                        deferred,
+                        selections,
+                        projected,
+                        epoch,
+                        overlay,
+                        allowed_tools,
+                        &call.name,
+                    )
+                }
+                _ => None,
+            };
+            let Some((tool, definition, version)) = resolved else {
+                return Err(PreflightDenial::plain(format!(
+                    "deferred tool '{}' is not projected for direct native dispatch",
+                    call.name
+                )));
+            };
+            let deferred_pin = Some((call.name.clone(), version, definition.clone()));
+            (tool, definition, deferred_pin)
+        } else {
+            if epoch.is_some_and(|epoch| !epoch.contains_name(&call.name)) {
+                return denied_start(format!("unknown tool '{}'", call.name));
+            }
+            match registry.resolve_effective_tool(scope, allowed_tools, overlay, &call.name) {
+                Some((tool, definition)) => (tool, definition, None),
+                None => return denied_start(format!("unknown tool '{}'", call.name)),
+            }
+        };
+        let resolved_from_overlay = !registry.is_reserved(&call.name)
+            && overlay
+                .added()
+                .any(|(name, _)| name == call.name.as_str());
+        let bound_bridge = !resolved_from_overlay
+            && call.name == DYNAMIC_TOOL_BRIDGE_NAME
+            && self.is_bound_dynamic_tool(&tool);
+        if !bound_bridge {
+            let policy = tool.auto_during_approval();
+            return Ok(FrozenCallAdmission {
+                initial: FrozenInitialResolution {
+                    tool,
+                    definition,
+                    direct_native_deferred,
+                },
+                bridge: None,
+                policy,
+            });
+        }
+        if !self.canonical_dynamic_bridge_visible() {
+            return denied_start(format!("unknown tool '{}'", call.name));
+        }
+
+        // Mirror outer bridge framework extraction and normalization (pure, on a clone) with the
+        // exact pre-capture denial messages used by `execute_call`.
+        let mut outer_args = call.arguments.clone();
+        let outer_background = match executor_bgtask::extract_background_options(&mut outer_args) {
+            Ok(options) => options,
+            Err(reason) => {
+                return denied_start(format!(
+                    "invalid arguments for tool '{}': {reason}",
+                    call.name
+                ));
+            }
+        };
+        if !enable_bgtask
+            && outer_background
+                .as_ref()
+                .is_some_and(executor_bgtask::requests_explicit_background)
+        {
+            return denied_start(format!(
+                "background task execution is unavailable for tool '{}': background task execution is disabled",
+                call.name
+            ));
+        }
+        if let Err(error) = extract_validated_description(&mut outer_args, false) {
+            return denied_start(format!(
+                "invalid arguments for tool '{}': {error}",
+                call.name
+            ));
+        }
+        let normalized = match definition.clone().normalize_arguments(outer_args) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return denied_start(format!(
+                    "invalid arguments for tool '{}': {reason}",
+                    call.name
+                ));
+            }
+        };
+        let target_name = match normalized.get("name").and_then(Value::as_str) {
+            Some(target) if !target.trim().is_empty() => target.to_string(),
+            _ => {
+                return denied_start(
+                    "invalid arguments for tool 'dynamic_tool': target name must be nonempty"
+                        .to_string(),
+                );
+            }
+        };
+        if target_name == DYNAMIC_TOOL_BRIDGE_NAME {
+            return denied_start("dynamic_tool cannot dispatch itself recursively".to_string());
+        }
+        if registry.is_reserved(&target_name) {
+            return denied_start("dynamic_tool target is a reserved built-in name".to_string());
+        }
+        if overlay.is_hidden(&target_name) {
+            return denied_start(
+                "dynamic_tool target is hidden by the inherited tool overlay".to_string(),
+            );
+        }
+        if epoch.is_some_and(|epoch| epoch.contains_name(&target_name)) {
+            return denied_start(
+                "dynamic_tool target is already pinned in the current tool epoch".to_string(),
+            );
+        }
+        if allowed_tools.is_some_and(|allowed| !allowed.iter().any(|name| name == &target_name)) {
+            return denied_start("dynamic_tool target is not allowed for this agent".to_string());
+        }
+
+        let target_is_deferred = deferred_snapshot
+            .and_then(|snapshot| snapshot.get(&target_name))
+            .is_some()
+            || selection_snapshot
+                .and_then(|snapshot| snapshot.get(&target_name))
+                .is_some();
+        let (target_tool, target_definition, bridge_deferred) = if target_is_deferred {
+            let resolved = match (deferred_snapshot, selection_snapshot) {
+                (Some(deferred), Some(selections)) => {
+                    self.bound_dynamic_tool_handle().and_then(|bound_bridge| {
+                        deferred::resolve_bridge_target(
+                            scope,
+                            registry,
+                            &bound_bridge,
+                            enable_dynamic_tool,
+                            deferred,
+                            selections,
+                            projected_native,
+                            epoch,
+                            overlay,
+                            allowed_tools,
+                            &target_name,
+                        )
+                    })
+                }
+                _ => None,
+            };
+            let Some((tool, target_def, version)) = resolved else {
+                return denied_start(
+                    "dynamic_tool target is unavailable or not admitted on this route".to_string(),
+                );
+            };
+            let deferred_pin = Some((target_name.clone(), version, target_def.clone()));
+            (tool, target_def, deferred_pin)
+        } else {
+            if !overlay.added().any(|(added, _)| added == target_name.as_str()) {
+                return denied_start(
+                    "dynamic_tool target is not a dispatchable explicit overlay addition"
+                        .to_string(),
+                );
+            }
+            match registry.resolve_effective_tool(scope, allowed_tools, overlay, &target_name) {
+                Some((tool, target_def)) => (tool, target_def, None),
+                None => {
+                    return denied_start(
+                        "dynamic_tool target is unavailable or not admitted on this route"
+                            .to_string(),
+                    );
+                }
+            }
+        };
+        // Delegating bridge calls take the resolved target's policy, not the bridge wrapper's.
+        let policy = target_tool.auto_during_approval();
+        Ok(FrozenCallAdmission {
+            initial: FrozenInitialResolution {
+                tool,
+                definition,
+                direct_native_deferred,
+            },
+            bridge: Some(FrozenBridgeResolution {
+                target_name,
+                tool: target_tool,
+                definition: target_definition,
+                deferred: bridge_deferred,
+            }),
+            policy,
+        })
+    }
+
     async fn execute_call_with_presentation(
         &self,
         scope: &Scope,
@@ -1130,9 +1553,10 @@ impl ToolRuntimeExecutor {
         call: ToolCallRequest,
         presentation: ToolPresentationHandle,
         owner: Option<ToolPresentationOwner>,
+        plan: CallAdmissionPlan,
     ) -> ToolCallResult {
         let (result, status) = self
-            .execute_call(scope, caller, call, presentation)
+            .execute_call(scope, caller, call, presentation, plan)
             .await;
         if let Ok(Some(receipt)) =
             scope.get_inherited::<ToolHandoffReceipt>(&keys::TOOL_HANDOFF_RECEIPT)
@@ -1159,8 +1583,37 @@ impl ToolRuntimeExecutor {
         caller: &CallerContext,
         call: ToolCallRequest,
         presentation: ToolPresentationHandle,
+        plan: CallAdmissionPlan,
     ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
+        if let CallAdmissionPlan::Denied(denial) = &plan {
+            // Pinned multi-batch pre-capture denial: never re-resolve a provider that appeared
+            // after preflight; preserve the exact original pre-capture error and hook path.
+            return if denial.with_start {
+                self.reject_pre_capture_with_start(
+                    scope,
+                    caller,
+                    &presentation,
+                    &call.id,
+                    &call.name,
+                    denial.message.clone(),
+                    started,
+                )
+                .await
+            } else {
+                self.reject_pre_capture(
+                    scope,
+                    caller,
+                    &presentation,
+                    &call.id,
+                    &call.name,
+                    denial.message.clone(),
+                    started,
+                    ToolPresentationStatus::Failed,
+                )
+                .await
+            };
+        }
         let flags = self.tool_flags.sample();
         let default_read_chars =
             config::load_workspace_next_use(scope, &self.tool_runtime_owner)
@@ -1172,6 +1625,22 @@ impl ToolRuntimeExecutor {
         };
         let mut extra = ExtraWindow::new(&presentation);
         let inline_enrolled = presentation.is_enrolled();
+
+        // CTR-API-02: every invocation (managed or direct ownerless) runs under its own child
+        // scope carrying its isolated tracker; siblings never share invocation-local state, and
+        // the child inherits caller policy, pinned state, lineage and cancellation hierarchy.
+        let approval_tracker = ApprovalWaitTracker::new();
+        let invocation_scope = scope.fork();
+        invocation_scope.set_local(&keys::TOOL_APPROVAL_WAIT, approval_tracker.clone());
+        let approval_monitor = ToolApprovalBatchMonitor::from_scope(scope);
+        let approval_voter_key = presentation.snapshot().execution_id;
+        if let Some(monitor) = approval_monitor.as_ref() {
+            monitor.register(&approval_voter_key, approval_tracker.clone());
+        }
+        let approval_voter_guard = ApprovalVoterGuard {
+            monitor: approval_monitor.clone(),
+            key: approval_voter_key,
+        };
 
         let registry = scope
             .service::<ToolRegistry>()
@@ -1293,7 +1762,14 @@ impl ToolRuntimeExecutor {
                 .and_then(|snapshot| snapshot.get(&call.name))
                 .is_some();
         let mut direct_native_deferred: Option<(String, u64, ToolDefinition)> = None;
-        let (mut tool, mut definition) = if is_deferred_name {
+        let (mut tool, mut definition) = if let Some(frozen) = plan.frozen() {
+            // Use the exact provider/definition batch-checked at preflight (no re-lookup).
+            direct_native_deferred = frozen.initial.direct_native_deferred.clone();
+            (
+                Arc::clone(&frozen.initial.tool),
+                frozen.initial.definition.clone(),
+            )
+        } else if is_deferred_name {
             let resolved = match (
                 projected_native.as_ref(),
                 deferred_snapshot.as_ref(),
@@ -1594,8 +2070,20 @@ impl ToolRuntimeExecutor {
                     .as_ref()
                     .and_then(|snapshot| snapshot.get(&target_name))
                     .is_some();
+            let frozen_bridge = plan.frozen().and_then(|admission| {
+                admission
+                    .bridge
+                    .as_ref()
+                    .filter(|bridge| bridge.target_name == target_name)
+            });
             let resolved_bridge_target: Option<(Arc<dyn Tool>, ToolDefinition, Option<u64>)> =
-                if target_is_deferred {
+                if let Some(bridge) = frozen_bridge {
+                    Some((
+                        Arc::clone(&bridge.tool),
+                        bridge.definition.clone(),
+                        bridge.deferred.as_ref().map(|(_, version, _)| *version),
+                    ))
+                } else if target_is_deferred {
                     match (
                         self.bound_dynamic_tool_handle(),
                         deferred_snapshot.as_ref(),
@@ -1732,6 +2220,11 @@ impl ToolRuntimeExecutor {
         } else {
             None
         };
+        if let (Some(owner), Some(monitor)) =
+            (resolved_owner.as_ref(), approval_voter_guard.monitor.as_ref())
+        {
+            owner.set_foreground_voter(monitor.clone(), approval_voter_guard.key.clone());
+        }
 
         if let Some(allowed) = allowed_tools.as_ref() {
             if !allowed.iter().any(|allowed_name| allowed_name == &name) {
@@ -2139,6 +2632,50 @@ impl ToolRuntimeExecutor {
         } else {
             None
         };
+        if plan.frozen().is_some() && deferred_recheck_target.is_none() {
+            // Authorization revocation still rejects a frozen call before execution; a
+            // provider or target revoked after preflight is never replaced mid-flight.
+            let live_allowed_tools = match sample_allowed_tools(scope) {
+                Ok(allowed) => allowed,
+                Err(_) => {
+                    return self.reject_pre_capture(
+                        scope, caller, &presentation, &call.id, &call.name,
+                        "failed to re-read agent allowlist".to_string(), started,
+                        ToolPresentationStatus::Failed,
+                    ).await;
+                }
+            };
+            let provider_name = bridge_target_name.as_deref().unwrap_or(&resolved_tool_name);
+            let allowlist_revoked = live_allowed_tools.as_ref().is_some_and(|allowed| {
+                !allowed.iter().any(|name| name == provider_name)
+            });
+            let overlay_revoked = if let Some(target) = bridge_target_name.as_deref() {
+                match ToolOverlay::merge_inherited(scope) {
+                    Ok(live_overlay) => {
+                        live_overlay.is_hidden(target)
+                            || !live_overlay.added().any(|(name, _)| name == target)
+                    }
+                    Err(_) => true,
+                }
+            } else {
+                false
+            };
+            if allowlist_revoked || overlay_revoked {
+                return self
+                    .reject_pre_capture(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("tool '{provider_name}' admission was revoked before execution"),
+                        started,
+                        ToolPresentationStatus::Failed,
+                    )
+                    .await;
+            }
+        }
+
         let route_binding: Option<McpInvocationBinding> = if let Some((
             route,
             target_name,
@@ -2563,7 +3100,7 @@ impl ToolRuntimeExecutor {
                 };
             return match run_bgtask_factory_with_delivery(
                 &tracker,
-                scope,
+                &invocation_scope,
                 invocation,
                 factory,
                 delivery,
@@ -2747,11 +3284,12 @@ impl ToolRuntimeExecutor {
             is_bound_fs.then(|| Arc::new(Mutex::new(Vec::new())));
         let future_visited_paths = visited_paths.clone();
         let executed = {
+            let tool_scope = &invocation_scope;
             let invocation = async move {
                 match subagent_dispatch {
                     Some(SubagentToolDispatch::SpawnSubagent(bridge)) => bridge
                         .execute_for_runtime_presented(
-                            scope,
+                            tool_scope,
                             policy,
                             arguments,
                             execution_presentation,
@@ -2760,7 +3298,7 @@ impl ToolRuntimeExecutor {
                         .map(ExecutionOutcome::Subagent),
                     Some(SubagentToolDispatch::SpawnCustomSubagent(bridge)) => bridge
                         .execute_for_runtime_presented(
-                            scope,
+                            tool_scope,
                             policy,
                             arguments,
                             execution_presentation,
@@ -2769,7 +3307,7 @@ impl ToolRuntimeExecutor {
                         .map(ExecutionOutcome::Subagent),
                     Some(SubagentToolDispatch::ResumeSubagent(bridge)) => bridge
                         .execute_for_runtime_presented_with_limits(
-                            scope,
+                            tool_scope,
                             policy,
                             arguments,
                             execution_presentation,
@@ -2779,7 +3317,7 @@ impl ToolRuntimeExecutor {
                         .map(ExecutionOutcome::Subagent),
                     None => {
                         let executed = execution_tool.execute_with_route(
-                            scope,
+                            tool_scope,
                             policy,
                             arguments,
                             execution_presentation,
@@ -2809,7 +3347,8 @@ impl ToolRuntimeExecutor {
                     None => invocation.await,
                 }
             };
-            let timed = tokio::time::timeout(
+            let timed = executor_bgtask::with_approval_paused_timeout(
+                Some(&approval_tracker),
                 Duration::from_millis(workspace_policy.default_timeout_ms),
                 virtual_output::track(
                     Arc::clone(&virtual_dispatch),
@@ -3248,7 +3787,9 @@ impl ToolRuntimeExecutor {
                     None => invocation.await,
                 }
             };
-            let timed = tokio::time::timeout(
+            let approval_tracker = ApprovalWaitTracker::from_scope(&scope);
+            let timed = executor_bgtask::with_approval_paused_timeout(
+                approval_tracker.as_ref(),
                 Duration::from_millis(default_timeout_ms),
                 virtual_output::track(
                     Arc::clone(&virtual_dispatch),

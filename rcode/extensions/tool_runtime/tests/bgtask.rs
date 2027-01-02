@@ -15,13 +15,15 @@ use rcode_core::{
     BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, keys, topics, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId, BgTaskInvocation,
-    BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
-    BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ParamType, ParameterSpec, SubagentSpawner,
-    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolOverlay,
-    ToolPresentation, ToolPresentationHints, ToolPresentationHandle, ToolPresentationOwner,
-    ToolPresentationStatus, ToolRegistry, ToolResultDisplay, BACKGROUND_TASK_ARGUMENT,
-    BGTASK_RECORD_VERSION, DYNAMIC_TOOL_BRIDGE_NAME,
+    hooks, keys, topics, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner,
+    ApprovalRequest, ApprovalWaitTracker, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId,
+    BgTaskInvocation, BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
+    BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ParamType, ParameterSpec, SessionId,
+    SubagentSpawner, Tool, ToolApprovalBatchMonitor, ToolCallRequest, ToolCallResult,
+    ToolDefinition, ToolExecutor, ToolOverlay, ToolPresentation, ToolPresentationHints,
+    ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus, ToolRegistration,
+    ToolRegistry, ToolResultDisplay, BACKGROUND_TASK_ARGUMENT, BGTASK_RECORD_VERSION,
+    DYNAMIC_TOOL_BRIDGE_NAME,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -883,7 +885,7 @@ async fn managed_background_resume_uses_admission_pinned_switches_across_reload(
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(
         results[0].output,
-        "Background task `resume-task` started: resume job"
+        "Background task `resume-task` started (explicit background request): resume job"
     );
 
     run.reload(config_document(section_with(
@@ -961,7 +963,7 @@ async fn managed_background_pins_invocation_and_publishes_only_ack() {
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(
         results[0].output,
-        "Background task `task-bg` started: long job"
+        "Background task `task-bg` started (explicit background request): long job"
     );
     assert_eq!(mock.transfers(), 1);
     assert_eq!(mock.admissions(), 1);
@@ -1044,15 +1046,9 @@ async fn managed_auto_transfers_at_zero_threshold_with_presentation_summary_defa
 
     let results = execute(&caller, vec![call("auto", "hinted", json!({"tag": "v"}))]).await;
     assert!(!results[0].is_error, "{}", results[0].output);
-    assert!(
-        results[0].output.starts_with("Background task `hinted-"),
-        "{}",
-        results[0].output
-    );
-    assert!(
-        results[0].output.ends_with("started: Custom summary"),
-        "{}",
-        results[0].output
+    assert_eq!(
+        results[0].output,
+        "Background task `hinted-1` started (immediate Auto handoff, zero delay): Custom summary"
     );
     let invocation = mock.last_invocation().expect("invocation");
     assert_eq!(invocation.options.mode, rcode_protocol::BgTaskMode::Auto);
@@ -1069,9 +1065,10 @@ async fn managed_auto_transfers_at_zero_threshold_with_presentation_summary_defa
 
     let fallback = execute(&caller, vec![call("fallback", "echo", json!({"tag": "f"}))]).await;
     assert!(!fallback[0].is_error, "{}", fallback[0].output);
-    assert!(fallback[0]
-        .output
-        .ends_with("started: echo"));
+    assert_eq!(
+        fallback[0].output,
+        "Background task `echo-1` started (immediate Auto handoff, zero delay): echo"
+    );
     let invocation = mock.last_invocation().expect("second invocation");
     assert_eq!(invocation.options.description, "echo");
     let job = mock.take_latest_job().expect("echo job");
@@ -1255,7 +1252,7 @@ async fn background_handoff_stops_turn_cancel_and_preserves_extra_without_callba
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(
         results[0].output,
-        "Background task `extra-task` started: extra job"
+        "Background task `extra-task` started (explicit background request): extra job"
     );
     assert!(owner.is_backgrounded());
     let sealed = owner
@@ -1675,10 +1672,9 @@ async fn background_description_prefers_top_level_phrase_and_falls_back_to_summa
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
-    assert!(
-        results[0].output.ends_with("started: Top phrase"),
-        "{}",
-        results[0].output
+    assert_eq!(
+        results[0].output,
+        "Background task `hinted-1` started (immediate Auto handoff, zero delay): Top phrase"
     );
     let invocation = mock.last_invocation().expect("top phrase invocation");
     assert_eq!(invocation.options.description, "Top phrase");
@@ -1715,10 +1711,9 @@ async fn background_description_prefers_top_level_phrase_and_falls_back_to_summa
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
-    assert!(
-        results[0].output.ends_with("started: Custom summary"),
-        "{}",
-        results[0].output
+    assert_eq!(
+        results[0].output,
+        "Background task `hinted-2` started (explicit background request): Custom summary"
     );
     let invocation = mock
         .last_invocation()
@@ -1772,7 +1767,7 @@ async fn required_description_background_uses_original_while_hook_rewrite_execut
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(
         results[0].output,
-        "Background task `desc-task` started: Original background job"
+        "Background task `desc-task` started (explicit background request): Original background job"
     );
     let invocation = mock.last_invocation().expect("described invocation");
     assert_eq!(invocation.options.description, "Original background job");
@@ -2262,4 +2257,1526 @@ async fn child_registry_cannot_dispatch_canonical_bridge_after_canonical_disable
     assert!(result[0].output.contains("unknown tool"), "{}", result[0].output);
     assert_eq!(target.executions.load(Ordering::SeqCst), 0);
     run.stop().await;
+}
+
+const MIXED_AUTO_POLICY_ERROR: &str = "mixed auto_during_approval policies in tool batch: tools allowing Auto during user approval and tools opting out of it cannot run together; split the batch into separate batches that each use a single auto_during_approval policy";
+
+#[derive(Clone)]
+enum ApprovalClockPlan {
+    ImmediateOk,
+    ParkUntilRelease(Arc<Notify>),
+    ApproveThenReturn,
+    ApproveThenWait(Arc<Notify>),
+    PreSleepThenApproveThenPark { pre_ms: u64 },
+    TwoApprovalsThenWait {
+        mid_gate: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+}
+
+struct ApprovalClockTool {
+    name: &'static str,
+    auto_during: bool,
+    executions: Arc<AtomicUsize>,
+    plan: ApprovalClockPlan,
+}
+
+impl ApprovalClockTool {
+    async fn await_one(&self, scope: &Scope, tag: &str, seq: u32) -> CoreResult<()> {
+        let broker = scope
+            .service::<ApprovalBroker>()
+            .expect("approval broker service registered on root");
+        let agent = scope
+            .get_inherited(&keys::AGENT_CONTEXT)?
+            .expect("agent context on invocation scope");
+        let turn = scope
+            .get_inherited(&keys::TURN_STATE)?
+            .expect("turn state on invocation scope");
+        let request = broker.request_scoped(
+            scope,
+            agent.session_id.clone(),
+            agent.agent_id.clone(),
+            turn.turn_id.clone(),
+            format!("approval-{tag}-{seq}"),
+            "private approval prompt detail",
+            ApprovalOperation::McpTool {
+                server_id: "bg-wait-test".to_string(),
+                tool_name: self.name.to_string(),
+                reference: format!("ref-{tag}-{seq}"),
+                binding_version: 1,
+            },
+        );
+        let tracker = ApprovalWaitTracker::from_scope(scope)
+            .expect("executor binds per-invocation approval tracker on tool scope");
+        assert!(
+            tracker.is_pending(),
+            "scoped broker enqueue must mark the invocation tracker pending"
+        );
+        match request.await {
+            ApprovalDecision::Allow => Ok(()),
+            other => Err(CoreError::External {
+                extension: "bg-wait-test".to_string(),
+                message: format!("unexpected approval outcome: {other:?}"),
+            }),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ApprovalClockTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: "test tool driving scoped approvals and gated work".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "tag".to_string(),
+                description: "test tag".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: Some(Value::String("default".to_string())),
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    fn auto_during_approval(&self) -> bool {
+        self.auto_during
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        let tag = arguments
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        match &self.plan {
+            ApprovalClockPlan::ImmediateOk => Ok(format!("done:{tag}")),
+            ApprovalClockPlan::ParkUntilRelease(release) => {
+                release.notified().await;
+                Ok(format!("done:{tag}"))
+            }
+            ApprovalClockPlan::ApproveThenReturn => {
+                self.await_one(scope, &tag, 1).await?;
+                Ok(format!("done:{tag}"))
+            }
+            ApprovalClockPlan::ApproveThenWait(release) => {
+                self.await_one(scope, &tag, 1).await?;
+                release.notified().await;
+                Ok(format!("done:{tag}"))
+            }
+            ApprovalClockPlan::PreSleepThenApproveThenPark { pre_ms } => {
+                tokio::time::sleep(Duration::from_millis(*pre_ms)).await;
+                self.await_one(scope, &tag, 1).await?;
+                std::future::pending::<()>().await;
+                Ok(String::new())
+            }
+            ApprovalClockPlan::TwoApprovalsThenWait { mid_gate, release } => {
+                self.await_one(scope, &tag, 1).await?;
+                mid_gate.notified().await;
+                self.await_one(scope, &tag, 2).await?;
+                release.notified().await;
+                Ok(format!("done:{tag}"))
+            }
+        }
+    }
+}
+
+fn approval_session_owner(root: &Scope) -> ApprovalOwner {
+    root.require_service::<ApprovalBroker>()
+        .expect("approval broker service")
+        .subscribe_session(SessionId::new("session-1"))
+        .expect("session approval owner")
+}
+
+async fn wait_until(label: &str, mut condition: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(condition(), "timed out waiting for {label}");
+}
+
+async fn pending_request_for(owner: &ApprovalOwner, public_call_id: &str) -> ApprovalRequest {
+    for _ in 0..600 {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| request.call_id == public_call_id)
+        {
+            return request;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "approval request {public_call_id} did not become pending; snapshot: {:?}",
+        owner.snapshot()
+    );
+}
+
+fn spawn_batch(
+    scope: &Scope,
+    calls: Vec<ToolCallRequest>,
+) -> tokio::task::JoinHandle<Vec<ToolCallResult>> {
+    let scope = scope.clone();
+    tokio::spawn(async move { execute(&scope, calls).await })
+}
+
+async fn join_batch(task: tokio::task::JoinHandle<Vec<ToolCallResult>>) -> Vec<ToolCallResult> {
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("batch completed within bound")
+        .expect("batch task did not panic")
+}
+
+async fn join_job(job: tokio::task::JoinHandle<ToolCallResult>) -> ToolCallResult {
+    tokio::time::timeout(Duration::from_secs(5), job)
+        .await
+        .expect("background job completed within bound")
+        .expect("background job did not panic")
+}
+
+#[tokio::test]
+async fn bg_wait_mixed_policy_batch_rejected_before_side_effects() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let opt_in = Arc::new(ApprovalClockTool {
+        name: "pol_on",
+        auto_during: true,
+        executions: Arc::new(AtomicUsize::new(0)),
+        plan: ApprovalClockPlan::ImmediateOk,
+    });
+    let opt_out = Arc::new(ApprovalClockTool {
+        name: "pol_off",
+        auto_during: false,
+        executions: Arc::new(AtomicUsize::new(0)),
+        plan: ApprovalClockPlan::ImmediateOk,
+    });
+    register_tool(&root, opt_in.clone()).expect("opt-in registration");
+    register_tool(&root, opt_out.clone()).expect("opt-out registration");
+    let before_count = Arc::new(AtomicUsize::new(0));
+    let after_count = Arc::new(AtomicUsize::new(0));
+    root.set_local(&BEFORE_COUNT, before_count.clone());
+    root.set_local(&AFTER_COUNT, after_count.clone());
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, record_before)
+        .expect("before hook");
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, append_after)
+        .expect("after hook");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+    let monitor = ToolApprovalBatchMonitor::new();
+    caller.set_local(&keys::TOOL_APPROVAL_MONITOR, monitor.clone());
+    let mut batch_events = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_BATCH_REQUESTED, ScopeFilter::All)
+        .expect("batch event subscription");
+    let mut call_events = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_STARTED, ScopeFilter::All)
+        .expect("call event subscription");
+
+    let results = execute(
+        &caller,
+        vec![
+            call("mix-0", "pol_on", json!({"tag": "a"})),
+            call("mix-1", "pol_off", json!({"tag": "b"})),
+            call("mix-2", "pol_on", json!({"tag": "c"})),
+        ],
+    )
+    .await;
+
+    assert_eq!(results.len(), 3);
+    for (result, (id, name)) in results
+        .iter()
+        .zip([("mix-0", "pol_on"), ("mix-1", "pol_off"), ("mix-2", "pol_on")])
+    {
+        assert_eq!(result.call_id, id);
+        assert_eq!(result.name, name);
+        assert!(result.is_error, "mixed rejection must be an error result");
+        assert_eq!(result.output, MIXED_AUTO_POLICY_ERROR);
+        assert!(!result.truncated);
+        assert!(result.images.is_empty());
+    }
+    assert!(
+        batch_events.recv().now_or_never().is_none(),
+        "rejected batch must not publish TOOL_BATCH_REQUESTED"
+    );
+    assert!(
+        call_events.recv().now_or_never().is_none(),
+        "rejected batch must not publish TOOL_CALL_STARTED"
+    );
+    assert_eq!(before_count.load(Ordering::SeqCst), 0, "before hooks never run");
+    assert_eq!(after_count.load(Ordering::SeqCst), 0, "after hooks never run");
+    assert_eq!(opt_in.executions.load(Ordering::SeqCst), 0);
+    assert_eq!(opt_out.executions.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.admissions(), 0, "no background admissions");
+    assert_eq!(mock.transfers(), 0);
+    assert!(owner.snapshot().is_empty(), "no approvals enqueued");
+    assert_eq!(monitor.active_count(), 0, "no foreground voters leaked");
+
+    // Homogeneous all-true and all-false batches on the same caller run unchanged.
+    let on_results = execute(
+        &caller,
+        vec![
+            call("on-1", "pol_on", json!({"tag": "one"})),
+            call("on-2", "pol_on", json!({"tag": "two"})),
+        ],
+    )
+    .await;
+    assert_eq!(on_results[0].output, "done:one:after");
+    assert_eq!(on_results[1].output, "done:two:after");
+    let off_results = execute(
+        &caller,
+        vec![
+            call("off-1", "pol_off", json!({"tag": "three"})),
+            call("off-2", "pol_off", json!({"tag": "four"})),
+        ],
+    )
+    .await;
+    assert_eq!(off_results[0].output, "done:three:after");
+    assert_eq!(off_results[1].output, "done:four:after");
+    assert_eq!(opt_in.executions.load(Ordering::SeqCst), 2);
+    assert_eq!(opt_out.executions.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn bg_wait_opt_out_homogeneous_batch_waits_in_parallel_and_restarts_auto() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({
+            "bgtask_auto_after_ms": 700,
+            "bgtask_wake_delay_ms": 5,
+            "max_parallel_calls": 4
+        }),
+    )));
+    let release_a = Arc::new(Notify::new());
+    let release_b = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "opt_a",
+            auto_during: false,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenWait(release_a.clone()),
+        }),
+    )
+    .expect("opt_a registration");
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "opt_b",
+            auto_during: false,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenWait(release_b.clone()),
+        }),
+    )
+    .expect("opt_b registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![
+            call(
+                "opt-a-call",
+                "opt_a",
+                json!({
+                    "tag": "opt-a",
+                    "description": "opt A job",
+                    "bgtask": {"mode": "auto", "id": "opt-a-task"}
+                }),
+            ),
+            call(
+                "opt-b-call",
+                "opt_b",
+                json!({
+                    "tag": "opt-b",
+                    "description": "opt B job",
+                    "bgtask": {"mode": "auto", "id": "opt-b-task"}
+                }),
+            ),
+        ],
+    );
+
+    let req_a = pending_request_for(&owner, "approval-opt-a-1").await;
+    let req_b = pending_request_for(&owner, "approval-opt-b-1").await;
+    assert_eq!(owner.snapshot().len(), 2, "both approvals pending concurrently");
+    assert_eq!(mock.transfers(), 0);
+    assert!(!batch_task.is_finished());
+
+    // Well past the 700ms Auto threshold: opt-out suspends Auto during pending approval.
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    assert_eq!(mock.transfers(), 0, "opt-out never transfers while approval pending");
+    assert!(!batch_task.is_finished());
+
+    // Only A clears its approval: A gets a fresh 700ms Auto interval while B stays suspended.
+    owner.respond(&req_a.request_id, true, None).expect("allow A");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(mock.transfers(), 0, "fresh Auto interval has not elapsed yet");
+    wait_until("opt_a transfers after fresh Auto interval", || {
+        mock.transfers() == 1
+    })
+    .await;
+    assert_eq!(mock.transfers(), 1, "still-pending opt-out sibling does not transfer");
+    assert_eq!(owner.snapshot().len(), 1);
+    assert!(!batch_task.is_finished(), "batch waits for remaining foreground sibling");
+
+    release_a.notify_one();
+    let real_a = join_job(mock.take_job("opt-a-task").expect("transferred A job")).await;
+    assert!(!real_a.is_error, "{}", real_a.output);
+    assert_eq!(real_a.output, "done:opt-a");
+
+    owner.respond(&req_b.request_id, true, None).expect("allow B");
+    release_b.notify_one();
+    let results = join_batch(batch_task).await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].call_id, "opt-a-call");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        results[0].output,
+        "Background task `opt-a-task` moved to background after Auto timeout elapsed: opt A job"
+    );
+    assert!(!results[0].output.contains("USER APPROVAL"));
+    assert_eq!(results[1].call_id, "opt-b-call");
+    assert!(!results[1].is_error, "{}", results[1].output);
+    assert_eq!(results[1].output, "done:opt-b");
+    assert_eq!(mock.transfers(), 1);
+    assert_eq!(mock.admissions(), 2);
+}
+
+#[tokio::test]
+async fn bg_wait_opt_out_restarts_full_auto_after_each_mid_call_approval() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"bgtask_auto_after_ms": 600, "bgtask_wake_delay_ms": 5}),
+    )));
+    let mid_gate = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "twice",
+            auto_during: false,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::TwoApprovalsThenWait {
+                mid_gate: mid_gate.clone(),
+                release: release.clone(),
+            },
+        }),
+    )
+    .expect("twice registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![call(
+            "twice-call",
+            "twice",
+            json!({
+                "tag": "twice",
+                "description": "twice job",
+                "bgtask": {"mode": "auto", "id": "twice-task"}
+            }),
+        )],
+    );
+    let req1 = pending_request_for(&owner, "approval-twice-1").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(mock.transfers(), 0, "Auto suspended during first approval");
+
+    // First approval clears; before second starts, a fresh 600ms interval begins, then is
+    // interrupted mid-flight by the second pending approval.
+    owner.respond(&req1.request_id, true, None).expect("allow first");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(owner.snapshot().is_empty(), "first approval interval closed");
+    assert_eq!(mock.transfers(), 0);
+    mid_gate.notify_one();
+    let req2 = pending_request_for(&owner, "approval-twice-2").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        mock.transfers(),
+        0,
+        "second approval suspends Auto and discards partial interval progress"
+    );
+
+    owner.respond(&req2.request_id, true, None).expect("allow second");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(mock.transfers(), 0, "fresh full interval after final approval");
+    wait_until("transfers after full interval following final approval", || {
+        mock.transfers() == 1
+    })
+    .await;
+    assert_eq!(mock.transfers(), 1);
+    assert_eq!(mock.admissions(), 1);
+
+    let results = join_batch(batch_task).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].output,
+        "Background task `twice-task` moved to background after Auto timeout elapsed: twice job"
+    );
+    assert!(!results[0].output.contains("USER APPROVAL"));
+
+    release.notify_one();
+    let real = join_job(mock.take_job("twice-task").expect("twice job")).await;
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "done:twice");
+}
+
+#[tokio::test]
+async fn bg_wait_auto_while_approval_pending_receipt_and_lifetime() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"bgtask_auto_after_ms": 150, "bgtask_wake_delay_ms": 5}),
+    )));
+    let release = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "pend_tool",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenWait(release.clone()),
+        }),
+    )
+    .expect("pend_tool registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![call(
+            "pend-auto-call",
+            "pend_tool",
+            json!({
+                "tag": "pend",
+                "description": "waiting job",
+                "bgtask": {"mode": "auto", "id": "pend-task"}
+            }),
+        )],
+    );
+    let req = pending_request_for(&owner, "approval-pend-1").await;
+    assert_eq!(mock.transfers(), 0, "handoff happens at Auto threshold, not before");
+
+    let results = join_batch(batch_task).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].call_id, "pend-auto-call");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        results[0].output,
+        "Background task `pend-task` moved to background: Auto timeout while waiting for user approval, not a stalled execution: waiting job"
+    );
+    assert!(!results[0].output.contains("started"));
+    assert!(!results[0].output.to_lowercase().contains("retry"));
+    assert!(!results[0].output.contains("private approval prompt detail"));
+    assert_eq!(
+        owner.snapshot().len(),
+        1,
+        "the exact pending approval future was handed off, not dropped or re-run"
+    );
+    assert_eq!(mock.transfers(), 1);
+
+    owner.respond(&req.request_id, true, None).expect("allow pending");
+    release.notify_one();
+    let real = join_job(mock.take_job("pend-task").expect("pending job")).await;
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "done:pend");
+    assert!(owner.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn bg_wait_explicit_background_and_zero_delay_auto_never_claim_approval_pending() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 5}),
+    )));
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "exp_tool",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenReturn,
+        }),
+    )
+    .expect("exp_tool registration");
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "zero_tool",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenReturn,
+        }),
+    )
+    .expect("zero_tool registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let explicit = execute(
+        &caller,
+        vec![call(
+            "explicit-call",
+            "exp_tool",
+            json!({
+                "tag": "exp",
+                "description": "explicit job",
+                "bgtask": {"mode": "background", "id": "exp-task"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!explicit[0].is_error, "{}", explicit[0].output);
+    assert_eq!(
+        explicit[0].output,
+        "Background task `exp-task` started (explicit background request): explicit job"
+    );
+    assert!(!explicit[0].output.contains("USER APPROVAL"));
+    assert!(owner.snapshot().is_empty(), "explicit transfer precedes first tool poll");
+    if let Some(job) = mock.take_job("exp-task") {
+        job.abort();
+    }
+
+    let immediate = execute(
+        &caller,
+        vec![call(
+            "immediate-call",
+            "zero_tool",
+            json!({
+                "tag": "zero",
+                "description": "zero job",
+                "bgtask": {"mode": "auto", "id": "zero-task"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!immediate[0].is_error, "{}", immediate[0].output);
+    assert_eq!(
+        immediate[0].output,
+        "Background task `zero-task` started (immediate Auto handoff, zero delay): zero job"
+    );
+    assert!(!immediate[0].output.contains("USER APPROVAL"));
+    if let Some(job) = mock.take_job("zero-task") {
+        job.abort();
+    }
+}
+
+#[tokio::test]
+async fn bg_wait_ordinary_auto_threshold_receipt_states_auto_timeout() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"bgtask_auto_after_ms": 100, "bgtask_wake_delay_ms": 5}),
+    )));
+    let release = Arc::new(Notify::new());
+    let ord = Arc::new(ApprovalClockTool {
+        name: "ord_tool",
+        auto_during: true,
+        executions: Arc::new(AtomicUsize::new(0)),
+        plan: ApprovalClockPlan::ParkUntilRelease(release.clone()),
+    });
+    register_tool(&root, ord.clone()).expect("ord_tool registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "ord-call",
+            "ord_tool",
+            json!({
+                "tag": "ord",
+                "description": "ordinary job",
+                "bgtask": {"mode": "auto", "id": "ord-task"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        results[0].output,
+        "Background task `ord-task` moved to background after Auto timeout elapsed: ordinary job"
+    );
+    assert!(results[0].output.contains("Auto timeout"));
+    assert!(!results[0].output.contains("started"));
+    assert!(!results[0].output.contains("USER APPROVAL"));
+    assert!(owner.snapshot().is_empty(), "no approval pending at threshold");
+
+    release.notify_one();
+    let real = join_job(mock.take_job("ord-task").expect("ord job")).await;
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "done:ord");
+    assert_eq!(ord.executions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn bg_wait_foreground_hard_timeout_pauses_and_resumes_remaining_budget() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"default_timeout_ms": 1_200}),
+    )));
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "hard_tool",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::PreSleepThenApproveThenPark { pre_ms: 250 },
+        }),
+    )
+    .expect("hard_tool registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let mut batch_task = spawn_batch(
+        &caller,
+        vec![call(
+            "hard-call",
+            "hard_tool",
+            json!({"tag": "hard", "bgtask": {"mode": "foreground"}}),
+        )],
+    );
+    let req = pending_request_for(&owner, "approval-hard-1").await;
+
+    // Approval starts after ~250ms of active budget; hold pending for longer than the full
+    // 1200ms budget. A non-paused deadline would already have timed out here.
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    assert!(
+        !batch_task.is_finished(),
+        "pending approval time must be excluded from hard execution budget"
+    );
+
+    owner.respond(&req.request_id, true, None).expect("allow hard tool");
+    // Remaining active budget is ~950ms (1200 - ~250), NOT reset to 1200ms and not expired.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(450), &mut batch_task)
+            .await
+            .is_err(),
+        "hard timeout must resume remaining budget, not fire immediately"
+    );
+    let results = tokio::time::timeout(Duration::from_millis(700), batch_task)
+        .await
+        .expect("resumed hard timeout fires after remaining budget, before a reset budget")
+        .expect("batch task did not panic");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error, "expected hard timeout result");
+    assert!(
+        results[0].output.contains("timed out after 1200ms"),
+        "{}",
+        results[0].output
+    );
+    assert_eq!(mock.transfers(), 0, "foreground mode never transfers");
+}
+
+#[tokio::test]
+async fn bg_wait_hard_timeout_pause_survives_auto_handoff_with_tracker() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({
+            "default_timeout_ms": 1_200,
+            "bgtask_auto_after_ms": 100,
+            "bgtask_wake_delay_ms": 5
+        }),
+    )));
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "handoff_hard",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::PreSleepThenApproveThenPark { pre_ms: 250 },
+        }),
+    )
+    .expect("handoff_hard registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![call(
+            "handoff-hard-call",
+            "handoff_hard",
+            json!({
+                "tag": "handoff",
+                "description": "handoff job",
+                "bgtask": {"mode": "auto", "id": "handoff-hard"}
+            }),
+        )],
+    );
+    // Transfers at ~100ms before approval starts (~250ms), while active work is still running.
+    let results = join_batch(batch_task).await;
+    assert_eq!(
+        results[0].output,
+        "Background task `handoff-hard` moved to background after Auto timeout elapsed: handoff job"
+    );
+    assert!(results[0].output.contains("Auto timeout"));
+    assert!(!results[0].output.contains("USER APPROVAL"));
+
+    let req = pending_request_for(&owner, "approval-handoff-1").await;
+    let job = mock.take_job("handoff-hard").expect("handoff hard job");
+    // Original 1200ms deadline passes during this window; remaining budget is paused in background.
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    assert!(
+        !job.is_finished(),
+        "hard budget stays paused during approval after background handoff"
+    );
+
+    owner.respond(&req.request_id, true, None).expect("allow handoff");
+    let real = tokio::time::timeout(Duration::from_millis(2_500), job)
+        .await
+        .expect("hard timeout resumes and fires after handoff")
+        .expect("job did not panic");
+    assert!(real.is_error, "expected timeout after resume");
+    assert!(
+        real.output.contains("timed out after 1200ms"),
+        "{}",
+        real.output
+    );
+    assert_eq!(mock.transfers(), 1);
+}
+
+#[tokio::test]
+async fn bg_wait_concurrent_sibling_approval_isolation() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"default_timeout_ms": 700, "max_parallel_calls": 4}),
+    )));
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "sib_a",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenReturn,
+        }),
+    )
+    .expect("sib_a registration");
+    let release_b = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "sib_b",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ParkUntilRelease(release_b),
+        }),
+    )
+    .expect("sib_b registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let owner = approval_session_owner(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("completion subscription");
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![
+            call(
+                "sib-a-call",
+                "sib_a",
+                json!({"tag": "a", "bgtask": {"mode": "foreground"}}),
+            ),
+            call(
+                "sib-b-call",
+                "sib_b",
+                json!({"tag": "b", "bgtask": {"mode": "foreground"}}),
+            ),
+        ],
+    );
+    let req_a = pending_request_for(&owner, "approval-a-1").await;
+
+    // Sibling A is paused on approval; sibling B has no approval and must time out at ~700ms.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!batch_task.is_finished(), "A remains paused on its pending approval");
+    let mut b_completed: Option<(bool, String)> = None;
+    let mut a_completed_early = false;
+    loop {
+        let next = completed.recv().now_or_never().flatten();
+        let Some(event) = next else { break };
+        let result = &event.payload.result;
+        if result.call_id == "sib-b-call" {
+            b_completed = Some((result.is_error, result.output.clone()));
+        }
+        if result.call_id == "sib-a-call" {
+            a_completed_early = true;
+        }
+    }
+    assert!(!a_completed_early, "sibling approval must not settle A early");
+    let (b_is_error, b_output) =
+        b_completed.expect("non-pending sibling B completes hard timeout on time");
+    assert!(b_is_error, "{}", b_output);
+    assert!(b_output.contains("timed out after 700ms"), "{}", b_output);
+
+    owner.respond(&req_a.request_id, true, None).expect("allow sibling A");
+    let results = join_batch(batch_task).await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].call_id, "sib-a-call");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "done:a");
+    assert_eq!(results[1].call_id, "sib-b-call");
+    assert!(results[1].is_error);
+    assert!(results[1].output.contains("timed out after 700ms"));
+}
+
+#[tokio::test]
+async fn bg_wait_batch_monitor_tracks_only_active_foreground_voters() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({
+            "bgtask_auto_after_ms": 1_500,
+            "bgtask_wake_delay_ms": 5,
+            "default_timeout_ms": 20_000,
+            "max_parallel_calls": 4
+        }),
+    )));
+    let release_a = Arc::new(Notify::new());
+    let release_b = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "mon_a",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ApproveThenWait(release_a.clone()),
+        }),
+    )
+    .expect("mon_a registration");
+    register_tool(
+        &root,
+        Arc::new(ApprovalClockTool {
+            name: "mon_b",
+            auto_during: true,
+            executions: Arc::new(AtomicUsize::new(0)),
+            plan: ApprovalClockPlan::ParkUntilRelease(release_b.clone()),
+        }),
+    )
+    .expect("mon_b registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let owner = approval_session_owner(&root);
+    let monitor = ToolApprovalBatchMonitor::new();
+    caller.set_local(&keys::TOOL_APPROVAL_MONITOR, monitor.clone());
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![
+            call(
+                "mon-a-call",
+                "mon_a",
+                json!({
+                    "tag": "mon-a",
+                    "description": "mon A",
+                    "bgtask": {"mode": "auto", "id": "mon-a-task"}
+                }),
+            ),
+            call(
+                "mon-b-call",
+                "mon_b",
+                json!({"tag": "mon-b", "bgtask": {"mode": "foreground"}}),
+            ),
+        ],
+    );
+    let req_a = pending_request_for(&owner, "approval-mon-a-1").await;
+    wait_until("both active foreground voters registered", || {
+        monitor.active_count() == 2
+    })
+    .await;
+    assert!(
+        !monitor.is_paused(),
+        "one non-pending active foreground voter prevents batch pause"
+    );
+
+    release_b.notify_one();
+    wait_until("completed sibling removed from monitor", || {
+        monitor.active_count() == 1
+    })
+    .await;
+    assert!(
+        monitor.is_paused(),
+        "batch pauses once only remaining active foreground voter is pending"
+    );
+
+    wait_until("pending auto voter detaches at threshold", || {
+        mock.transfers() == 1
+    })
+    .await;
+    wait_until("detached voter removed from foreground monitor", || {
+        monitor.active_count() == 0
+    })
+    .await;
+    assert!(
+        !monitor.is_paused(),
+        "detached task with still-pending approval has no foreground vote"
+    );
+    assert_eq!(
+        owner.snapshot().len(),
+        1,
+        "detached call's approval is still pending in the background"
+    );
+
+    let results = join_batch(batch_task).await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].call_id, "mon-a-call");
+    assert_eq!(
+        results[0].output,
+        "Background task `mon-a-task` moved to background: Auto timeout while waiting for user approval, not a stalled execution: mon A"
+    );
+    assert_eq!(results[1].call_id, "mon-b-call");
+    assert!(!results[1].is_error, "{}", results[1].output);
+    assert_eq!(results[1].output, "done:mon-b");
+
+    owner.respond(&req_a.request_id, true, None).expect("allow mon A");
+    release_a.notify_one();
+    let real = join_job(mock.take_job("mon-a-task").expect("mon A job")).await;
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "done:mon-a");
+    assert_eq!(monitor.active_count(), 0, "background completion never re-votes");
+}
+
+const OWNERLESS_LOCAL_MARKER: StateKey<String> =
+    StateKey::new("test.bg_wait.ownerless_local_marker");
+
+struct OwnerlessProbeTool {
+    caller_id: rcode_core::ScopeId,
+    seen_scopes: Arc<Mutex<Vec<(String, rcode_core::ScopeId)>>>,
+    finished: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for OwnerlessProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "ownerless_probe".to_string(),
+            description: "ownerless foreground scope and timer probe".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "tag".to_string(),
+                description: "probe tag".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: Some(Value::String("default".to_string())),
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        let tag = arguments
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        assert_ne!(
+            scope.id(),
+            self.caller_id,
+            "ownerless foreground tool must run on its own invocation child, not the caller scope"
+        );
+        assert!(
+            scope.lineage().contains(&self.caller_id),
+            "invocation scope must descend from the caller scope"
+        );
+        assert!(
+            scope.get_local(&OWNERLESS_LOCAL_MARKER)?.is_none(),
+            "fresh invocation child must not inherit sibling-local state"
+        );
+        scope.set_local(&OWNERLESS_LOCAL_MARKER, tag.clone());
+        self.seen_scopes.lock().unwrap().push((tag.clone(), scope.id()));
+
+        let broker = scope
+            .service::<ApprovalBroker>()
+            .expect("approval broker service");
+        let agent = scope
+            .get_inherited(&keys::AGENT_CONTEXT)?
+            .expect("agent context");
+        let turn = scope
+            .get_inherited(&keys::TURN_STATE)?
+            .expect("turn state");
+        let decision = broker.request_scoped(
+            scope,
+            agent.session_id.clone(),
+            agent.agent_id.clone(),
+            turn.turn_id.clone(),
+            format!("approval-ownerless-{tag}"),
+            "ownerless approval",
+            ApprovalOperation::McpTool {
+                server_id: "ownerless-test".to_string(),
+                tool_name: "ownerless_probe".to_string(),
+                reference: tag.clone(),
+                binding_version: 1,
+            },
+        );
+        let tracker = ApprovalWaitTracker::from_scope(scope)
+            .expect("ownerless foreground child carries the invocation approval tracker");
+        assert!(tracker.is_pending(), "scoped approval marks child tracker pending");
+
+        match decision.await {
+            ApprovalDecision::Allow => {
+                assert_eq!(
+                    scope.get_local(&OWNERLESS_LOCAL_MARKER)?.as_deref(),
+                    Some(tag.as_str()),
+                    "invocation scope identity and local state remain stable across approval wait"
+                );
+                self.finished.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("ownerless-done:{tag}"))
+            }
+            other => Err(CoreError::External {
+                extension: "bg-wait-test".to_string(),
+                message: format!("unexpected approval decision: {other:?}"),
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn bg_wait_ownerless_foreground_isolated_child_and_paused_hard_timeout() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"default_timeout_ms": 800, "max_parallel_calls": 4}),
+    )));
+    let seen_scopes = Arc::new(Mutex::new(Vec::new()));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    register_tool(
+        &caller,
+        Arc::new(OwnerlessProbeTool {
+            caller_id: caller.id(),
+            seen_scopes: seen_scopes.clone(),
+            finished: finished.clone(),
+        }),
+    )
+    .expect("ownerless_probe registration");
+    // Deliberately no BgTaskOwner installed anywhere: both calls take the direct non-managed
+    // foreground path (one explicit foreground, one default mode resolving to plain foreground).
+    assert!(
+        caller.service::<dyn BgTaskOwner>().is_none(),
+        "test precondition: ownerless caller scope"
+    );
+    let owner = approval_session_owner(&root);
+
+    let batch_task = spawn_batch(
+        &caller,
+        vec![
+            call(
+                "own-a",
+                "ownerless_probe",
+                json!({"tag": "own-a", "bgtask": {"mode": "foreground"}}),
+            ),
+            call("own-b", "ownerless_probe", json!({"tag": "own-b"})),
+        ],
+    );
+    let req_a = pending_request_for(&owner, "approval-ownerless-own-a").await;
+    let req_b = pending_request_for(&owner, "approval-ownerless-own-b").await;
+    assert_eq!(owner.snapshot().len(), 2, "both ownerless approvals pending concurrently");
+    assert!(
+        caller.get_local(&OWNERLESS_LOCAL_MARKER).unwrap().is_none(),
+        "invocation-local state is never written onto the caller scope"
+    );
+
+    // Hold both approvals longer than the 800ms hard budget: without an owner the non-managed
+    // hard timeout must still pause on pending approval.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(finished.load(Ordering::SeqCst), 0);
+    assert!(
+        !batch_task.is_finished(),
+        "ownerless foreground hard budget must pause during approval"
+    );
+
+    // Resuming A must neither unpause nor prematurely time out sibling B's independent clock.
+    owner.respond(&req_a.request_id, true, None).expect("allow ownerless A");
+    wait_until("ownerless A completes after approval", || {
+        finished.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!batch_task.is_finished(), "B stays paused until its own approval resolves");
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+
+    owner.respond(&req_b.request_id, true, None).expect("allow ownerless B");
+    let results = join_batch(batch_task).await;
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].call_id, "own-a");
+    assert_eq!(results[0].output, "ownerless-done:own-a");
+    assert!(!results[1].is_error, "{}", results[1].output);
+    assert_eq!(results[1].call_id, "own-b");
+    assert_eq!(results[1].output, "ownerless-done:own-b");
+
+    let scopes = seen_scopes.lock().unwrap();
+    assert_eq!(scopes.len(), 2);
+    let id_a = scopes.iter().find(|(tag, _)| tag == "own-a").unwrap().1;
+    let id_b = scopes.iter().find(|(tag, _)| tag == "own-b").unwrap().1;
+    assert_ne!(id_a, caller.id());
+    assert_ne!(id_b, caller.id());
+    assert_ne!(id_a, id_b, "siblings receive distinct invocation ScopeIds");
+    assert!(
+        caller.get_local(&OWNERLESS_LOCAL_MARKER).unwrap().is_none(),
+        "caller local state remains clean after ownerless foreground completion"
+    );
+}
+
+struct ProviderSwapTool {
+    auto_during: bool,
+    output: &'static str,
+    executions: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for ProviderSwapTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "swap_target".to_string(),
+            description: "provider swap policy probe".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn auto_during_approval(&self) -> bool {
+        self.auto_during
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Ok(self.output.to_string())
+    }
+}
+
+struct ProviderSwapFixture {
+    registry: Arc<ToolRegistry>,
+    token: ToolRegistration,
+    replacement: Arc<dyn Tool>,
+    swaps: usize,
+}
+
+const PROVIDER_SWAP_FIXTURE: StateKey<Arc<Mutex<ProviderSwapFixture>>> =
+    StateKey::new("test.bg_wait.provider_swap_fixture");
+
+fn swap_provider_after_preflight<'a>(
+    scope: &'a Scope,
+    payload: &'a mut rcode_protocol::ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    let fixture = if payload.call.id == "swap-first" {
+        scope.get_inherited(&PROVIDER_SWAP_FIXTURE)
+    } else {
+        Ok(None)
+    };
+    Box::pin(async move {
+        if let Some(fixture) = fixture? {
+            let mut fixture = fixture.lock().unwrap();
+            if fixture.swaps == 0 {
+                let next_token = fixture
+                    .registry
+                    .replace(&fixture.token.clone(), fixture.replacement.clone())?;
+                fixture.token = next_token;
+                fixture.swaps += 1;
+            }
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn rewrite_call_name_to_dst<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut rcode_protocol::ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.call.name = "rename_dst".to_string();
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn bg_wait_preflight_pins_provider_when_hook_swaps_it_before_dispatch() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"max_parallel_calls": 1}),
+    )));
+    let true_executions = Arc::new(AtomicUsize::new(0));
+    let false_executions = Arc::new(AtomicUsize::new(0));
+    let original: Arc<dyn Tool> = Arc::new(ProviderSwapTool {
+        auto_during: true,
+        output: "pinned-true",
+        executions: true_executions.clone(),
+    });
+    let replacement: Arc<dyn Tool> = Arc::new(ProviderSwapTool {
+        auto_during: false,
+        output: "swapped-false",
+        executions: false_executions.clone(),
+    });
+    let registry = common::registry(&root);
+    let token = registry
+        .register_dynamic(original)
+        .expect("dynamic provider registration");
+    let fixture = Arc::new(Mutex::new(ProviderSwapFixture {
+        registry: registry.clone(),
+        token,
+        replacement,
+        swaps: 0,
+    }));
+    root.set_local(&PROVIDER_SWAP_FIXTURE, fixture.clone());
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, swap_provider_after_preflight)
+        .expect("provider swap before hook");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    // Preflight sees the original policy=true provider for BOTH calls. `max_parallel_calls: 1`
+    // then runs call 0's hook before call 1 resolves/dispatches, swapping the live registry
+    // entry for `swap_target` to the policy=false provider in between.
+    let results = execute(
+        &caller,
+        vec![
+            call("swap-first", "swap_target", json!({})),
+            call("swap-second", "swap_target", json!({})),
+        ],
+    )
+    .await;
+
+    assert_eq!(fixture.lock().unwrap().swaps, 1, "hook replaced provider between preflight and dispatch");
+    let live = registry.get("swap_target").expect("live registry provider");
+    assert!(
+        !live.auto_during_approval() && Arc::ptr_eq(&live, &fixture.lock().unwrap().replacement),
+        "live registry entry at post-swap dispatch is the policy=false replacement"
+    );
+
+    // Neither call is mixed-rejected and both execute the preflight-pinned policy=true provider.
+    assert_eq!(results.len(), 2);
+    for (result, expected_id) in results.iter().zip(["swap-first", "swap-second"]) {
+        assert_eq!(result.call_id, expected_id);
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.output, "pinned-true");
+        assert_ne!(result.output, MIXED_AUTO_POLICY_ERROR);
+    }
+    assert_eq!(true_executions.load(Ordering::SeqCst), 2, "pinned original provider ran once per call");
+    assert_eq!(
+        false_executions.load(Ordering::SeqCst),
+        0,
+        "swapped-in policy=false provider must never execute in this batch"
+    );
+}
+
+#[tokio::test]
+async fn bg_wait_before_hook_name_rewrite_cannot_switch_frozen_provider() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let src = Arc::new(EchoTool::new("rename_src"));
+    let dst = Arc::new(EchoTool::new("rename_dst"));
+    register_tool(&root, src.clone()).expect("rename_src registration");
+    register_tool(&root, dst.clone()).expect("rename_dst registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_call_name_to_dst)
+        .expect("name rewrite hook");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let results = execute(
+        &caller,
+        vec![call("rename-call", "rename_src", json!({"tag": "kept"}))],
+    )
+    .await;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "echo:kept");
+    assert_eq!(src.executions.load(Ordering::SeqCst), 1);
+    assert_eq!(dst.executions.load(Ordering::SeqCst), 0);
+}
+
+struct LateAbsentTool {
+    executions: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for LateAbsentTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "late_tool".to_string(),
+            description: "tool registered mid-batch after being absent at preflight".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn auto_during_approval(&self) -> bool {
+        false
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Ok("late-ran".to_string())
+    }
+}
+
+const LATE_TOOL_EXECUTIONS: StateKey<Arc<AtomicUsize>> =
+    StateKey::new("test.bg_wait.late_tool_executions");
+
+fn register_late_tool_in_first_hook<'a>(
+    scope: &'a Scope,
+    payload: &'a mut rcode_protocol::ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    let registry = scope.service::<ToolRegistry>();
+    let executions = if payload.call.id == "present-call" {
+        scope.get_inherited(&LATE_TOOL_EXECUTIONS)
+    } else {
+        Ok(None)
+    };
+    Box::pin(async move {
+        if let (Some(registry), Some(executions)) = (registry, executions?) {
+            if registry.get("late_tool").is_none() {
+                registry.register(Arc::new(LateAbsentTool { executions }))?;
+            }
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn bg_wait_initially_absent_member_registered_by_first_hook_never_runs() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"max_parallel_calls": 1}),
+    )));
+    let present = Arc::new(ApprovalClockTool {
+        name: "present_true",
+        auto_during: true,
+        executions: Arc::new(AtomicUsize::new(0)),
+        plan: ApprovalClockPlan::ImmediateOk,
+    });
+    register_tool(&root, present.clone()).expect("present_true registration");
+    let late_executions = Arc::new(AtomicUsize::new(0));
+    root.set_local(&LATE_TOOL_EXECUTIONS, late_executions.clone());
+    root.hooks()
+        .register(
+            &hooks::TOOL_BEFORE_EXECUTE,
+            0,
+            register_late_tool_in_first_hook,
+        )
+        .expect("late registration hook");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let registry = common::registry(&root);
+    assert!(
+        registry.get("late_tool").is_none(),
+        "precondition: second member's tool is absent at batch preflight"
+    );
+
+    let results = execute(
+        &caller,
+        vec![
+            call("present-call", "present_true", json!({"tag": "ok"})),
+            call("late-call", "late_tool", json!({})),
+        ],
+    )
+    .await;
+
+    // Hook really ran and introduced a policy=false provider under the previously absent name.
+    assert_eq!(present.executions.load(Ordering::SeqCst), 1);
+    let registered = registry
+        .get("late_tool")
+        .expect("first hook registered the previously absent tool");
+    assert!(!registered.auto_during_approval());
+
+    // The initially absent preflight member must NOT freshly resolve and execute that unchecked
+    // provider; it stays rejected (unknown tool at preflight) while admitted call 0 succeeds.
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].call_id, "present-call");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "done:ok");
+    assert_eq!(results[1].call_id, "late-call");
+    assert!(results[1].is_error, "initially absent member must not succeed");
+    assert_eq!(results[1].output, "unknown tool 'late_tool'");
+    assert_eq!(
+        late_executions.load(Ordering::SeqCst),
+        0,
+        "late-registered unchecked provider must never execute"
+    );
 }

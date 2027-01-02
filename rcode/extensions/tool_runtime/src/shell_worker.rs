@@ -707,7 +707,8 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                                 OperationDecision::Ask => {
                                     let refusal = match (scope.service::<ApprovalBroker>(), Identity::from_scope(&scope)) {
                                         (Some(broker), Ok(identity)) => {
-                                            let request = broker.request(
+                                            let request = broker.request_scoped(
+                                                &scope,
                                                 identity.session_id,
                                                 identity.agent_id,
                                                 identity.turn_id,

@@ -35,6 +35,7 @@ struct ProviderState {
     files: HashMap<String, (String, u64)>,
     requests: Vec<VirtualFileRequest>,
     scopes: Vec<ScopeId>,
+    lineages: Vec<Vec<ScopeId>>,
     commits: Vec<VirtualFileCommit>,
     conflict_once: bool,
     snapshot_feedback: HashMap<String, VirtualFileFeedback>,
@@ -48,9 +49,11 @@ struct ProviderState {
     route_failure: bool,
     route_requests: Vec<VirtualFileRequest>,
     route_scopes: Vec<ScopeId>,
+    route_lineages: Vec<Vec<ScopeId>>,
     approval_previews: HashMap<String, VirtualReadApprovalPreview>,
     preview_requests: Vec<VirtualFileRequest>,
     preview_scopes: Vec<ScopeId>,
+    preview_lineages: Vec<Vec<ScopeId>>,
     preview_route_counts: Vec<usize>,
     approved_reads: Vec<(VirtualFileRequest, VirtualFileVersion)>,
     approved_read_wrong_version: bool,
@@ -133,6 +136,7 @@ impl VirtualFileProvider for TextProvider {
     async fn read(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
         let mut state = self.0.lock().unwrap();
         state.scopes.push(scope.id());
+        state.lineages.push(scope.lineage().to_vec());
         state.requests.push(request.clone());
         Ok(state.files.get(&request.path).map(|(text, version)| VirtualFileSnapshot {
             text: text.clone(),
@@ -144,6 +148,7 @@ impl VirtualFileProvider for TextProvider {
     async fn commit(&self, scope: &Scope, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
         let mut state = self.0.lock().unwrap();
         state.scopes.push(scope.id());
+        state.lineages.push(scope.lineage().to_vec());
         state.requests.push(request.clone());
         if state.conflict_once {
             state.conflict_once = false;
@@ -195,6 +200,7 @@ impl VirtualFileProvider for TextProvider {
     async fn route(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<VirtualFileRoute> {
         let mut state = self.0.lock().unwrap();
         state.route_scopes.push(scope.id());
+        state.route_lineages.push(scope.lineage().to_vec());
         state.route_requests.push(request.clone());
         if state.route_failure {
             return Err(CoreError::External {
@@ -218,6 +224,7 @@ impl VirtualFileProvider for TextProvider {
         let mut state = self.0.lock().unwrap();
         state.preview_requests.push(request.clone());
         state.preview_scopes.push(scope.id());
+        state.preview_lineages.push(scope.lineage().to_vec());
         let route_count = state.route_requests.len();
         state.preview_route_counts.push(route_count);
         state.approval_previews.get(&request.path).cloned()
@@ -232,6 +239,7 @@ impl VirtualFileProvider for TextProvider {
         let mut state = self.0.lock().unwrap();
         state.approved_reads.push((request.clone(), expected.clone()));
         state.scopes.push(scope.id());
+        state.lineages.push(scope.lineage().to_vec());
         state.requests.push(request.clone());
         if let Some(message) = state.approved_read_error.clone() {
             return Err(CoreError::External {
@@ -282,6 +290,30 @@ async fn fixture(rules: Value) -> (TempDir, Scope, Arc<TextProvider>) {
     (temp, root, provider)
 }
 
+fn assert_invocation_scope_runs(
+    ids: &[ScopeId],
+    lineages: &[Vec<ScopeId>],
+    caller: ScopeId,
+    expected_calls: usize,
+) {
+    assert_eq!(ids.len(), lineages.len());
+    let mut runs: Vec<ScopeId> = Vec::new();
+    for (id, lineage) in ids.iter().zip(lineages) {
+        assert_ne!(*id, caller);
+        assert_eq!(lineage.last(), Some(id));
+        assert!(lineage.contains(&caller), "invocation scope must descend from caller");
+        if runs.last() != Some(id) {
+            runs.push(*id);
+        }
+    }
+    assert_eq!(runs.len(), expected_calls, "each sibling call must use one stable scope id");
+    for left in 0..runs.len() {
+        for right in left + 1..runs.len() {
+            assert_ne!(runs[left], runs[right], "sibling calls must not share invocation scopes");
+        }
+    }
+}
+
 async fn run(scope: &Scope, name: &str, args: Value) -> ToolCallResult {
     execute(scope, vec![call("call-1", name, args)]).await.remove(0)
 }
@@ -292,10 +324,24 @@ async fn virtual_provider_receives_invocation_scope_for_reads_and_commits() {
     let caller = caller(&root);
     let write = run(&caller, "write", json!({"path":"mem://item", "content":"hello"})).await;
     assert!(!write.is_error, "{}", write.output);
+    let write_len = provider.0.lock().unwrap().scopes.len();
     let read = run(&caller, "read", json!({"path":"mem://item"})).await;
     assert!(!read.is_error, "{}", read.output);
     let state = provider.0.lock().unwrap();
-    assert_eq!(state.scopes, vec![caller.id(), caller.id(), caller.id()]);
+    assert!(write_len > 0 && write_len < state.scopes.len());
+    assert_invocation_scope_runs(
+        &state.scopes[..write_len],
+        &state.lineages[..write_len],
+        caller.id(),
+        1,
+    );
+    assert_invocation_scope_runs(
+        &state.scopes[write_len..],
+        &state.lineages[write_len..],
+        caller.id(),
+        1,
+    );
+    assert_ne!(state.scopes[0], state.scopes[write_len]);
 }
 
 struct OwnedRun {

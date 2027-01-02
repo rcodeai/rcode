@@ -41,6 +41,7 @@ struct TestGrant {
     recalls: AtomicUsize,
     captures: AtomicUsize,
     scopes: Mutex<Vec<ScopeId>>,
+    lineages: Mutex<Vec<Vec<ScopeId>>>,
 }
 
 impl TestGrant {
@@ -76,6 +77,7 @@ impl PrivateResultAccess for TestGrant {
     async fn recall(&self, scope: &Scope, id: &str) -> CoreResult<PrivateToolResult> {
         self.recalls.fetch_add(1, Ordering::SeqCst);
         self.scopes.lock().unwrap().push(scope.id());
+        self.lineages.lock().unwrap().push(scope.lineage().to_vec());
         let entry = self.entries.lock().unwrap().get(id).cloned();
         match entry {
             Some(Entry::Found(result)) => Ok(result),
@@ -109,6 +111,16 @@ fn artifact(id: &str, tool: &str, text: &str, complete: bool) -> PrivateToolResu
 fn attach_grant(scope: &Scope, grant: Arc<TestGrant>) {
     let access: Arc<dyn PrivateResultAccess> = grant;
     scope.set_local(&keys::PRIVATE_RESULTS, access);
+}
+
+fn assert_recall_child_scope(grant: &TestGrant, caller: &Scope) {
+    let scopes = grant.scopes.lock().unwrap();
+    let lineages = grant.lineages.lock().unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(lineages.len(), 1);
+    assert_ne!(scopes[0], caller.id());
+    assert_eq!(lineages[0].last(), Some(&scopes[0]));
+    assert!(lineages[0].contains(&caller.id()));
 }
 
 fn caller_with_grant(root: &Scope, grant: Arc<TestGrant>) -> Scope {
@@ -303,7 +315,7 @@ async fn default_allow_reads_artifact_with_provenance_and_completeness() {
     assert_eq!(target["feedback"]["data"]["tool"], "shell");
     assert_eq!(target["feedback"]["data"]["complete"], true);
     assert_eq!(grant.recalls(), 1);
-    assert_eq!(grant.scopes.lock().unwrap().as_slice(), &[scope.id()]);
+    assert_recall_child_scope(&grant, &scope);
     assert_eq!(grant.captures(), 0);
 }
 
@@ -1402,5 +1414,5 @@ async fn same_session_recall_accepts_other_producer_agent_and_execution() {
         target(&recalled)["feedback"]["data"]["id"],
         "amber-fox-glow"
     );
-    assert_eq!(grant.scopes.lock().unwrap().as_slice(), &[scope.id()]);
+    assert_recall_child_scope(&grant, &scope);
 }

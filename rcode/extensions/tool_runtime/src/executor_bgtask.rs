@@ -5,14 +5,73 @@
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    BgTaskAck, BgTaskAdmission, BgTaskId, BgTaskInvocation, BgTaskMode, BgTaskOptions,
-    BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
-    BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, BACKGROUND_TASK_ARGUMENT,
+    ApprovalWaitTracker, BgTaskAck, BgTaskAdmission, BgTaskId, BgTaskInvocation, BgTaskMode,
+    BgTaskOptions, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
+    BgTaskSummary, BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ToolApprovalBatchMonitor,
+    BACKGROUND_TASK_ARGUMENT,
 };
 use serde_json::{Map, Value};
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+/// Runs `future` under an active-execution budget that excludes pending approval intervals.
+///
+/// The remaining budget is recomputed from monotonic elapsed time minus the paused duration
+/// accumulated since this timer started, so resuming after an approval never resets the budget.
+/// `future` is polled before the deadline on every wake, and an open approval pause never times
+/// out. Returns `Err(())` only when the active budget is exhausted while no approval is pending.
+/// Callers race their own cancellation outside this helper with cancellation priority.
+pub(crate) async fn with_approval_paused_timeout<F: Future>(
+    tracker: Option<&ApprovalWaitTracker>,
+    budget: Duration,
+    future: F,
+) -> Result<F::Output, ()> {
+    let started_at = Instant::now();
+    let paused_base = tracker
+        .map(ApprovalWaitTracker::paused_duration)
+        .unwrap_or_default();
+    let remaining_now = || -> Duration {
+        let Some(tracker) = tracker else {
+            return budget;
+        };
+        let paused = tracker.paused_duration().saturating_sub(paused_base);
+        let active = (Instant::now() - started_at).saturating_sub(paused);
+        budget.saturating_sub(active)
+    };
+    let is_unpaused = || tracker.map_or(true, |tracker| !tracker.is_pending());
+    let mut timer = Box::pin(tokio::time::sleep(remaining_now()));
+    let mut revision = tracker.map(ApprovalWaitTracker::revision).unwrap_or(0);
+    let mut future = Box::pin(future);
+    poll_fn(move |cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        if let Some(tracker) = tracker {
+            if let Poll::Ready(next_revision) = tracker.poll_change(revision, cx) {
+                revision = next_revision;
+                timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + remaining_now());
+            }
+        }
+        if is_unpaused() && remaining_now().is_zero() {
+            return Poll::Ready(Err(()));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            if is_unpaused() && remaining_now().is_zero() {
+                return Poll::Ready(Err(()));
+            }
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + remaining_now());
+        }
+        Poll::Pending
+    })
+    .await
+}
 
 /// Result of one framework argument extraction boundary.
 ///
@@ -92,6 +151,7 @@ pub(crate) fn requests_explicit_background(options: &BgTaskOptions) -> bool {
 pub(crate) struct ResolvedOwner {
     inner: Arc<dyn BgTaskOwner>,
     transferred: Arc<AtomicBool>,
+    foreground_voter: Arc<Mutex<Option<(ToolApprovalBatchMonitor, String)>>>,
 }
 
 impl ResolvedOwner {
@@ -100,7 +160,20 @@ impl ResolvedOwner {
         scope.service::<dyn BgTaskOwner>().map(|inner| Self {
             inner,
             transferred: Arc::new(AtomicBool::new(false)),
+            foreground_voter: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Detaches this invocation's batch foreground voter synchronously on transfer.
+    pub(crate) fn set_foreground_voter(
+        &self,
+        monitor: ToolApprovalBatchMonitor,
+        key: String,
+    ) {
+        *self
+            .foreground_voter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((monitor, key));
     }
 
     /// Returns a delegating owner handle that records successful transfers.
@@ -108,6 +181,7 @@ impl ResolvedOwner {
         Arc::new(TrackingOwner {
             inner: Arc::clone(&self.inner),
             transferred: Arc::clone(&self.transferred),
+            foreground_voter: Arc::clone(&self.foreground_voter),
         })
     }
 
@@ -125,6 +199,7 @@ impl ResolvedOwner {
 struct TrackingOwner {
     inner: Arc<dyn BgTaskOwner>,
     transferred: Arc<AtomicBool>,
+    foreground_voter: Arc<Mutex<Option<(ToolApprovalBatchMonitor, String)>>>,
 }
 
 #[async_trait]
@@ -153,6 +228,14 @@ impl BgTaskOwner for TrackingOwner {
     ) -> CoreResult<BgTaskAck> {
         let ack = self.inner.transfer(admission, invocation, work)?;
         self.transferred.store(true, Ordering::SeqCst);
+        if let Some((monitor, key)) = self
+            .foreground_voter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            monitor.remove(&key);
+        }
         Ok(ack)
     }
 

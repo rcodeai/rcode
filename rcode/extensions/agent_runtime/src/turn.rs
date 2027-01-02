@@ -6595,6 +6595,10 @@ impl RuntimeCore {
         let owner_scope_id = turn_scope.id();
         let owner_scope_lineage = turn_scope.lineage();
         let agent_id = agent_id.clone();
+        // PROTO-API-04, AGT-API-04: one batch monitor per batch child Scope, shared with the
+        // executor through that exact Scope so ScopeId, lineage, and cancellation are unchanged.
+        let monitor = rcode_protocol::ToolApprovalBatchMonitor::new();
+        turn_scope.set_local(&keys::TOOL_APPROVAL_MONITOR, monitor.clone());
         let mut execution = Box::pin(executor.execute_batch_presented(
             turn_scope,
             batch_id,
@@ -6624,18 +6628,7 @@ impl RuntimeCore {
             }
             execution.as_mut().poll(cx)
         });
-        let timeout_ms = tool_batch_timeout_ms;
-        tokio::select! {
-            biased;
-            _ = turn_scope.cancellation().cancelled() => Err(ToolFailure::Cancelled),
-            result = tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                execution,
-            ) => match result {
-                Ok(results) => results.map_err(ToolFailure::Error),
-                Err(_) => Err(ToolFailure::Timeout),
-            },
-        }
+        run_batch_clock(execution, tool_batch_timeout_ms, &monitor, turn_scope).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6674,6 +6667,41 @@ impl RuntimeCore {
     }
 }
 
+/// Bounds a tool batch by unpaused budget time (`PROTO-API-04`, `AGT-API-04`).
+///
+/// Paused intervals (all active foreground calls awaiting approval) are excluded from the
+/// elapsed budget. The sleep deadline only triggers a recomputation, so a notification race
+/// while paused can never cause an early timeout; cancellation is never paused.
+async fn run_batch_clock<F>(
+    execution: F,
+    timeout_ms: u64,
+    monitor: &rcode_protocol::ToolApprovalBatchMonitor,
+    scope: &Scope,
+) -> Result<Vec<ToolCallResult>, ToolFailure>
+where
+    F: Future<Output = CoreResult<Vec<ToolCallResult>>>,
+{
+    tokio::pin!(execution);
+    let budget = Duration::from_millis(timeout_ms);
+    let started = std::time::Instant::now();
+    loop {
+        let revision = monitor.revision();
+        let remaining = monitor.remaining_budget(budget, started);
+        tokio::select! {
+            biased;
+            _ = scope.cancellation().cancelled() => return Err(ToolFailure::Cancelled),
+            result = &mut execution => return result.map_err(ToolFailure::Error),
+            _ = monitor.wait_for_change(revision) => continue,
+            _ = tokio::time::sleep(remaining) => {
+                if remaining.is_zero() {
+                    return Err(ToolFailure::Timeout);
+                }
+                continue;
+            }
+        }
+    }
+}
+
 fn error_results(calls: &[ToolCallRequest], error: &CoreError) -> Vec<ToolCallResult> {
     calls
         .iter()
@@ -6687,6 +6715,155 @@ fn error_results(calls: &[ToolCallRequest], error: &CoreError) -> Vec<ToolCallRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcode_protocol::{ApprovalWaitTracker, ToolApprovalBatchMonitor};
+
+    fn batch_clock_results(ids: &[&str]) -> Vec<ToolCallResult> {
+        ids.iter()
+            .map(|id| ToolCallResult {
+                call_id: (*id).to_string(),
+                name: "lookup".to_string(),
+                output: format!("result-{id}"),
+                is_error: false,
+                truncated: false,
+                images: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bg_wait_batch_clock_running_sibling_prevents_pause() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let monitor = ToolApprovalBatchMonitor::new();
+        let pending_tracker = ApprovalWaitTracker::new();
+        let running_tracker = ApprovalWaitTracker::new();
+        monitor.register("call-pending", pending_tracker.clone());
+        monitor.register("call-running", running_tracker);
+        let _pending_guard = pending_tracker.begin_pending();
+        assert!(!monitor.is_paused());
+
+        let task_scope = scope.clone();
+        let mut handle = tokio::spawn(async move {
+            run_batch_clock(
+                std::future::pending::<CoreResult<Vec<ToolCallResult>>>(),
+                250,
+                &monitor,
+                &task_scope,
+            )
+            .await
+        });
+        let outcome = tokio::time::timeout(Duration::from_millis(2_000), &mut handle).await;
+        assert!(matches!(
+            outcome,
+            Ok(Ok(Err(ToolFailure::Timeout)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bg_wait_batch_clock_paused_budget_resumes_remaining_after_detach() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let monitor = ToolApprovalBatchMonitor::new();
+        let tracker = ApprovalWaitTracker::new();
+        monitor.register("call-a", tracker.clone());
+
+        let task_scope = scope.clone();
+        let task_monitor = monitor.clone();
+        let mut handle = tokio::spawn(async move {
+            run_batch_clock(
+                std::future::pending::<CoreResult<Vec<ToolCallResult>>>(),
+                900,
+                &task_monitor,
+                &task_scope,
+            )
+            .await
+        });
+
+        // Consume ~300ms of unpaused budget, then pause beyond the full 900ms budget.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _pending_guard = tracker.begin_pending();
+        tokio::task::yield_now().await;
+        assert!(monitor.is_paused());
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert!(!handle.is_finished(), "paused approval time must not burn batch budget");
+
+        // Detaching the voter (transfer/completion) ends pause even with the tracker still pending;
+        // the clock resumes the ~600ms remaining budget rather than resetting to 900ms.
+        let resumed_at = std::time::Instant::now();
+        assert!(monitor.remove("call-a"));
+        assert!(!monitor.is_paused());
+        let outcome = tokio::time::timeout(Duration::from_millis(2_000), &mut handle).await;
+        let elapsed = resumed_at.elapsed();
+        assert!(matches!(outcome, Ok(Ok(Err(ToolFailure::Timeout)))));
+        assert!(
+            elapsed >= Duration::from_millis(350) && elapsed < Duration::from_millis(780),
+            "remaining budget should resume (~600ms expected, full reset is 900ms), took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_wait_batch_clock_cancellation_is_never_paused() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let monitor = ToolApprovalBatchMonitor::new();
+        let tracker = ApprovalWaitTracker::new();
+        monitor.register("call-a", tracker.clone());
+        let _pending_guard = tracker.begin_pending();
+        assert!(monitor.is_paused());
+
+        let task_scope = scope.clone();
+        let mut handle = tokio::spawn(async move {
+            run_batch_clock(
+                std::future::pending::<CoreResult<Vec<ToolCallResult>>>(),
+                60_000,
+                &monitor,
+                &task_scope,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        scope.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(1_000), &mut handle).await;
+        assert!(matches!(outcome, Ok(Ok(Err(ToolFailure::Cancelled)))));
+    }
+
+    #[tokio::test]
+    async fn bg_wait_batch_clock_scope_isolation_lineage_and_ordered_results() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let iteration_scope = root.fork();
+        let batch_scope = iteration_scope.fork();
+        let sibling_scope = iteration_scope.fork();
+        let scope_id = batch_scope.id();
+        let parent_id = batch_scope.parent_id();
+        let lineage = batch_scope.lineage();
+
+        let monitor = ToolApprovalBatchMonitor::new();
+        batch_scope.set_local(&keys::TOOL_APPROVAL_MONITOR, monitor.clone());
+        let inherited = ToolApprovalBatchMonitor::from_scope(&batch_scope)
+            .expect("batch scope carries its monitor");
+        inherited.register("call-1", ApprovalWaitTracker::new());
+        assert_eq!(monitor.active_count(), 1);
+        assert!(ToolApprovalBatchMonitor::from_scope(&sibling_scope).is_none());
+        assert!(ToolApprovalBatchMonitor::from_scope(&iteration_scope).is_none());
+
+        let expected = batch_clock_results(&["call-2", "call-1"]);
+        let result = match run_batch_clock(
+            std::future::ready(Ok(expected.clone())),
+            60_000,
+            &monitor,
+            &batch_scope,
+        )
+        .await
+        {
+            Ok(results) => results,
+            Err(_) => panic!("ready batch finishes before timeout"),
+        };
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].call_id, expected[0].call_id);
+        assert_eq!(result[1].call_id, expected[1].call_id);
+        assert_eq!(batch_scope.id(), scope_id);
+        assert_eq!(batch_scope.parent_id(), parent_id);
+        assert_eq!(batch_scope.lineage(), lineage);
+    }
+
+
     #[test]
     fn ctx_acc_02_logical_route_window_preserves_unknown() {
         let mut snapshot = rcode_protocol::ModelCatalogSnapshot::default();

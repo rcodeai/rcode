@@ -12,7 +12,7 @@ use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
     keys, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, BgTaskAck, BgTaskFuture,
-    DialogMessage, OperationMessage, Role, SessionLease, ToolCallRequest, ToolCallResult,
+    BgTaskTransferReason, DialogMessage, OperationMessage, Role, SessionLease, ToolCallRequest, ToolCallResult,
     ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, TurnCompletionStatus,
     WorkspacePolicy, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
 };
@@ -1316,6 +1316,14 @@ fn discard_batch_deliveries(entry: &ToolBatchEntry) {
     }
 }
 
+fn background_ack_reason(
+    entry: &ToolBatchEntry,
+    owner: &ToolPresentationOwner,
+) -> Option<BgTaskTransferReason> {
+    let background = entry.background.as_ref()?;
+    background.ack_reason(&owner.handle().snapshot().execution_id)
+}
+
 /// Seals one transferred invocation as its paired background acknowledgement row.
 ///
 /// The original row never carries final content, a provider callback frame, or provider extra;
@@ -1324,10 +1332,14 @@ fn discard_batch_deliveries(entry: &ToolBatchEntry) {
 fn settle_background_ack(
     owner: &ToolPresentationOwner,
     ack: &BgTaskAck,
+    reason: Option<BgTaskTransferReason>,
     timestamp_ms: u64,
 ) -> CoreResult<(DialogMessage, Option<ToolPresentation>)> {
     discard_inline_delivery(owner);
-    let result = ack.tool_result();
+    let result = match reason {
+        Some(reason) => ack.tool_result_for_reason(reason),
+        None => ack.tool_result(),
+    };
     let mut message = DialogMessage::tool_result(&result, timestamp_ms);
     ack.write_to_message(&mut message)?;
     let _ = owner.mark_backgrounded();
@@ -1676,7 +1688,12 @@ impl ToolBatch {
             let Some(ack) = background_ack(&self.entry, owner) else {
                 continue;
             };
-            match settle_background_ack(owner, &ack, now_ms()) {
+            match settle_background_ack(
+                owner,
+                &ack,
+                background_ack_reason(&self.entry, owner),
+                now_ms(),
+            ) {
                 Ok((message, sealed)) => {
                     acks.push(ack);
                     ack_prepared[index] = Some((message, sealed));
@@ -2122,7 +2139,12 @@ async fn drive_entry(
                             let ack = background_ack(entry, owner);
                             if let Some(ack) = ack {
                                 let (message, sealed) =
-                                    match settle_background_ack(owner, &ack, now_ms()) {
+                                    match settle_background_ack(
+                                        owner,
+                                        &ack,
+                                        background_ack_reason(entry, owner),
+                                        now_ms(),
+                                    ) {
                                         Ok(built) => built,
                                         Err(error) => {
                                             state.failure = Some(error.to_string());
@@ -4641,12 +4663,127 @@ mod tests {
             },
         };
         let (message, sealed) =
-            settle_background_ack(&ack_entry.presentations[0], &ack, now_ms())
+            settle_background_ack(
+                &ack_entry.presentations[0],
+                &ack,
+                None,
+                now_ms(),
+            )
                 .expect("settle acknowledgement");
         assert_eq!(ack_runs.load(Ordering::SeqCst), 0);
         assert_eq!(sealed.expect("sealed ack").status, ToolPresentationStatus::Backgrounded);
         assert_eq!(message.tool_call_id.as_deref(), Some("first-call"));
         assert!(ack_entry.presentations[0].take_delivery().is_none());
+    }
+
+    #[tokio::test]
+    async fn bg_wait_interrupted_settlement_persists_exact_transfer_reason_without_extra_field() {
+        let (base, _metrics, lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        let book = Arc::new(crate::background::TaskBook::default());
+        let execution_id = base.presentations[0].handle().snapshot().execution_id;
+        let ack = BgTaskAck {
+            version: rcode_protocol::BGTASK_RECORD_VERSION,
+            task_id: rcode_protocol::BgTaskId::new("job-pending-reason"),
+            description: "run lookup".to_string(),
+            policy: rcode_protocol::BgTaskPolicy::Always,
+            origin: rcode_protocol::BgTaskOrigin {
+                session_id: SessionId::new("settlement-session"),
+                agent_id: AgentId::new("settlement-session.agent-0"),
+                turn_id: TurnId::new("settlement-turn"),
+                execution_id,
+                call_id: "first-call".to_string(),
+                tool_name: "tool".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+        };
+        book.seed_ack_with_reason(ack.clone(), BgTaskTransferReason::AutoApprovalPending);
+        let entry = Arc::new(ToolBatchEntry {
+            identity: base.identity.clone(),
+            scope_lineage: base.scope_lineage.clone(),
+            scope: base.scope.clone(),
+            calls: base.calls.clone(),
+            presentations: base.presentations.clone(),
+            call_ids: base.call_ids.clone(),
+            lease: base.lease.clone(),
+            background: Some(book),
+            live_presentations: None,
+            history_guard: Mutex::new(None),
+            state: Mutex::new(BatchState {
+                outcome: BatchOutcome::Dispatched,
+                writes: VecDeque::new(),
+                failure: None,
+                metrics_observed: false,
+                pending_presentations: VecDeque::new(),
+                pending_acks: Vec::new(),
+                turn_interval_frozen: false,
+                results_recorded: false,
+                wait_receipts_finalized: false,
+            }),
+            polling: AtomicBool::new(false),
+            wakeup: Notify::new(),
+        });
+
+        drive_entry(&entry, true, true)
+            .await
+            .expect("interrupted batch settles transferred ack and sibling");
+
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 2);
+        let expected = ack.tool_result_for_reason(BgTaskTransferReason::AutoApprovalPending);
+        assert_eq!(messages[0].content, expected.output);
+        assert_eq!(
+            messages[0].content,
+            format!(
+                "Background task `{}` moved to background: Auto timeout while waiting for user approval, not a stalled execution: {}",
+                ack.task_id.0, ack.description
+            )
+        );
+        assert!(!messages[0].content.contains("USER APPROVAL"));
+        assert_eq!(BgTaskAck::from_message(&messages[0]), Some(ack));
+        assert_eq!(
+            messages[0].extra.get(TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_wait_settle_background_ack_renders_each_reason_distinctly() {
+        let (entry, _metrics, _lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        let owner = &entry.presentations[0];
+        let ack = BgTaskAck {
+            version: rcode_protocol::BGTASK_RECORD_VERSION,
+            task_id: rcode_protocol::BgTaskId::new("job-reasons"),
+            description: "run lookup".to_string(),
+            policy: rcode_protocol::BgTaskPolicy::Always,
+            origin: rcode_protocol::BgTaskOrigin {
+                session_id: SessionId::new("settlement-session"),
+                agent_id: AgentId::new("settlement-session.agent-0"),
+                turn_id: TurnId::new("settlement-turn"),
+                execution_id: owner.handle().snapshot().execution_id,
+                call_id: "first-call".to_string(),
+                tool_name: "tool".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+        };
+        let reasons = [
+            BgTaskTransferReason::ExplicitBackground,
+            BgTaskTransferReason::AutoImmediate,
+            BgTaskTransferReason::AutoThreshold,
+            BgTaskTransferReason::AutoApprovalPending,
+        ];
+        let mut outputs = Vec::new();
+        for reason in reasons {
+            let (message, _) = settle_background_ack(owner, &ack, Some(reason), now_ms())
+                .expect("settle ack with reason");
+            assert_eq!(
+                message.content,
+                ack.tool_result_for_reason(reason).output
+            );
+            assert!(!outputs.contains(&message.content));
+            outputs.push(message.content);
+        }
     }
 
     #[tokio::test]

@@ -9,8 +9,8 @@ use super::support::{
     set_route, set_route_for, virtual_forward,
 };
 use super::{
-    envelope, execute_owned, execute_with_approval, fixture, replay_owned_summary, run,
-    ApprovalResponse,
+    assert_invocation_scope_runs, envelope, execute_owned, execute_with_approval, fixture, run,
+    replay_owned_summary, ApprovalResponse,
 };
 use rcode_protocol::{
     ApprovalBroker, ApprovalOperation, ApprovalPreviewContent, FileApprovalPreview, FileOperation,
@@ -61,7 +61,7 @@ async fn forwarded_virtual_route_supports_read_write_edit_and_delete() {
         assert_eq!(state.route_requests[0].agent.session_id, SessionId::new("session-1"));
         assert_eq!(state.route_requests[0].agent.agent_id.0, "agent-1");
         assert_eq!(state.route_requests[0].turn.turn_id.0, "turn-1");
-        assert_eq!(state.route_scopes, vec![scope.id()]);
+        assert_invocation_scope_runs(&state.route_scopes, &state.route_lineages, scope.id(), 1);
     }
 
     let written = run(&scope, "write", json!({"path": "alias://note", "content": "written\n"})).await;
@@ -93,7 +93,12 @@ async fn forwarded_virtual_route_supports_read_write_edit_and_delete() {
     assert!(matches!(&target_state.commits[0].change, VirtualFileChange::Put { text } if text == "written\n"));
     assert!(matches!(&target_state.commits[1].change, VirtualFileChange::Put { text } if text == "edited\n"));
     assert!(matches!(&target_state.commits[2].change, VirtualFileChange::Delete));
-    assert!(target_state.scopes.iter().all(|id| *id == scope.id()));
+    assert_invocation_scope_runs(
+        &target_state.scopes,
+        &target_state.lineages,
+        scope.id(),
+        4,
+    );
     assert_eq!(
         target_state.requests.iter().map(|request| request.intent).collect::<Vec<_>>(),
         vec![
@@ -123,7 +128,12 @@ async fn forwarded_virtual_route_supports_read_write_edit_and_delete() {
         ]
     );
     assert!(source_state.route_requests.iter().all(|request| request.path == "note"));
-    assert!(source_state.route_scopes.iter().all(|id| *id == scope.id()));
+    assert_invocation_scope_runs(
+        &source_state.route_scopes,
+        &source_state.route_lineages,
+        scope.id(),
+        4,
+    );
 }
 
 #[tokio::test]
@@ -186,7 +196,12 @@ async fn forwarded_disk_route_supports_read_write_edit_and_delete() {
         ]
     );
     assert!(source_state.route_requests.iter().all(|request| request.path == "note"));
-    assert!(source_state.route_scopes.iter().all(|id| *id == scope.id()));
+    assert_invocation_scope_runs(
+        &source_state.route_scopes,
+        &source_state.route_lineages,
+        scope.id(),
+        4,
+    );
 }
 
 #[tokio::test]
@@ -335,6 +350,7 @@ async fn forwarded_hop_approvals_use_actual_targets_and_denial_hides_destination
         let mut state = source.0.lock().unwrap();
         state.route_requests.clear();
         state.route_scopes.clear();
+        state.route_lineages.clear();
     }
     let target_for_deny = target.clone();
     let source_for_deny = source.clone();
@@ -662,16 +678,22 @@ async fn forwarded_cycles_and_ninth_forward_fail_before_content_io() {
     let value = envelope(&result, "success", &["f0://x"]);
     assert!(value["results"][0]["output"].as_str().unwrap().contains("deep-body"));
     assert!(!result.output.contains("local-"), "{}", result.output);
+    let mut chain_scope = None;
     for (index, provider) in eight_providers.iter().enumerate() {
         let state = provider.0.lock().unwrap();
         assert_eq!(state.route_requests.len(), 1, "hop {index} route called once");
         assert_eq!(state.route_requests[0].intent, FileOperation::Read);
         assert_eq!(state.route_requests[0].path, "x");
-        assert_eq!(state.route_scopes, vec![scope.id()]);
+        assert_invocation_scope_runs(&state.route_scopes, &state.route_lineages, scope.id(), 1);
+        if let Some(expected) = chain_scope {
+            assert_eq!(state.route_scopes[0], expected, "all hops share one invocation scope");
+        } else {
+            chain_scope = Some(state.route_scopes[0]);
+        }
         if index == 8 {
             assert_eq!(state.requests.len(), 1);
             assert_eq!(state.requests[0].intent, FileOperation::Read);
-            assert_eq!(state.scopes, vec![scope.id()]);
+            assert_invocation_scope_runs(&state.scopes, &state.lineages, scope.id(), 1);
         } else {
             assert!(state.requests.is_empty(), "intermediate hop {index} must not read content");
             assert!(state.commits.is_empty());
@@ -1843,7 +1865,12 @@ async fn read_ask_approval_preview_applies_selection_and_keeps_version_off_wire(
     assert_eq!(state.preview_requests.len(), 2);
     assert_eq!(state.approved_reads.len(), 2);
     assert!(state.approved_reads.iter().all(|(_, expected)| *expected == VirtualFileVersion("7".into())));
-    assert_eq!(state.preview_scopes, vec![scope.id(), scope.id()]);
+    assert_invocation_scope_runs(
+        &state.preview_scopes,
+        &state.preview_lineages,
+        scope.id(),
+        2,
+    );
     assert!(state.preview_requests.iter().all(|request| request.intent == FileOperation::Read));
 }
 

@@ -9,8 +9,11 @@
 //!
 //! Spec: PROTO-API-04, CTR-API-02
 
-use crate::{AgentId, FileOperation, SessionId, ShellOperationKind, TurnId};
-use rcode_core::{CoreError, CoreResult};
+use crate::{
+    AgentId, ApprovalPendingGuard, ApprovalWaitTracker, FileOperation, SessionId, ShellOperationKind,
+    TurnId,
+};
+use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -381,7 +384,50 @@ impl ApprovalBroker {
             description,
             operation,
             None,
+            None,
+            None,
         ))
+    }
+
+    /// Enqueues one pending approval request tracked against the invocation's approval clock.
+    ///
+    /// Takes the invocation `scope` before the same arguments as [`ApprovalBroker::request`].
+    /// The request is associated with `ApprovalWaitTracker` inherited from `scope` (never by its
+    /// public approval ID) only once successfully enqueued; immediate unavailability leaves the
+    /// tracker untouched. Tracking ends immediately on decision, cancellation, unavailability or
+    /// drop of the returned future.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn request_scoped(
+        &self,
+        scope: &Scope,
+        session_id: SessionId,
+        agent_id: AgentId,
+        turn_id: TurnId,
+        call_id: String,
+        description: &str,
+        operation: ApprovalOperation,
+    ) -> impl Future<Output = ApprovalDecision> + Send + 'static {
+        if scope.cancellation().is_cancelled() {
+            return RequestWait::Retired;
+        }
+        let cancellation = Some(scope_cancellation_future(scope));
+        match self.enqueue(
+            session_id,
+            agent_id,
+            turn_id,
+            call_id,
+            description,
+            operation,
+            None,
+            ApprovalWaitTracker::from_scope(scope),
+            cancellation,
+        ) {
+            Ok(pending) => RequestWait::Pending(pending),
+            Err(cause) => {
+                RequestWait::Immediate(ApprovalDecision::Unavailable(cause))
+            }
+        }
     }
 
     /// Enqueues one pending approval request carrying a display-only file preview.
@@ -409,7 +455,49 @@ impl ApprovalBroker {
             description,
             operation,
             Some(preview),
+            None,
+            None,
         ))
+    }
+
+    /// Enqueues one pending approval request with a file preview, tracked on the invocation clock.
+    ///
+    /// Takes the invocation `scope` before the same arguments as
+    /// [`ApprovalBroker::request_with_preview`]. Tracking and preview delivery are otherwise
+    /// identical to the scoped and unscoped forms respectively.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn request_with_preview_scoped(
+        &self,
+        scope: &Scope,
+        session_id: SessionId,
+        agent_id: AgentId,
+        turn_id: TurnId,
+        call_id: String,
+        description: &str,
+        operation: ApprovalOperation,
+        preview: FileApprovalPreview,
+    ) -> impl Future<Output = ApprovalDecision> + Send + 'static {
+        if scope.cancellation().is_cancelled() {
+            return RequestWait::Retired;
+        }
+        let cancellation = Some(scope_cancellation_future(scope));
+        match self.enqueue(
+            session_id,
+            agent_id,
+            turn_id,
+            call_id,
+            description,
+            operation,
+            Some(preview),
+            ApprovalWaitTracker::from_scope(scope),
+            cancellation,
+        ) {
+            Ok(pending) => RequestWait::Pending(pending),
+            Err(cause) => {
+                RequestWait::Immediate(ApprovalDecision::Unavailable(cause))
+            }
+        }
     }
 
     fn into_request_wait(
@@ -431,7 +519,7 @@ impl ApprovalBroker {
     ///
     /// Spec: PROTO-API-04
     pub fn close_session(&self, session_id: &SessionId) {
-        let (unavailable, waiter_wakers) = {
+        let (removed, waiter_wakers) = {
             let mut state = self.inner.lock();
             if state.closed {
                 return;
@@ -456,12 +544,12 @@ impl ApprovalBroker {
                 })
                 .map(|(request_id, _)| request_id.clone())
                 .collect();
-            let mut unavailable = Vec::with_capacity(request_ids.len());
+            let mut removed = Vec::with_capacity(request_ids.len());
             let mut affected_owners = Vec::new();
             for request_id in request_ids {
                 if let Some(entry) = state.pending.remove(&request_id) {
                     affected_owners.push(entry.owner_id);
-                    unavailable.push(entry.decision);
+                    removed.push(entry);
                 }
             }
             affected_owners.sort_unstable();
@@ -475,9 +563,11 @@ impl ApprovalBroker {
                     waiter_wakers.extend(state.bump_owner(owner_id));
                 }
             }
-            (unavailable, waiter_wakers)
+            (removed, waiter_wakers)
         };
-        for decision in unavailable {
+        for entry in removed {
+            let PendingEntry { decision, guard, .. } = entry;
+            drop(guard);
             decision.resolve(ApprovalDecision::Unavailable(
                 ApprovalUnavailable::SessionClosed,
             ));
@@ -494,6 +584,8 @@ impl ApprovalBroker {
         description: &str,
         operation: ApprovalOperation,
         preview: Option<FileApprovalPreview>,
+        tracker: Option<ApprovalWaitTracker>,
+        cancellation: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     ) -> Result<PendingRequestFuture, ApprovalUnavailable> {
         if !operation.is_deliverable() {
             return Err(ApprovalUnavailable::DeliveryFailed);
@@ -522,6 +614,13 @@ impl ApprovalBroker {
             preview,
         };
         let decision = Arc::new(RequestDecision::default());
+        let (guard, notes) = match tracker {
+            Some(tracker) => {
+                let (guard, notes) = tracker.begin_pending_deferred();
+                (Some(guard), Some(notes))
+            }
+            None => (None, None),
+        };
         state.pending.insert(
             request_id.clone(),
             PendingEntry {
@@ -530,16 +629,22 @@ impl ApprovalBroker {
                 sequence,
                 decision: Arc::clone(&decision),
                 preview_json: Arc::new(OnceLock::new()),
+                guard,
             },
         );
         let waiters = state.bump_owner(owner_id);
         drop(state);
         wake_all(waiters);
+        if let Some(notes) = notes {
+            notes.notify();
+        }
         Ok(PendingRequestFuture {
             inner,
             request_id,
             decision,
             finished: false,
+            retired: false,
+            cancellation,
         })
     }
 }
@@ -786,7 +891,10 @@ impl ApprovalOwner {
             .remove(request_id)
             .expect("pending request was checked above");
         let waiters = state.bump_owner(self.owner_id);
-        Ok((entry.decision, waiters))
+        let PendingEntry { decision, guard, .. } = entry;
+        drop(state);
+        drop(guard);
+        Ok((decision, waiters))
     }
 
     fn poll_change(&self, since_revision: u64, cx: &mut Context<'_>) -> Poll<Option<u64>> {
@@ -846,18 +954,20 @@ impl BrokerInner {
     }
 
     fn cancel_pending(&self, request_id: &str) {
-        let waiters = {
+        let (entry, waiters) = {
             let mut state = self.lock();
             let Some(entry) = state.pending.remove(request_id) else {
                 return;
             };
-            state.bump_owner(entry.owner_id)
+            let waiters = state.bump_owner(entry.owner_id);
+            (entry, waiters)
         };
+        drop(entry.guard);
         wake_all(waiters);
     }
 
     fn close_owner(&self, owner_id: u64, cause: ApprovalUnavailable) {
-        let (unavailable, waiter_wakers) = {
+        let (removed, waiter_wakers) = {
             let mut state = self.lock();
             let waiter_wakers = {
                 let Some(owner) = state.owners.get_mut(&owner_id) else {
@@ -882,15 +992,17 @@ impl BrokerInner {
                 .filter(|(_, entry)| entry.owner_id == owner_id)
                 .map(|(request_id, _)| request_id.clone())
                 .collect();
-            let mut unavailable = Vec::with_capacity(request_ids.len());
+            let mut removed = Vec::with_capacity(request_ids.len());
             for request_id in request_ids {
                 if let Some(entry) = state.pending.remove(&request_id) {
-                    unavailable.push(entry.decision);
+                    removed.push(entry);
                 }
             }
-            (unavailable, waiter_wakers)
+            (removed, waiter_wakers)
         };
-        for decision in unavailable {
+        for entry in removed {
+            let PendingEntry { decision, guard, .. } = entry;
+            drop(guard);
             decision.resolve(ApprovalDecision::Unavailable(cause));
         }
         wake_all(waiter_wakers);
@@ -902,7 +1014,7 @@ impl BrokerInner {
     }
 
     fn shutdown(&self) {
-        let (unavailable, waiter_wakers) = {
+        let (removed, waiter_wakers) = {
             let mut state = self.lock();
             if state.closed {
                 return;
@@ -910,19 +1022,17 @@ impl BrokerInner {
             state.closed = true;
             state.session_owners.clear();
             state.general_owner = None;
-            let unavailable: Vec<Arc<RequestDecision>> = state
-                .pending
-                .drain()
-                .map(|(_, entry)| entry.decision)
-                .collect();
+            let removed: Vec<PendingEntry> = state.pending.drain().map(|(_, entry)| entry).collect();
             let mut waiter_wakers = Vec::new();
             for owner in state.owners.values_mut() {
                 owner.active = false;
                 waiter_wakers.extend(std::mem::take(&mut owner.waiters));
             }
-            (unavailable, waiter_wakers)
+            (removed, waiter_wakers)
         };
-        for decision in unavailable {
+        for entry in removed {
+            let PendingEntry { decision, guard, .. } = entry;
+            drop(guard);
             decision.resolve(ApprovalDecision::Unavailable(
                 ApprovalUnavailable::Shutdown,
             ));
@@ -991,6 +1101,7 @@ struct PendingEntry {
     sequence: u64,
     decision: Arc<RequestDecision>,
     preview_json: Arc<OnceLock<Option<Arc<str>>>>,
+    guard: Option<ApprovalPendingGuard>,
 }
 
 #[derive(Default)]
@@ -1039,9 +1150,20 @@ impl RequestDecision {
     }
 }
 
+fn scope_cancellation_future(
+    scope: &Scope,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    let token = scope.cancellation().clone();
+    Box::pin(async move { token.cancelled().await })
+}
+
 enum RequestWait {
     Immediate(ApprovalDecision),
     Pending(PendingRequestFuture),
+    /// Scope was already cancelled or its pending request was retired on cancellation. Never
+    /// fabricates an `ApprovalDecision`: the caller's scope cancellation branch resolves the
+    /// call and drops this future.
+    Retired,
 }
 
 impl Future for RequestWait {
@@ -1051,6 +1173,7 @@ impl Future for RequestWait {
         match self.get_mut() {
             Self::Immediate(decision) => Poll::Ready(decision.clone()),
             Self::Pending(pending) => Pin::new(pending).poll(cx),
+            Self::Retired => Poll::Pending,
         }
     }
 }
@@ -1060,6 +1183,8 @@ struct PendingRequestFuture {
     request_id: String,
     decision: Arc<RequestDecision>,
     finished: bool,
+    retired: bool,
+    cancellation: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Future for PendingRequestFuture {
@@ -1067,6 +1192,17 @@ impl Future for PendingRequestFuture {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ApprovalDecision> {
         let this = self.get_mut();
+        if this.retired {
+            return Poll::Pending;
+        }
+        if let Some(cancellation) = this.cancellation.as_mut() {
+            if cancellation.as_mut().poll(cx).is_ready() {
+                this.inner.cancel_pending(&this.request_id);
+                this.finished = true;
+                this.retired = true;
+                return Poll::Pending;
+            }
+        }
         match this.decision.poll_decision(cx) {
             Poll::Ready(decision) => {
                 this.finished = true;

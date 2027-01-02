@@ -505,7 +505,8 @@ impl McpTool {
                     reference: entry.reference.clone(),
                     binding_version: self.bound_version(),
                 };
-                let request_fut = broker.request(
+                let request_fut = broker.request_scoped(
+                    scope,
                     caller.agent.session_id.clone(),
                     caller.agent.agent_id.clone(),
                     caller.turn.turn_id.clone(),

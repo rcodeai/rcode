@@ -785,7 +785,8 @@ async fn request_file_approval(
         .filter(|description| !description.trim().is_empty())
         .unwrap_or_else(|| action_description(action));
     let preview = preview.materialize()?;
-    let request = broker.request_with_preview(
+    let request = broker.request_with_preview_scoped(
+        scope,
         caller.session_id.clone(),
         caller.agent_id.clone(),
         caller.turn_id.clone(),

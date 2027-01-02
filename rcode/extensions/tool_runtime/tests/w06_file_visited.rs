@@ -296,6 +296,7 @@ async fn w06_read_before_hook_rewrite_emits_checked_canonical_target_on_session_
     let envelope = &events[0];
     assert_eq!(envelope.scope_id, caller.id());
     assert_ne!(envelope.scope_id, root.id());
+    assert_eq!(envelope.scope_lineage.last(), Some(&envelope.scope_id));
     assert!(envelope.scope_lineage.contains(&session_scope.id()));
     assert!(envelope.scope_lineage.contains(&caller.id()));
     let payload = &envelope.payload;

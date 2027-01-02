@@ -4,8 +4,8 @@
 //! Spec: PROTO-API-01, PROTO-API-04, PROTO-API-06, PROTO-API-13, CTR-API-02
 
 use crate::{
-    keys, AgentId, DialogMessage, Role, SessionId, Tool, ToolCallRequest, ToolCallResult,
-    ToolPresentation, ToolPresentationHandle, ToolPresentationStatus, TurnId,
+    keys, AgentId, ApprovalWaitTracker, DialogMessage, Role, SessionId, Tool, ToolCallRequest,
+    ToolCallResult, ToolPresentation, ToolPresentationHandle, ToolPresentationStatus, TurnId,
     TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES,
 };
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
@@ -539,6 +539,25 @@ impl BgTaskWork {
     }
 }
 
+/// Cause of one background transfer, reflected only in the paired model-visible receipt text.
+///
+/// Never serialized into `DialogMessage.extra` or persisted as a task field: durable history keeps
+/// the reason-specific text on the paired `Role::Tool` row's content while the extra record keeps
+/// its exact versioned schema.
+///
+/// Spec: PROTO-API-04
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgTaskTransferReason {
+    /// Explicit `bgtask.mode = "background"` request.
+    ExplicitBackground,
+    /// Auto transfer before polling because `auto_after_ms` is zero.
+    AutoImmediate,
+    /// Auto transfer after an ordinary full threshold elapsed with no pending approval.
+    AutoThreshold,
+    /// Auto transfer because the threshold elapsed while a user approval was still pending.
+    AutoApprovalPending,
+}
+
 /// Durable acknowledgement record stored at `DialogMessage.extra[BGTASK_KEY]`.
 ///
 /// It settles the original paired `Role::Tool` row as a background handoff acknowledgement and
@@ -579,16 +598,42 @@ impl BgTaskAck {
     /// Builds the ordinary paired acknowledgement result for the original invocation row.
     ///
     /// The acknowledgement carries no final result, is non-error, and is never truncated here.
+    /// Uses the ordinary Auto timeout receipt text; reason-aware callers pass the recorded
+    /// [`BgTaskTransferReason`] to [`BgTaskAck::tool_result_for_reason`].
     ///
-    /// Spec: PROTO-API-01, PROTO-API-13
+    /// Spec: PROTO-API-01, PROTO-API-13, PROTO-API-04
     pub fn tool_result(&self) -> ToolCallResult {
+        self.tool_result_for_reason(BgTaskTransferReason::AutoThreshold)
+    }
+
+    /// Builds the paired acknowledgement result with explicit transfer-cause text.
+    ///
+    /// Only [`BgTaskTransferReason::AutoApprovalPending`] states that Auto timed out while waiting
+    /// for user approval rather than a stalled execution; none suggests retrying or includes
+    /// approval contents.
+    pub fn tool_result_for_reason(&self, reason: BgTaskTransferReason) -> ToolCallResult {
+        let output = match reason {
+            BgTaskTransferReason::ExplicitBackground => format!(
+                "Background task `{}` started (explicit background request): {}",
+                self.task_id.0, self.description
+            ),
+            BgTaskTransferReason::AutoImmediate => format!(
+                "Background task `{}` started (immediate Auto handoff, zero delay): {}",
+                self.task_id.0, self.description
+            ),
+            BgTaskTransferReason::AutoThreshold => format!(
+                "Background task `{}` moved to background after Auto timeout elapsed: {}",
+                self.task_id.0, self.description
+            ),
+            BgTaskTransferReason::AutoApprovalPending => format!(
+                "Background task `{}` moved to background: Auto timeout while waiting for user approval, not a stalled execution: {}",
+                self.task_id.0, self.description
+            ),
+        };
         ToolCallResult {
             call_id: self.origin.call_id.clone(),
             name: self.origin.tool_name.clone(),
-            output: format!(
-                "Background task `{}` started: {}",
-                self.task_id.0, self.description
-            ),
+            output,
             is_error: false,
             truncated: false,
             images: Vec::new(),
@@ -1527,12 +1572,15 @@ async fn race_cancellation_or_work(
 /// `Foreground` never admits or transfers and forwards caller cancellation until completion.
 /// `Background` admits and transfers immediately before the first poll. `Auto` admits and polls
 /// the same invocation, returning the real result if it finishes before
-/// `invocation.delays.auto_after_ms`, or transferring that exact running future if the threshold
-/// elapses first. Admission authorizes the exact owner handle and caller authority before the
-/// first poll; caller cancellation observed before the ownership commit wins over completion or
-/// handoff, while an already-transferred task preserves its acknowledgement and settles under
-/// session cancellation. Returns the ordinary real result or the ordinary paired acknowledgement
-/// result, never a second execution.
+/// `invocation.delays.auto_after_ms`, or transferring that exact running future when the threshold
+/// elapses. Under `Tool::auto_during_approval` (default `true`) the Auto timer runs during pending
+/// approval and a timeout while still pending reports the pending-approval cause; an opt-out
+/// policy suspends Auto while pending, and once the final outstanding approval clears Auto starts
+/// a fresh full interval (after repeated approvals as well). Admission authorizes the exact owner
+/// handle and caller authority before the first poll; caller cancellation observed before the
+/// ownership commit wins over completion or handoff, while an already-transferred task preserves
+/// its acknowledgement and settles under session cancellation. Returns the ordinary real result
+/// or the ordinary paired acknowledgement result, never a second execution.
 ///
 /// The captured presentation handle is used for provider binding and is marked backgrounded by
 /// the owner's `transfer` implementation on successful handoff.
@@ -1581,9 +1629,13 @@ pub async fn run_bgtask(
                 return Err(CoreError::Cancelled);
             }
             let work = settled_work(future, delivery);
+            let tracker = ApprovalWaitTracker::from_scope(&admission.scope);
+            if let Some(tracker) = &tracker {
+                tracker.set_transfer_reason(BgTaskTransferReason::ExplicitBackground);
+            }
             let ack = owner.transfer(admission, invocation, work)?;
             guard.disarm();
-            Ok(ack.tool_result())
+            return Ok(ack.tool_result_for_reason(BgTaskTransferReason::ExplicitBackground));
         }
         BgTaskMode::Auto => {
             let admission = owner.admit(caller_scope, &invocation)?;
@@ -1598,6 +1650,10 @@ pub async fn run_bgtask(
                 Arc::clone(&invocation.provider),
                 invocation.request.clone(),
             );
+            // Read the approval clock and policy from the work scope before work starts so a
+            // factory cannot race us to the first approval transition.
+            let tracker = ApprovalWaitTracker::from_scope(&admission.scope);
+            let auto_during_approval = invocation.provider.auto_during_approval();
             let auto_after_ms = invocation.delays.auto_after_ms;
             if auto_after_ms == 0 {
                 let (future, delivery) = work.into_parts(admission.scope.clone());
@@ -1609,17 +1665,22 @@ pub async fn run_bgtask(
                     return Err(CoreError::Cancelled);
                 }
                 let work = settled_work(future, delivery);
+                if let Some(tracker) = &tracker {
+                    tracker.set_transfer_reason(BgTaskTransferReason::AutoImmediate);
+                }
                 let ack = owner.transfer(admission, invocation, work)?;
                 guard.disarm();
-                return Ok(ack.tool_result());
+                return Ok(ack.tool_result_for_reason(BgTaskTransferReason::AutoImmediate));
             }
             let (mut future, delivery) = work.into_parts(admission.scope.clone());
             enum AutoRace {
                 Completed(ToolCallResult),
-                Transfer,
+                Transfer(BgTaskTransferReason),
                 Cancelled,
             }
             let mut timer = owner.delay(Duration::from_millis(auto_after_ms));
+            let mut tracker_revision = tracker.as_ref().map(|t| t.revision()).unwrap_or(0);
+            let mut last_clear_count = tracker.as_ref().map(|t| t.final_clear_count()).unwrap_or(0);
             let mut cancelled = Box::pin(caller_scope.cancellation().cancelled());
             let race = poll_fn(|cx| {
                 if cancelled.as_mut().poll(cx).is_ready() {
@@ -1632,13 +1693,62 @@ pub async fn run_bgtask(
                     }
                     return Poll::Ready(AutoRace::Completed(result));
                 }
-                if timer.as_mut().poll(cx).is_ready() {
-                    // The transfer timer may already be due when cancellation happens during the
-                    // provider poll; re-arbitrate before committing a handoff.
+                let mut pending_now = false;
+                if let Some(tracker) = &tracker {
+                    // Drain pending state notifications, ending on `Pending` so a waker is
+                    // always registered at `tracker_revision` before returning `Poll::Pending`.
+                    loop {
+                        match tracker.poll_change(tracker_revision, cx) {
+                            Poll::Ready(revision) => {
+                                tracker_revision = revision;
+                            }
+                            Poll::Pending => break,
+                        }
+                    }
+                    // Single atomic pending+clear snapshot per poll step; compare the monotonic
+                    // final-clear counter so a coalesced transition between polls is never lost.
+                    // Every final outstanding approval clear starts a fresh full interval.
+                    let (pending_snapshot, clears) = tracker.pending_and_clear_snapshot();
+                    pending_now = pending_snapshot;
+                    if clears != last_clear_count {
+                        last_clear_count = clears;
+                        timer = owner.delay(Duration::from_millis(auto_after_ms));
+                    }
+                }
+                if cancelled.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(AutoRace::Cancelled);
+                }
+                let suspended = !auto_during_approval && pending_now;
+                if !suspended && timer.as_mut().poll(cx).is_ready() {
+                    // The transfer timer may already be due when cancellation or the final
+                    // approval transition happens during this poll; re-arbitrate before commit.
                     if cancelled.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(AutoRace::Cancelled);
                     }
-                    return Poll::Ready(AutoRace::Transfer);
+                    // Read pending and final-clear generation from ONE clock snapshot after
+                    // polling the timer so an approval that cleared during the timer poll (or
+                    // after the pre-poll check) cannot hand off on the stale deadline.
+                    let (pending_at_timeout, clears_at_timeout) = match &tracker {
+                        Some(tracker) => tracker.pending_and_clear_snapshot(),
+                        None => (false, last_clear_count),
+                    };
+                    if clears_at_timeout != last_clear_count {
+                        last_clear_count = clears_at_timeout;
+                        timer = owner.delay(Duration::from_millis(auto_after_ms));
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    if pending_at_timeout {
+                        if !auto_during_approval {
+                            // Opt-out never transfers while an approval is pending.
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        return Poll::Ready(AutoRace::Transfer(
+                            BgTaskTransferReason::AutoApprovalPending,
+                        ));
+                    }
+                    return Poll::Ready(AutoRace::Transfer(BgTaskTransferReason::AutoThreshold));
                 }
                 Poll::Pending
             })
@@ -1651,11 +1761,14 @@ pub async fn run_bgtask(
                     guard.disarm();
                     Ok(result)
                 }
-                AutoRace::Transfer => {
+                AutoRace::Transfer(reason) => {
                     let work = settled_work(future, delivery);
+                    if let Some(tracker) = &tracker {
+                        tracker.set_transfer_reason(reason);
+                    }
                     let ack = owner.transfer(admission, invocation, work)?;
                     guard.disarm();
-                    Ok(ack.tool_result())
+                    Ok(ack.tool_result_for_reason(reason))
                 }
                 AutoRace::Cancelled => {
                     drop(future);
@@ -1844,12 +1957,21 @@ mod tests {
         abandoned: Vec<BgTaskId>,
         transferred: Vec<BgTaskId>,
         retained_work: Option<BgTaskWork>,
+        acks: Vec<BgTaskAck>,
+        observed_reasons: Vec<Option<BgTaskTransferReason>>,
+    }
+
+    #[derive(Default)]
+    struct ManualTimers {
+        flags: Mutex<Vec<Arc<AtomicBool>>>,
+        hooks: Mutex<std::collections::VecDeque<Box<dyn FnOnce(&Arc<AtomicBool>) + Send>>>,
     }
 
     struct MockOwner {
         delay_ready: bool,
         fail_transfer: bool,
         state: Arc<Mutex<MockState>>,
+        manual_timers: Option<Arc<ManualTimers>>,
     }
 
     impl MockOwner {
@@ -1858,6 +1980,7 @@ mod tests {
                 delay_ready,
                 fail_transfer: false,
                 state: Arc::new(Mutex::new(MockState::default())),
+                manual_timers: None,
             }
         }
     }
@@ -1872,6 +1995,21 @@ mod tests {
     #[async_trait::async_trait]
     impl BgTaskOwner for MockOwner {
         fn delay(&self, _duration: Duration) -> BgTaskDelay {
+            if let Some(timers) = &self.manual_timers {
+                let flag = Arc::new(AtomicBool::new(false));
+                timers.flags.lock().unwrap().push(Arc::clone(&flag));
+                let mut hook = timers.hooks.lock().unwrap().pop_front();
+                return Box::pin(poll_fn(move |_cx| {
+                    if let Some(hook) = hook.take() {
+                        hook(&flag);
+                    }
+                    if flag.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }));
+            }
             if self.delay_ready {
                 return Box::pin(std::future::ready(()));
             }
@@ -1917,13 +2055,19 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.transferred.push(admission.task_id.clone());
             state.retained_work = Some(work);
-            Ok(BgTaskAck {
+            state.observed_reasons.push(
+                ApprovalWaitTracker::from_scope(&admission.scope)
+                    .and_then(|tracker| tracker.transfer_reason()),
+            );
+            let ack = BgTaskAck {
                 version: BGTASK_RECORD_VERSION,
                 task_id: admission.task_id,
                 description: invocation.options.description,
                 policy: invocation.options.policy,
                 origin: admission.origin,
-            })
+            };
+            state.acks.push(ack.clone());
+            Ok(ack)
         }
 
         async fn state(
@@ -2747,6 +2891,7 @@ mod tests {
             delay_ready: true,
             fail_transfer: true,
             state: Arc::clone(&fail_state),
+            manual_timers: None,
         });
         let fail_calls = Arc::new(Mutex::new(0usize));
         let fail_calls_in = Arc::clone(&fail_calls);
@@ -3061,6 +3206,466 @@ mod tests {
             *calls.lock().unwrap(),
             vec!["list", "get", "wait"],
             "rejected explicit targets never delegate"
+        );
+    }
+
+    fn invocation_for(
+        exec_id: &str,
+        provider: Arc<dyn Tool>,
+        options: BgTaskOptions,
+        delays: BgTaskDelays,
+    ) -> BgTaskInvocation {
+        let request = ToolCallRequest {
+            id: format!("call-{exec_id}"),
+            name: "mock".to_string(),
+            arguments: Map::new(),
+        };
+        let presentation = ToolPresentation::running(
+            SessionId::new("session"),
+            AgentId::new("agent"),
+            TurnId::new("turn"),
+            exec_id.to_string(),
+            None,
+            true,
+            &request,
+        );
+        BgTaskInvocation {
+            request,
+            options,
+            delays,
+            presentation: ToolPresentationOwner::new(presentation).handle(),
+            provider,
+        }
+    }
+
+    struct OptOutTool;
+
+    #[async_trait::async_trait]
+    impl Tool for OptOutTool {
+        fn definition(&self) -> ToolDefinition {
+            StubTool.definition()
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &WorkspacePolicy,
+            _args: Map<String, Value>,
+        ) -> CoreResult<String> {
+            Ok("ok".to_string())
+        }
+
+        fn auto_during_approval(&self) -> bool {
+            false
+        }
+    }
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting on state");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn bg_wait_auto_default_times_out_pending_approval_with_cause_specific_ack() {
+        let scope = scope();
+        let tracker = ApprovalWaitTracker::new();
+        scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        let pending_guard = tracker.begin_pending();
+        assert!(tracker.is_pending());
+
+        let (owner, state) = mock_owner(true);
+        let mut delays = BgTaskDelays::default();
+        delays.auto_after_ms = 50;
+        let ack_result = block_on(run_bgtask_future(
+            &owner,
+            &scope,
+            invocation_for(
+                "exec-wait-pending-ack",
+                Arc::new(StubTool),
+                options(BgTaskMode::Auto, Some("pending-auto")),
+                delays,
+            ),
+            std::future::pending::<ToolCallResult>(),
+        ))
+        .unwrap();
+        drop(pending_guard);
+
+        assert!(!ack_result.is_error);
+        assert_eq!(
+            ack_result.output,
+            "Background task `pending-auto` moved to background: Auto timeout while waiting for user approval, not a stalled execution: background work"
+        );
+        assert!(!ack_result.output.contains("USER APPROVAL"));
+        assert!(!ack_result.output.contains("started"));
+        assert!(!ack_result.output.to_lowercase().contains("retry"));
+
+        // Slot was set on the per-invocation tracker before `owner.transfer` ran, and paired-row
+        // settlement renders `tool_result_for_reason` while keeping the 5-field extra schema.
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.observed_reasons,
+            vec![Some(BgTaskTransferReason::AutoApprovalPending)]
+        );
+        assert_eq!(tracker.transfer_reason(), Some(BgTaskTransferReason::AutoApprovalPending));
+        let ack = state.acks[0].clone();
+        assert_eq!(
+            ack.tool_result_for_reason(BgTaskTransferReason::AutoApprovalPending).output,
+            ack_result.output
+        );
+        assert_eq!(
+            ack.tool_result().output,
+            ack.tool_result_for_reason(BgTaskTransferReason::AutoThreshold).output
+        );
+        let mut message = DialogMessage::tool_result(&ack_result, 10);
+        ack.write_to_message(&mut message).unwrap();
+        assert_eq!(message.content, ack_result.output);
+        assert_eq!(message.bg_task_ack(), Some(ack));
+        let stored = message.extra.get(BGTASK_KEY).unwrap();
+        let mut keys: Vec<&str> = stored
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["description", "origin", "policy", "task_id", "version"]
+        );
+    }
+
+    #[test]
+    fn bg_wait_all_four_receipt_reasons_are_distinct_and_never_misclaim_pending() {
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("reasons"),
+            description: "background work".to_string(),
+            policy: BgTaskPolicy::Always,
+            origin: origin(),
+        };
+        let explicit = ack.tool_result_for_reason(BgTaskTransferReason::ExplicitBackground);
+        let immediate = ack.tool_result_for_reason(BgTaskTransferReason::AutoImmediate);
+        let ordinary = ack.tool_result_for_reason(BgTaskTransferReason::AutoThreshold);
+        let pending = ack.tool_result_for_reason(BgTaskTransferReason::AutoApprovalPending);
+
+        assert_eq!(
+            ordinary.output,
+            "Background task `reasons` moved to background after Auto timeout elapsed: background work"
+        );
+        assert!(ordinary.output.contains("Auto timeout"));
+        assert!(!ordinary.output.contains("started"));
+        assert!(pending.output.contains("waiting"));
+        assert!(!pending.output.contains("started"));
+        assert!(!pending.output.to_lowercase().contains("retry"));
+        assert_eq!(
+            [&explicit.output, &immediate.output, &ordinary.output, &pending.output]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len(),
+            4
+        );
+        for receipt in [&explicit, &immediate, &ordinary] {
+            assert!(!receipt.output.to_lowercase().contains("approval"));
+            assert!(!receipt.output.to_lowercase().contains("pending"));
+            assert!(!receipt.output.to_lowercase().contains("stalled"));
+        }
+
+        // Immediate Auto and explicit Background never claim pending even while an approval
+        // is pending on the work scope.
+        let scope = scope();
+        let tracker = ApprovalWaitTracker::new();
+        scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        let guard = tracker.begin_pending();
+
+        let (explicit_owner, _) = mock_owner(true);
+        let explicit_live = block_on(run_bgtask_future(
+            &explicit_owner,
+            &scope,
+            invocation_for(
+                "exec-wait-explicit-live",
+                Arc::new(StubTool),
+                options(BgTaskMode::Background, Some("exp-live")),
+                BgTaskDelays::default(),
+            ),
+            std::future::pending::<ToolCallResult>(),
+        ))
+        .unwrap();
+        assert_eq!(explicit_live.output, explicit.output.replace("reasons", "exp-live"));
+
+        let (imm_owner, _) = mock_owner(true);
+        let imm_live = block_on(run_bgtask_future(
+            &imm_owner,
+            &scope,
+            invocation_for(
+                "exec-wait-imm-live",
+                Arc::new(StubTool),
+                options(BgTaskMode::Auto, Some("imm-live")),
+                BgTaskDelays {
+                    auto_after_ms: 0,
+                    wake_delay_ms: 5,
+                },
+            ),
+            std::future::pending::<ToolCallResult>(),
+        ))
+        .unwrap();
+        assert_eq!(imm_live.output, immediate.output.replace("reasons", "imm-live"));
+        drop(guard);
+
+        let (ord_owner, _) = mock_owner(true);
+        let ord_live = block_on(run_bgtask_future(
+            &ord_owner,
+            &scope,
+            invocation_for(
+                "exec-wait-ord-live",
+                Arc::new(StubTool),
+                options(BgTaskMode::Auto, Some("ord-live")),
+                BgTaskDelays::default(),
+            ),
+            std::future::pending::<ToolCallResult>(),
+        ))
+        .unwrap();
+        assert_eq!(
+            ord_live.output,
+            "Background task `ord-live` moved to background after Auto timeout elapsed: background work"
+        );
+    }
+
+    #[test]
+    fn bg_wait_opt_out_suspends_auto_until_final_approval_clears_then_fresh_timer() {
+        let scope = scope();
+        let tracker = ApprovalWaitTracker::new();
+        scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        let first = tracker.begin_pending();
+        let second = tracker.begin_pending();
+
+        let timers = Arc::new(ManualTimers::default());
+        let mock = Arc::new(MockOwner {
+            delay_ready: false,
+            fail_transfer: false,
+            state: Arc::new(Mutex::new(MockState::default())),
+            manual_timers: Some(Arc::clone(&timers)),
+        });
+        let state = Arc::clone(&mock.state);
+        let owner: Arc<dyn BgTaskOwner> = mock;
+        let inv = invocation_for(
+            "exec-wait-opt-out",
+            Arc::new(OptOutTool),
+            options(BgTaskMode::Auto, Some("opt-out")),
+            BgTaskDelays {
+                auto_after_ms: 50,
+                wake_delay_ms: 5,
+            },
+        );
+        inv.validate().unwrap();
+        let thread_scope = scope.clone();
+        let handle = std::thread::spawn(move || {
+            block_on(run_bgtask(
+                &owner,
+                &thread_scope,
+                inv,
+                BgTaskWork::Future(Box::pin(std::future::pending::<ToolCallResult>())),
+            ))
+        });
+
+        wait_until(|| !timers.flags.lock().unwrap().is_empty());
+        timers.flags.lock().unwrap()[0].store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(state.lock().unwrap().transferred.is_empty());
+
+        // Only one of two overlapping approvals cleared: still pending and suspended.
+        drop(first);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(timers.flags.lock().unwrap().len(), 1);
+        assert!(state.lock().unwrap().transferred.is_empty());
+
+        // Final outstanding approval clears: fresh full timer replaces the already-due one.
+        drop(second);
+        wait_until(|| timers.flags.lock().unwrap().len() >= 2);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(state.lock().unwrap().transferred.is_empty());
+
+        timers.flags.lock().unwrap()[1].store(true, Ordering::SeqCst);
+        let ack = handle.join().unwrap().unwrap();
+        assert_eq!(
+            ack.output,
+            "Background task `opt-out` moved to background after Auto timeout elapsed: background work"
+        );
+        assert_eq!(state.lock().unwrap().transferred, vec![BgTaskId::new("opt-out")]);
+    }
+
+    #[test]
+    fn bg_wait_default_policy_restarts_interval_after_mid_call_approval_and_completes() {
+        let scope = scope();
+        let tracker = ApprovalWaitTracker::new();
+        scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        let timers = Arc::new(ManualTimers::default());
+        let mock = Arc::new(MockOwner {
+            delay_ready: false,
+            fail_transfer: false,
+            state: Arc::new(Mutex::new(MockState::default())),
+            manual_timers: Some(Arc::clone(&timers)),
+        });
+        let state = Arc::clone(&mock.state);
+        let owner: Arc<dyn BgTaskOwner> = mock;
+        let inv = invocation_for(
+            "exec-wait-mid-call",
+            Arc::new(StubTool),
+            options(BgTaskMode::Auto, Some("mid-call")),
+            BgTaskDelays {
+                auto_after_ms: 50,
+                wake_delay_ms: 5,
+            },
+        );
+        let release = Arc::new(AtomicBool::new(false));
+        let release_in = Arc::clone(&release);
+        let thread_scope = scope.clone();
+        let handle = std::thread::spawn(move || {
+            let work = BgTaskWork::Future(Box::pin(poll_fn(move |_cx| {
+                if release_in.load(Ordering::SeqCst) {
+                    Poll::Ready(result("inline-after-approval"))
+                } else {
+                    Poll::Pending
+                }
+            })));
+            block_on(run_bgtask(&owner, &thread_scope, inv, work))
+        });
+
+        wait_until(|| !timers.flags.lock().unwrap().is_empty());
+        let mid = tracker.begin_pending();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(timers.flags.lock().unwrap().len(), 1);
+        drop(mid);
+        wait_until(|| timers.flags.lock().unwrap().len() >= 2);
+
+        release.store(true, Ordering::SeqCst);
+        let outcome = handle.join().unwrap().unwrap();
+        assert_eq!(outcome.output, "inline-after-approval");
+        let state = state.lock().unwrap();
+        assert!(state.transferred.is_empty());
+        assert_eq!(state.admitted.len(), 1);
+        assert_eq!(state.abandoned, state.admitted);
+    }
+
+    #[test]
+    fn bg_wait_auto_coalesced_clear_within_one_poll_still_restarts_fresh_timer() {
+        let scope = scope();
+        let tracker = ApprovalWaitTracker::new();
+        scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        let timers = Arc::new(ManualTimers::default());
+        let mock = Arc::new(MockOwner {
+            delay_ready: false,
+            fail_transfer: false,
+            state: Arc::new(Mutex::new(MockState::default())),
+            manual_timers: Some(Arc::clone(&timers)),
+        });
+        let owner: Arc<dyn BgTaskOwner> = mock;
+        let inv = invocation_for(
+            "exec-wait-coalesced-clear",
+            Arc::new(StubTool),
+            options(BgTaskMode::Auto, Some("coalesced")),
+            BgTaskDelays {
+                auto_after_ms: 50,
+                wake_delay_ms: 5,
+            },
+        );
+
+        // Complete a whole pending->clear cycle inside the FIRST poll of work so two
+        // `is_pending()` samples around that poll both read false (coalesced transition).
+        let tracker_in_work = tracker.clone();
+        let first_poll = AtomicBool::new(true);
+        let work = BgTaskWork::Future(Box::pin(poll_fn(move |_cx| {
+            if first_poll.swap(false, Ordering::SeqCst) {
+                let guard = tracker_in_work.begin_pending();
+                drop(guard);
+            }
+            Poll::Pending
+        })));
+
+        // Run on a thread and wait for the in-poll coalesced clear to install fresh timer #2.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = block_on(run_bgtask(&owner, &scope, inv, work)).unwrap();
+            tx.send(result).unwrap();
+        });
+        wait_until(|| timers.flags.lock().unwrap().len() >= 2);
+        assert_eq!(tracker.final_clear_count(), 1);
+        // Timer #0 never fires; only the fresh timer #1 can cause this transfer.
+        assert!(!timers.flags.lock().unwrap()[0].load(Ordering::SeqCst));
+        timers.flags.lock().unwrap()[1].store(true, Ordering::SeqCst);
+        let ack = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            ack.output,
+            "Background task `coalesced` moved to background after Auto timeout elapsed: background work"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn bg_wait_auto_clear_during_due_timer_poll_arms_fresh_interval_not_stale_deadline() {
+        let scope = scope();
+        let tracker = ApprovalWaitTracker::new();
+        scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        // Approval is pending when Auto starts and timer #0 is armed (`last_clear_count == 0`).
+        let pending_guard = tracker.begin_pending();
+
+        let timers = Arc::new(ManualTimers::default());
+        // Clear the approval inside timer #0's poll AFTER the pre-poll checks and make that
+        // stale timer ready — the exact BgGate #3 window between pre-poll check and handoff.
+        timers
+            .hooks
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |flag| {
+                drop(pending_guard);
+                flag.store(true, Ordering::SeqCst);
+            }));
+
+        let mock = Arc::new(MockOwner {
+            delay_ready: false,
+            fail_transfer: false,
+            state: Arc::new(Mutex::new(MockState::default())),
+            manual_timers: Some(Arc::clone(&timers)),
+        });
+        let state = Arc::clone(&mock.state);
+        let owner: Arc<dyn BgTaskOwner> = mock;
+        let inv = invocation_for(
+            "exec-wait-in-poll-clear",
+            Arc::new(StubTool),
+            options(BgTaskMode::Auto, Some("in-poll-clear")),
+            BgTaskDelays {
+                auto_after_ms: 50,
+                wake_delay_ms: 5,
+            },
+        );
+        let handle = std::thread::spawn(move || {
+            block_on(run_bgtask(
+                &owner,
+                &scope,
+                inv,
+                BgTaskWork::Future(Box::pin(std::future::pending::<ToolCallResult>())),
+            ))
+        });
+
+        // Stale timer #0 became Ready while clearing approval; handoff must have armed fresh
+        // timer #1 instead of transferring on the stale deadline with AutoThreshold.
+        wait_until(|| timers.flags.lock().unwrap().len() >= 2);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(state.lock().unwrap().transferred.is_empty());
+        assert!(!timers.flags.lock().unwrap()[1].load(Ordering::SeqCst));
+
+        // Only the fresh full interval timer #1 may transfer now (with no approval pending).
+        timers.flags.lock().unwrap()[1].store(true, Ordering::SeqCst);
+        let ack = handle.join().unwrap().unwrap();
+        assert_eq!(
+            ack.output,
+            "Background task `in-poll-clear` moved to background after Auto timeout elapsed: background work"
+        );
+        assert_eq!(
+            state.lock().unwrap().transferred,
+            vec![BgTaskId::new("in-poll-clear")]
         );
     }
 }

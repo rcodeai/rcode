@@ -2,11 +2,12 @@
 //!
 //! CTR-INV-07: these tests use only in-memory broker state; they touch no filesystem paths.
 
-use rcode_core::CoreError;
+use rcode_core::{ConfigDocument, CoreError, Scope};
 use rcode_protocol::{
-    AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner, ApprovalPreviewContent,
-    ApprovalRequest, ApprovalUnavailable, FileApprovalPreview, FileOperation, SessionId,
-    ShellOperationKind, TextFormat, TurnId, VirtualFileVersion, VirtualReadApprovalPreview,
+    keys, AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner,
+    ApprovalPreviewContent, ApprovalRequest, ApprovalUnavailable, ApprovalWaitTracker,
+    FileApprovalPreview, FileOperation, SessionId, ShellOperationKind, TextFormat, TurnId,
+    VirtualFileVersion, VirtualReadApprovalPreview,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -2263,5 +2264,584 @@ fn owner_receives_request_preview_and_decision_binding_is_unchanged() {
         block_on(ordinary),
         deny_with("Do not read it")
     );
+}
+
+fn tracker_scope() -> (Scope, ApprovalWaitTracker) {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let tracker = ApprovalWaitTracker::new();
+    scope.set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+    (scope, tracker)
+}
+
+fn scoped_enqueue(
+    broker: &ApprovalBroker,
+    scope: &Scope,
+    call: &str,
+) -> impl Future<Output = ApprovalDecision> + Send + 'static {
+    broker.request_scoped(
+        scope,
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        call.to_string(),
+        DESCRIPTION,
+        operation(
+            ShellOperationKind::External,
+            "/bin/echo",
+            &["hello"],
+            "/workspace",
+        ),
+    )
+}
+
+#[test]
+fn bg_wait_scoped_requests_track_invocation_not_public_id_and_isolate_siblings() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-a"))
+        .expect("subscribe session owner");
+    let (parent_a, tracker_a) = tracker_scope();
+    let scope_a = parent_a.fork();
+    let (scope_b, tracker_b) = tracker_scope();
+
+    // Same public call_id from two distinct invocation scopes must track each invocation's own clock.
+    let mut first_a = Box::pin(scoped_enqueue(&broker, &scope_a, "public-call"));
+    let second_a = Box::pin(scoped_enqueue(
+        &broker,
+        &scope_a.fork(),
+        "different-public-call",
+    ));
+    let mut first_b = Box::pin(scoped_enqueue(&broker, &scope_b, "public-call"));
+
+    assert_eq!(tracker_a.pending_count(), 2);
+    assert!(tracker_a.is_pending());
+    assert_eq!(tracker_b.pending_count(), 1);
+    assert_eq!(owner.snapshot().len(), 3);
+
+    // Ending one decision ends only its own guard immediately, before the future is polled.
+    let by_arrival = owner.snapshot();
+    let id_a1 = by_arrival[0].request_id.clone();
+    let id_a2 = by_arrival[1].request_id.clone();
+    let id_b = by_arrival[2].request_id.clone();
+
+    owner
+        .respond(&id_a1, true, None)
+        .expect("allow first scope-a request");
+    assert_eq!(tracker_a.pending_count(), 1);
+    assert!(tracker_a.is_pending());
+    assert_eq!(tracker_b.pending_count(), 1);
+
+    // Dropping an unresolved request future (cancellation) ends its guard immediately.
+    drop(second_a);
+    assert!(!tracker_a.is_pending());
+    assert_eq!(tracker_a.pending_count(), 0);
+    assert!(!owner.contains_request(&id_a2));
+    assert!(owner.contains_request(&id_b));
+
+    expect_decision(&mut first_a, &counting_waker().1, ApprovalDecision::Allow);
+
+    owner
+        .respond(&id_b, false, Some("Not for sibling".to_string()))
+        .expect("deny scope-b request");
+    assert!(!tracker_b.is_pending());
+    expect_decision(&mut first_b, &counting_waker().1, deny_with("Not for sibling"));
+}
+
+#[test]
+fn bg_wait_scoped_guards_end_immediately_on_every_removal_path() {
+    // 1. allow
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-allow"));
+        let request = only_request(&owner);
+        assert!(tracker.is_pending());
+        owner
+            .respond(&request.request_id, true, None)
+            .expect("allow");
+        assert!(!tracker.is_pending());
+        expect_decision(&mut pending, &counting_waker().1, ApprovalDecision::Allow);
+    }
+
+    // 2. delivery_failed (automatic unavailability via owner)
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-delivery"));
+        let request = only_request(&owner);
+        assert!(tracker.is_pending());
+        owner
+            .delivery_failed(&request.request_id)
+            .expect("delivery failed");
+        assert!(!tracker.is_pending());
+        expect_decision(
+            &mut pending,
+            &counting_waker().1,
+            unavailable(ApprovalUnavailable::DeliveryFailed),
+        );
+    }
+
+    // 3. unsubscribe
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-unsub"));
+        assert!(tracker.is_pending());
+        owner.unsubscribe();
+        assert!(!tracker.is_pending());
+        expect_decision(
+            &mut pending,
+            &counting_waker().1,
+            unavailable(ApprovalUnavailable::Unsubscribed),
+        );
+    }
+
+    // 4. owner drop (disconnect) with an already-polled, waker-registered future
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-drop-owner"));
+        let (wake_counter, waker) = counting_waker();
+        expect_pending(&mut pending, &waker);
+        drop(owner);
+        assert!(!tracker.is_pending());
+        assert!(wake_counter.count() >= 1);
+        expect_decision(
+            &mut pending,
+            &waker,
+            unavailable(ApprovalUnavailable::Disconnected),
+        );
+    }
+
+    // 5. close_session
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-close"));
+        assert!(tracker.is_pending());
+        broker.close_session(&SessionId::new("session-a"));
+        assert!(!tracker.is_pending());
+        expect_decision(
+            &mut pending,
+            &counting_waker().1,
+            unavailable(ApprovalUnavailable::SessionClosed),
+        );
+        drop(owner);
+    }
+
+    // 6. broker shutdown on drop while a request is still pending (future dropped afterwards)
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-shutdown"));
+        assert!(tracker.is_pending());
+        drop(broker);
+        assert!(!tracker.is_pending());
+        assert_eq!(tracker.pending_count(), 0);
+        expect_decision(
+            &mut pending,
+            &counting_waker().1,
+            unavailable(ApprovalUnavailable::Shutdown),
+        );
+        drop(owner);
+    }
+
+    // 7. dropping a future after it polled Pending retires pending state immediately
+    {
+        let broker = ApprovalBroker::new();
+        let owner = broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner");
+        let (scope, tracker) = tracker_scope();
+        let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "call-cancel"));
+        let (_wake_counter, waker) = counting_waker();
+        expect_pending(&mut pending, &waker);
+        assert!(tracker.is_pending());
+        drop(pending);
+        assert!(!tracker.is_pending());
+        assert_eq!(tracker.pending_count(), 0);
+        assert!(owner.snapshot().is_empty());
+    }
+}
+
+#[test]
+fn bg_wait_unscoped_immediate_refusal_and_bare_scope_requests_are_untracked() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-a"))
+        .expect("subscribe owner");
+    let (scope, tracker) = tracker_scope();
+
+    // Unscoped request and request_with_preview stay untracked even when the tracker exists elsewhere.
+    let unscoped = broker.request(
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "unscoped-1".to_string(),
+        DESCRIPTION,
+        operation(
+            ShellOperationKind::External,
+            "/bin/echo",
+            &["one"],
+            "/workspace",
+        ),
+    );
+    assert!(!tracker.is_pending());
+    let previewed = broker.request_with_preview(
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "unscoped-2".to_string(),
+        DESCRIPTION,
+        operation(
+            ShellOperationKind::External,
+            "/bin/echo",
+            &["two"],
+            "/workspace",
+        ),
+        FileApprovalPreview::Write {
+            content: "preview".to_string(),
+        },
+    );
+    assert!(!tracker.is_pending());
+    assert_eq!(owner.snapshot().len(), 2);
+    for request in owner.snapshot() {
+        owner
+            .respond(&request.request_id, true, None)
+            .expect("resolve unscoped");
+    }
+    assert_eq!(block_on(unscoped), ApprovalDecision::Allow);
+    assert_eq!(block_on(previewed), ApprovalDecision::Allow);
+    assert!(!tracker.is_pending());
+
+    // NoResponder immediate failure creates no pending guard or pause interval.
+    let no_responder = broker.request_scoped(
+        &scope,
+        SessionId::new("session-b"),
+        AgentId::new("session-b.agent-0"),
+        TurnId::new("turn-1"),
+        "no-responder".to_string(),
+        DESCRIPTION,
+        operation(
+            ShellOperationKind::External,
+            "/bin/echo",
+            &["hi"],
+            "/workspace",
+        ),
+    );
+    assert!(!tracker.is_pending());
+    assert_eq!(
+        block_on(no_responder),
+        unavailable(ApprovalUnavailable::NoResponder)
+    );
+    assert_eq!(tracker.paused_duration(), std::time::Duration::ZERO);
+
+    // Undeliverable request fails with DeliveryFailed before enqueue and stays untracked.
+    let undeliverable = broker.request_scoped(
+        &scope,
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "undeliverable".to_string(),
+        DESCRIPTION,
+        ApprovalOperation::McpTool {
+            server_id: String::new(),
+            tool_name: "search".to_string(),
+            reference: "mcp://tools/1".to_string(),
+            binding_version: 1,
+        },
+    );
+    assert!(!tracker.is_pending());
+    assert_eq!(
+        block_on(undeliverable),
+        unavailable(ApprovalUnavailable::DeliveryFailed)
+    );
+    assert_eq!(tracker.paused_duration(), std::time::Duration::ZERO);
+
+    // Scoped request on a scope with no tracker works normally without tracking anything.
+    let bare_scope = Scope::new_root(ConfigDocument::new());
+    let mut bare = Box::pin(broker.request_scoped(
+        &bare_scope,
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "bare-scope".to_string(),
+        DESCRIPTION,
+        operation(
+            ShellOperationKind::External,
+            "/bin/echo",
+            &["bare"],
+            "/workspace",
+        ),
+    ));
+    let request = only_request(&owner);
+    assert!(!tracker.is_pending());
+    owner
+        .respond(&request.request_id, true, None)
+        .expect("allow bare scope request");
+    expect_decision(&mut bare, &counting_waker().1, ApprovalDecision::Allow);
+}
+
+#[test]
+fn bg_wait_preview_scoped_request_tracks_and_keeps_preview_and_decision_binding() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-a"))
+        .expect("subscribe owner");
+    let (scope, tracker) = tracker_scope();
+    let preview = FileApprovalPreview::Write {
+        content: "scoped preview content".to_string(),
+    };
+    let operation = ApprovalOperation::File {
+        action: FileOperation::Write,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("note.txt"),
+        resolved_path: PathBuf::from("/workspace/note.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+    let mut pending = Box::pin(broker.request_with_preview_scoped(
+        &scope,
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "mcp-independent-public-id".to_string(),
+        "Write note.txt",
+        operation,
+        preview.clone(),
+    ));
+    let request = only_request(&owner);
+    assert_eq!(request.preview, Some(preview));
+    assert_eq!(request.call_id, "mcp-independent-public-id");
+    assert!(tracker.is_pending());
+    let preview_json = owner
+        .preview_json(&request.request_id)
+        .expect("owner can read preview json");
+    assert!(preview_json.contains("scoped preview content"));
+
+    owner
+        .respond(&request.request_id, false, Some("Use another file".to_string()))
+        .expect("deny scoped preview");
+    assert!(!tracker.is_pending());
+    assert_eq!(tracker.pending_count(), 0);
+    expect_decision(&mut pending, &counting_waker().1, deny_with("Use another file"));
+}
+
+struct SnapshotOnWake {
+    owner: Arc<ApprovalOwner>,
+    calls: AtomicUsize,
+}
+
+impl Wake for SnapshotOnWake {
+    fn wake(self: Arc<Self>) {
+        let _ = self.owner.snapshot();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.owner.snapshot();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn bg_wait_tracker_wakers_can_read_broker_without_deadlock() {
+    let broker = ApprovalBroker::new();
+    let owner = Arc::new(
+        broker
+            .subscribe_session(SessionId::new("session-a"))
+            .expect("subscribe owner"),
+    );
+    let (scope, tracker) = tracker_scope();
+    let reentrant = Arc::new(SnapshotOnWake {
+        owner: Arc::clone(&owner),
+        calls: AtomicUsize::new(0),
+    });
+    let thread_waker = Waker::from(Arc::clone(&reentrant));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut cx = Context::from_waker(&thread_waker);
+        assert!(tracker.poll_change(0, &mut cx).is_pending());
+        // Enqueue commits tracker pause inside broker lock but dispatches notifications after unlock.
+        let pending = broker.request_scoped(
+            &scope,
+            SessionId::new("session-a"),
+            AgentId::new("session-a.agent-0"),
+            TurnId::new("turn-1"),
+            "call-wake-1".to_string(),
+            DESCRIPTION,
+            operation(ShellOperationKind::External, "/bin/echo", &["a"], "/workspace"),
+        );
+        assert_eq!(owner.snapshot().len(), 1);
+        assert!(tracker.is_pending());
+
+        // Respond drops the pending guard (tracker end transition) outside broker lock.
+        let rev = tracker.revision();
+        assert!(tracker.poll_change(rev, &mut cx).is_pending());
+        let first_id = owner.snapshot()[0].request_id.clone();
+        owner
+            .respond(&first_id, true, None)
+            .expect("allow tracked request");
+        drop(pending);
+
+        // Bulk removal via close_session also drops guards outside broker lock.
+        let _second = broker.request_scoped(
+            &scope,
+            SessionId::new("session-a"),
+            AgentId::new("session-a.agent-0"),
+            TurnId::new("turn-1"),
+            "call-wake-2".to_string(),
+            DESCRIPTION,
+            operation(ShellOperationKind::External, "/bin/echo", &["b"], "/workspace"),
+        );
+        assert_eq!(owner.snapshot().len(), 1);
+        let rev = tracker.revision();
+        assert!(tracker.poll_change(rev, &mut cx).is_pending());
+        broker.close_session(&SessionId::new("session-a"));
+        assert!(!tracker.is_pending());
+
+        // Drop-based cancellation after re-subscribing owner still wakes outside broker lock.
+        let owner2 = broker
+            .subscribe_session(SessionId::new("session-b"))
+            .expect("resubscribe owner for session b");
+        let rev = tracker.revision();
+        assert!(tracker.poll_change(rev, &mut cx).is_pending());
+        let third = broker.request_scoped(
+            &scope,
+            SessionId::new("session-b"),
+            AgentId::new("session-b.agent-0"),
+            TurnId::new("turn-1"),
+            "call-wake-3".to_string(),
+            DESCRIPTION,
+            operation(ShellOperationKind::External, "/bin/echo", &["c"], "/workspace"),
+        );
+        drop(third);
+        drop(owner2);
+        tx.send(()).expect("send completion");
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("broker tracker transitions deadlocked on reentrant waker");
+    handle.join().expect("worker thread finished cleanly");
+    assert!(reentrant.calls.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn bg_wait_scoped_already_cancelled_scope_is_refused_without_enqueue() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-a"))
+        .expect("subscribe owner");
+    let (scope, tracker) = tracker_scope();
+    scope.cancel();
+
+    let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "pre-cancelled"));
+    assert!(poll_once(&mut pending, &counting_waker().1).is_pending());
+    assert!(owner.snapshot().is_empty());
+    assert!(!tracker.is_pending());
+    assert_eq!(tracker.pending_count(), 0);
+    assert_eq!(tracker.paused_duration(), std::time::Duration::ZERO);
+    drop(pending);
+
+    let mut preview_pending = Box::pin(broker.request_with_preview_scoped(
+        &scope,
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "pre-cancelled-preview".to_string(),
+        DESCRIPTION,
+        operation(ShellOperationKind::External, "/bin/echo", &["p"], "/workspace"),
+        FileApprovalPreview::Write {
+            content: "preview".to_string(),
+        },
+    ));
+    assert!(poll_once(&mut preview_pending, &counting_waker().1).is_pending());
+    assert!(owner.snapshot().is_empty());
+    assert!(!tracker.is_pending());
+
+    // Unscoped requests do not bind scope cancellation and remain untracked.
+    let unscoped = broker.request(
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-1"),
+        "unscoped-on-cancelled".to_string(),
+        DESCRIPTION,
+        operation(ShellOperationKind::External, "/bin/echo", &["u"], "/workspace"),
+    );
+    assert_eq!(owner.snapshot().len(), 1);
+    assert!(!tracker.is_pending());
+    let id = owner.snapshot()[0].request_id.clone();
+    owner.respond(&id, true, None).expect("allow unscoped");
+    assert_eq!(block_on(unscoped), ApprovalDecision::Allow);
+}
+
+#[test]
+fn bg_wait_scoped_cancellation_retires_when_polled_and_drop_cleanup_stays_idempotent() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-a"))
+        .expect("subscribe owner");
+    let (scope, tracker) = tracker_scope();
+    let (_sibling_scope, sibling_tracker) = tracker_scope();
+
+    let mut pending = Box::pin(scoped_enqueue(&broker, &scope, "cancel-me"));
+    let (wake_counter, waker) = counting_waker();
+    expect_pending(&mut pending, &waker);
+    assert!(tracker.is_pending());
+    assert_eq!(owner.snapshot().len(), 1);
+
+    scope.cancel();
+    assert!(wake_counter.count() >= 1, "scope token cancellation wakes waiter");
+    // Pending state is retired when the request future is polled, not by token cancellation alone.
+    assert_eq!(owner.snapshot().len(), 1);
+    assert!(tracker.is_pending());
+
+    // Cancellation remains distinct from a decision: poll retires pending state, stays Pending.
+    assert!(poll_once(&mut pending, &waker).is_pending());
+    assert!(owner.snapshot().is_empty());
+    assert!(!tracker.is_pending());
+    assert_eq!(tracker.pending_count(), 0);
+    assert!(!sibling_tracker.is_pending());
+
+    // Re-polling a retired future is safe and never resumes a completed cancellation future.
+    assert!(poll_once(&mut pending, &waker).is_pending());
+
+    let stale_id = "approval-0000000000000000".to_string();
+    assert!(owner.respond(&stale_id, true, None).is_err());
+    assert!(owner.snapshot().is_empty());
+
+    // Dropping after cancellation retirement performs the same idempotent cleanup once.
+    drop(pending);
+    assert!(!tracker.is_pending());
+    assert_eq!(tracker.pending_count(), 0);
+
+    // Cancel before first poll retires the already-enqueued request on first poll.
+    let (scope2, tracker2) = tracker_scope();
+    let mut pending2 = Box::pin(scoped_enqueue(&broker, &scope2, "cancel-before-first-poll"));
+    assert_eq!(owner.snapshot().len(), 1);
+    scope2.cancel();
+    assert!(poll_once(&mut pending2, &waker).is_pending());
+    assert!(owner.snapshot().is_empty());
+    assert!(!tracker2.is_pending());
+    drop(pending2);
+    assert!(!tracker2.is_pending());
 }
 

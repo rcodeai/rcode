@@ -742,7 +742,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .expect("acknowledgement row in the second provider request");
     assert!(request_ack
         .content
-        .contains("Background task `auto-job` started: auto background job"));
+        .contains("Background task `auto-job` moved to background after Auto timeout elapsed: auto background job"));
     assert!(!request_ack.content.contains(OUTPUT));
     assert_no_private_extras(request_ack);
 
@@ -1690,7 +1690,7 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     assert_eq!(ack.task_id, BgTaskId::new("wait-job"));
     assert_eq!(ack.description, "wait background job");
     assert_eq!(ack.origin.execution_id, ack_execution_id);
-    assert_eq!(ack_row.content, ack.tool_result().output);
+    assert_eq!(ack_row.content, ack.tool_result_for_reason(rcode_protocol::BgTaskTransferReason::ExplicitBackground).output);
     assert!(!ack_row.content.contains(OUTPUT));
 
     let wait_index = messages

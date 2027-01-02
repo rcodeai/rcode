@@ -3,9 +3,10 @@
 //! Spec: PROTO-API-02
 
 use crate::{
-    AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, DeferredToolSet,
-    ModelSpec, NativeToolSelections, PrivateResultAccess, ProjectedNativeToolSet, SessionDataCapability,
-    SessionMeta, ToolCacheEpoch, ToolHandoffReceipt, ToolOverlay, TurnState, WorkspacePolicy,
+    AgentContextState, AgentMailbox, ApprovalWaitTracker, ArtifactStore, BgTaskId, ChildDisplaySink,
+    DeferredToolSet, ModelSpec, NativeToolSelections, PrivateResultAccess, ProjectedNativeToolSet,
+    SessionDataCapability, SessionMeta, ToolApprovalBatchMonitor, ToolCacheEpoch, ToolHandoffReceipt,
+    ToolOverlay, TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -58,6 +59,14 @@ pub const TOOL_PROJECTED_NATIVE: StateKey<ProjectedNativeToolSet> =
 /// Lease-owned once-only tool handoff settlement receipt (`PROTO-API-04`).
 pub const TOOL_HANDOFF_RECEIPT: StateKey<ToolHandoffReceipt> =
     StateKey::new("tool.handoff_receipt");
+
+/// Per-invocation approval-wait clock, retained across background transfer (`PROTO-API-04`).
+pub const TOOL_APPROVAL_WAIT: StateKey<ApprovalWaitTracker> =
+    StateKey::new("tool.approval_wait");
+
+/// Per-batch active-foreground approval monitor (`PROTO-API-04`).
+pub const TOOL_APPROVAL_MONITOR: StateKey<ToolApprovalBatchMonitor> =
+    StateKey::new("tool.approval_monitor");
 /// Synchronous display-only capture for a child execution (child turn scope).
 pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> =
     StateKey::new("child.display_sink");

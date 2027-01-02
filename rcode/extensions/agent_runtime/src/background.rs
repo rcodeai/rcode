@@ -14,10 +14,10 @@ use crate::util::{lock_or_recover, now_ms};
 use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
-    capture_bgtask_display_id, keys, AgentContextState, AgentId, BgTaskAck, BgTaskAdmission,
-    BgTaskDelay, BgTaskDelivery, BgTaskId,
+    capture_bgtask_display_id, keys, AgentContextState, AgentId, ApprovalWaitTracker,
+    BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskDelivery, BgTaskId,
     BgTaskInvocation, BgTaskOrigin, BgTaskOwner, BgTaskPolicy, BgTaskReport, BgTaskSnapshot,
-    BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome,
+    BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskTransferReason, BgTaskWaitMode, BgTaskWaitOutcome,
     BgTaskWaitReceipt, BgTaskWaitRequest, BgTaskWork, DialogMessage,
     SessionLease, Tool, ToolCallRequest,
     ToolCallResult, ToolPresentation, ToolPresentationHandle, ToolPresentationOwner,
@@ -150,6 +150,8 @@ struct BookState {
     pending: HashMap<TaskKey, PendingEntry>,
     /// Typed acknowledgements registered synchronously by transfer, keyed by execution identity.
     acks: HashMap<String, BgTaskAck>,
+    /// Transient per-invocation transfer causes for paired ack rendering; never persisted.
+    ack_reasons: HashMap<String, BgTaskTransferReason>,
     /// Highest generated count observed or generated per agent context and tool name.
     counters: HashMap<(AgentId, String), u64>,
 }
@@ -183,6 +185,23 @@ impl TaskBook {
     /// Returns the typed acknowledgement synchronously registered by a successful transfer.
     pub(crate) fn ack(&self, execution_id: &str) -> Option<BgTaskAck> {
         lock_or_recover(&self.state).acks.get(execution_id).cloned()
+    }
+
+    /// Returns the transient transfer cause recorded for this invocation at transfer time.
+    pub(crate) fn ack_reason(&self, execution_id: &str) -> Option<BgTaskTransferReason> {
+        lock_or_recover(&self.state)
+            .ack_reasons
+            .get(execution_id)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_ack_with_reason(&self, ack: BgTaskAck, reason: BgTaskTransferReason) {
+        let mut state = lock_or_recover(&self.state);
+        state
+            .ack_reasons
+            .insert(ack.origin.execution_id.clone(), reason);
+        state.acks.insert(ack.origin.execution_id.clone(), ack);
     }
 
     /// Returns whether a management query already consumed this task's terminal result.
@@ -1460,6 +1479,8 @@ impl BgTaskOwner for BgSupervisor {
             origin: admission.origin.clone(),
         };
         ack.validate()?;
+        let transfer_reason = ApprovalWaitTracker::from_scope(&admission.scope)
+            .and_then(|tracker| tracker.transfer_reason());
         let key = (self.agent_id.clone(), admission.task_id.clone());
         let (pending, registry, ack) = {
             let mut state = lock_or_recover(&self.book.state);
@@ -1540,6 +1561,11 @@ impl BgTaskOwner for BgSupervisor {
             state
                 .acks
                 .insert(origin.execution_id.clone(), ack.clone());
+            if let Some(reason) = transfer_reason {
+                state
+                    .ack_reasons
+                    .insert(origin.execution_id.clone(), reason);
+            }
             (pending, claimed_registry, ack)
         };
         rcode_protocol::own_bgtask_wait_receipts(&admission.scope, &admission.origin.execution_id);
@@ -2286,6 +2312,47 @@ mod tests {
         assert_eq!(revoked.display_id, None);
         assert_eq!(revoked.provider_extra, None);
         assert!(revoked.result.is_some());
+    }
+
+    #[tokio::test]
+    async fn bg_wait_transfer_captures_tracker_reason_into_transient_ack_book() {
+        let env = test_env("bg-wait-transfer-reason").await;
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-reason", "call-reason", Some("job-reason"));
+        let execution_id = invocation
+            .origin()
+            .expect("origin")
+            .execution_id
+            .clone();
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let caller_scope = query_scope(&env);
+        let admission = owner
+            .admit(&caller_scope, &invocation)
+            .expect("admit background task");
+        let tracker = rcode_protocol::ApprovalWaitTracker::new();
+        admission
+            .scope
+            .set_local(&keys::TOOL_APPROVAL_WAIT, tracker.clone());
+        tracker.set_transfer_reason(BgTaskTransferReason::AutoApprovalPending);
+
+        let work = BgTaskWork::Future(Box::pin(std::future::pending::<ToolCallResult>()));
+        let ack = owner
+            .transfer(admission, invocation, work)
+            .expect("transfer background work");
+        assert_eq!(ack.origin.execution_id, execution_id);
+        assert_eq!(
+            env.handle.background.ack(&execution_id),
+            Some(ack)
+        );
+        assert_eq!(
+            env.handle.background.ack_reason(&execution_id),
+            Some(BgTaskTransferReason::AutoApprovalPending)
+        );
     }
 
     #[tokio::test]

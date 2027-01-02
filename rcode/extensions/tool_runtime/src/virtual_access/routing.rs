@@ -1062,7 +1062,8 @@ async fn approve_virtual(
             }
         }
     }
-    let pending = broker.request_with_preview(
+    let pending = broker.request_with_preview_scoped(
+        scope,
         origin.agent.session_id.clone(),
         origin.agent.agent_id.clone(),
         origin.turn.turn_id.clone(),
