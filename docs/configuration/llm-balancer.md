@@ -22,6 +22,7 @@ Configure physical providers separately in [LLM providers](/configuration/llm-pr
 members = ["region-*"]
 exclude = ["region-test"]
 strategy = "cache_aware"
+preference = ["remaining_ratio_desc", "in_flight_asc"]
 
 [llm_balancer.providers.pool.models.assistant]
 "region-east" = "model-east"
@@ -55,6 +56,21 @@ Missing, unsupported, expired, or failed observations do not imply exhaustion; m
 
 By default, `cache_aware` binds each independent agent cache segment (`agent_id` plus `segment_epoch`) to a sticky eligible member ranked by in-flight work plus reservations, active segments, and account-bucket penalties; new or forked child agents do not inherit parent bindings. Explicit `strategy = "least_sessions"` instead binds by session and group, shared with child conversations, and chooses a least-loaded member for new bindings. Direct physical selections bypass both strategies. Empty groups are unavailable.
 
+### Selection preference
+
+`preference` is an optional per-group array of one to five unique ranking keys: `remaining_ratio_desc`, `in_flight_asc`, `active_segments_asc`, `sessions_asc`, or `parent_account_last`. Empty arrays, duplicates, and unknown keys are rejected (`BAL-API-01`).
+
+When configured, `preference` applies only to new or reselected bindings, comparing eligible candidates lexicographically in array order before the strategy's original ranking and random tie-break. Sticky `cache_aware` bindings, `least_sessions` session preferences and shared reservations, native pins, and queued rebalance intents take precedence (`BAL-API-03`).
+
+- `remaining_ratio_desc`: fresh per-physical-member minimum remaining ratio, higher first; unknown ratios rank strictly after every known ratio (including `0.0`) and never share or sum across an account bucket.
+- `in_flight_asc` and `active_segments_asc`: account-bucket in-flight attempts plus outstanding reservations, or active segments, ascending.
+- `sessions_asc`: per-member distinct open session count, ascending.
+- `parent_account_last`: non-parent and neutral account buckets first, buckets sharing the parent's current account last.
+
+When `remaining_ratio_desc` is listed and a new or reselected ranking is reached, candidates with a live account identity that lack fresh known ratio evidence trigger one concurrent on-demand quota query wave with `refresh = true` before ranking. Candidates with a usable fresh ratio skip querying; identity-less candidates remain unknown. The wave awaits all queries concurrently outside the router lock without spawning background tasks.
+
+Individual query errors, stale, failed or unsupported reports, cancellation, and zero-TTL configurations follow the bounded rules: cancellation aborts without side effects, other misses rank unknown-last after the single wave with no retry loop. After the wave, eligibility, quota and cooldown exclusions, account buckets, and affinity are revalidated before reserving atomically (`BAL-API-03`).
+
 By default, HTTP 429 before progress triggers failover and a 60-second cooldown; network and timeout failover are opt-in. A valid longer `Retry-After` is honored by default. The request does not wait for cooldowns; exhaustion follows the ordered model fallback path. Cancellation is not failover.
 
 Failover never moves an active stream after visible answer or thinking output, reruns tools, or redirects a native continuation. The physical route stays pinned through the active suffix; if required availability is lost, the request fails instead. A later safe dispatch rebuilds from authoritative history without carrying foreign native state (`BAL-API-04`).
@@ -74,3 +90,5 @@ Results report disjoint `moved` (applied before the response), `pending` (queued
 All `[llm_balancer]` settings are hot-reloadable; none require a process restart. Committed reloads reconcile membership and retain valid assignments, while rejected reloads leave the previous group configuration active.
 
 Strategy changes reload warm: a currently reusable segment keeps its remembered eligible member affinity across a committed strategy change, while a new independent agent segment or advanced `segment_epoch` uses the current effective strategy immediately. Segment bindings are never converted to or from `provider_routes_v1` session preferences.
+
+`preference` changes are also hot-reloadable without restart: subsequent new or reselected bindings use the updated keys immediately, while reusable remembered `cache_aware` segment bindings keep their warm affinity. Omitting `preference` on reload leaves the strategy's original ranking unchanged.

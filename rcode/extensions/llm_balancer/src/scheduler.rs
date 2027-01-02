@@ -1,5 +1,6 @@
 //! Session-affine virtual provider routing.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -457,11 +458,248 @@ impl Balancer {
             notified.await;
         }
     }
+
+    fn plan_selection(
+        &self, state: &State, group: &Group, members: &[(String, Arc<dyn LlmProvider>)], request: &RouteRequest, segment_strategy: bool,
+        generation: u64, group_gen: u64, seg_id: &SegIdentity,
+        eligible: &[(String, String, Arc<dyn LlmProvider>)],
+    ) -> Plan {
+        let id = &request.logical.provider;
+        let logical_model = &request.logical.model;
+        if request.native_pinned {
+            let key_model = if request.preferences.iter().any(|pr| pr.group == *id && pr.model.as_deref() == Some(logical_model.as_str())) { Some(logical_model.clone()) } else { None };
+            return Plan { choice: PlanChoice::Ready(0), preference_model: key_model, segment_scoped: segment_strategy };
+        }
+        if segment_strategy {
+            let exception_key = SegBindingKey { seg: seg_id.clone(), model: Some(logical_model.clone()) };
+            let primary_key = SegBindingKey { seg: seg_id.clone(), model: None };
+            let has_exception = state.segments.contains_key(&exception_key);
+            let primary_binding = state.segments.get(&primary_key);
+            let binding_model = if has_exception { Some(logical_model.clone()) } else if let Some(primary) = primary_binding {
+                if config::model(group, logical_model, &primary.member).ok().flatten().is_some() { None } else { Some(logical_model.clone()) }
+            } else { None };
+            let binding_key = SegBindingKey { seg: seg_id.clone(), model: binding_model.clone() };
+            let intent_member = state.intents.get(&binding_key).filter(|intent| {
+                intent.incarnation == request.session_incarnation && intent.group_gen == group_gen && intent.generation == generation
+            }).map(|intent| intent.desired.clone());
+            let sticky = state.segments.get(&binding_key).map(|b| b.member.clone());
+            if let Some(pos) = intent_member.and_then(|m| eligible.iter().position(|(em, _, _)| em == &m)) {
+                return Plan { choice: PlanChoice::Ready(pos), preference_model: binding_model, segment_scoped: true };
+            }
+            if let Some(pos) = sticky.and_then(|m| eligible.iter().position(|(em, _, _)| em == &m)) {
+                return Plan { choice: PlanChoice::Ready(pos), preference_model: binding_model, segment_scoped: true };
+            }
+            return Plan { choice: PlanChoice::Rank, preference_model: binding_model, segment_scoped: true };
+        }
+        // Warm cross-strategy reusable native segment binding keeps the segment commit path.
+        let warm_segment: Option<(String, Option<String>)> = {
+            let exception_key = SegBindingKey { seg: seg_id.clone(), model: Some(logical_model.clone()) };
+            let primary_key = SegBindingKey { seg: seg_id.clone(), model: None };
+            let binding_model = if state.segments.contains_key(&exception_key) {
+                Some(logical_model.clone())
+            } else if let Some(primary) = state.segments.get(&primary_key) {
+                if config::model(group, logical_model, &primary.member).ok().flatten().is_some() { None } else { Some(logical_model.clone()) }
+            } else { Some(logical_model.clone()) };
+            let key = SegBindingKey { seg: seg_id.clone(), model: binding_model.clone() };
+            state.segments.get(&key).filter(|b| b.native_segment).map(|b| b.member.clone())
+                .filter(|m| eligible.iter().any(|(em, _, _)| em == m))
+                .map(|m| (m, binding_model))
+        };
+        if let Some((warm_member, binding_model)) = warm_segment {
+            let pos = eligible.iter().position(|(em, _, _)| em == &warm_member).expect("warm member is eligible");
+            return Plan { choice: PlanChoice::Ready(pos), preference_model: binding_model, segment_scoped: true };
+        }
+        // Explicit least_sessions: prefer existing session binding, share eligible same-key reservation, then least-loaded.
+        let primary = request.preferences.iter().find(|p| p.group == *id && p.model.is_none());
+        let primary_in_group = primary.is_some_and(|p| members.iter().any(|(m, _)| m == &p.member));
+        let exception = request.preferences.iter().find(|p| p.group == *id && p.model.as_deref() == Some(logical_model.as_str()));
+        let preferred = exception.or(primary);
+        let preference_index = preferred.and_then(|p| eligible.iter().position(|(m, _, _)| m == &p.member));
+        let preference_model = if exception.is_some() || primary_mapping_blocked_calc(primary_in_group, primary, group, logical_model) { Some(logical_model.clone()) } else { None };
+        let shared_index = state.reservations.iter()
+            .filter(|(_, r)| r.outstanding && !r.native_pinned && !r.segment_scoped && r.incarnation == request.session_incarnation && r.key.0 == request.session_id && r.key.1 == *id && r.key.2 == preference_model)
+            .filter(|(_, r)| eligible.iter().any(|(em, _, _)| em == &r.member))
+            .min_by_key(|(token, _)| *token)
+            .and_then(|(_, r)| eligible.iter().position(|(em, _, _)| em == &r.member));
+        match preference_index.or(shared_index) {
+            Some(index) => Plan { choice: PlanChoice::Ready(index), preference_model, segment_scoped: false },
+            None => Plan { choice: PlanChoice::Rank, preference_model, segment_scoped: false },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_with_plan(
+        &self, state: &mut State, group: &Group, request: &RouteRequest, seg_id: SegIdentity,
+        generation: u64, effective_window: Option<u64>, strategy: &str, preference: Option<&[String]>,
+        mut eligible: Vec<(String, String, Arc<dyn LlmProvider>)>,
+        buckets: &HashMap<String, Bucket>, ratios: &HashMap<String, Option<f64>>,
+        plan: Plan,
+    ) -> CoreResult<RouteSelection> {
+        let id = &request.logical.provider;
+        let logical_model = &request.logical.model;
+        let segment_scoped = plan.segment_scoped;
+        let preference_model = plan.preference_model;
+        let index = match plan.choice {
+            PlanChoice::Ready(index) => index,
+            PlanChoice::Rank => Self::rank_index(state, id, request, strategy == "cache_aware", preference, &eligible, buckets, ratios),
+        };
+        let (member, model, provider) = eligible.swap_remove(index);
+
+        if !request.native_pinned {
+            // BAL-API-03: advancing segment_epoch retires prior epoch bindings and intents only.
+            let epoch_scope = (request.session_id.clone(), request.agent_id.clone(), id.clone(), request.session_incarnation);
+            let current = state.current_epoch.get(&epoch_scope).copied().unwrap_or(0);
+            if state.current_epoch.get(&epoch_scope).is_none() || request.segment_epoch >= current {
+                state.current_epoch.insert(epoch_scope.clone(), request.segment_epoch);
+                state.segments.retain(|k, _| !(k.seg.session == request.session_id && k.seg.agent == request.agent_id && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch < request.segment_epoch));
+                state.intents.retain(|k, _| !(k.seg.session == request.session_id && k.seg.agent == request.agent_id && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch < request.segment_epoch));
+                state.seg_tokens.retain(|_, seg| !(seg.session == request.session_id && seg.agent == request.agent_id && seg.group == *id && seg.incarnation == request.session_incarnation && seg.epoch < request.segment_epoch));
+                state.seg_retained.retain(|seg, _| !(seg.session == request.session_id && seg.agent == request.agent_id && seg.group == *id && seg.incarnation == request.session_incarnation && seg.epoch < request.segment_epoch));
+            }
+            state.pinned_segments.remove(&seg_id);
+        } else {
+            state.pinned_segments.insert(seg_id.clone());
+        }
+
+        let preference = RoutePreference { group: id.clone(), model: preference_model.clone(), member: member.clone() };
+        let key = (request.session_id.clone(), id.clone(), preference_model.clone());
+        state.next = state.next.checked_add(1).ok_or_else(unavailable)?;
+        let token = state.next;
+        state.reservations.insert(token, Reservation {
+            key, member: member.clone(), logical_model: logical_model.clone(), incarnation: request.session_incarnation,
+            outstanding: true, native_pinned: request.native_pinned, segment_scoped,
+            seg_id: Some(seg_id), binding_model: preference_model,
+        });
+        Ok(RouteSelection {
+            physical_provider: member.clone(), physical_model: model, thinking_level: request.logical.thinking_level.clone(), effective_window,
+            outcome: RouteOutcome { group_id: id.clone(), member_id: member, model: logical_model.clone(), generation, activation_identity: activation(&provider), account_identity: provider.usage_identity(), revision: generation },
+            retry_policy: retry(group), cooldown_secs: group.failover.cooldown_secs, respect_retry_after: group.failover.respect_retry_after,
+            preference, reservation: token, segment_scoped,
+        })
+    }
+
+    fn rank_index(
+        state: &State, id: &str, request: &RouteRequest, segment_strategy: bool, preference: Option<&[String]>,
+        eligible: &[(String, String, Arc<dyn LlmProvider>)], buckets: &HashMap<String, Bucket>, ratios: &HashMap<String, Option<f64>>,
+    ) -> usize {
+        let bucket_for = |member: &str| buckets.get(member).cloned().unwrap_or_else(|| Bucket::Member(member.to_owned()));
+        let mut t1: HashMap<Bucket, usize> = HashMap::new();
+        for (m, count) in &state.attempt_load { *t1.entry(bucket_for(m)).or_default() += *count; }
+        for r in state.reservations.values().filter(|r| r.outstanding) { *t1.entry(bucket_for(&r.member)).or_default() += 1; }
+        let mut t2: HashMap<Bucket, usize> = HashMap::new();
+        for (seg, (m, _)) in &state.active_segments { let _ = seg; *t2.entry(bucket_for(m)).or_default() += 1; }
+        let parent_bucket: Option<Bucket> = request.parent_agent_id.as_ref().and_then(|pa| {
+            state.segments.iter()
+                .filter(|(k, _)| k.seg.session == request.session_id && &k.seg.agent == pa && k.seg.group == id && k.seg.incarnation == request.session_incarnation && k.seg.epoch == state.current_epoch.get(&(request.session_id.clone(), pa.clone(), id.to_owned(), request.session_incarnation)).copied().unwrap_or(k.seg.epoch))
+                .max_by_key(|(k, _)| usize::from(k.model.is_none()))
+                .map(|(_, b)| bucket_for(&b.member))
+        });
+        let random = std::collections::hash_map::RandomState::new();
+        let seed = state.next;
+        let bucket_terms: Vec<(usize, usize, usize)> = eligible.iter().map(|(m, _, _)| {
+            let b = bucket_for(m);
+            (t1.get(&b).copied().unwrap_or(0), t2.get(&b).copied().unwrap_or(0), parent_bucket.as_ref().map_or(0, |pb| usize::from(*pb == b)))
+        }).collect();
+        if let Some(keys) = preference.filter(|keys| !keys.is_empty()) {
+            let loads: Vec<usize> = eligible.iter().map(|(m, _, _)| load(state, id, m)).collect();
+            let ratios: Vec<Option<f64>> = eligible.iter().map(|(m, _, _)| ratios.get(m).copied().flatten()).collect();
+            let mut rand = Vec::with_capacity(eligible.len());
+            for (index, (m, _, _)) in eligible.iter().enumerate() {
+                let mut hasher = random.build_hasher();
+                (seed, m, index).hash(&mut hasher);
+                rand.push(hasher.finish());
+            }
+            let mut best = 0usize;
+            for candidate in 1..eligible.len() {
+                let mut ord = Ordering::Equal;
+                for key in keys {
+                    ord = match key.as_str() {
+                        "remaining_ratio_desc" => match (ratios[candidate], ratios[best]) {
+                            (Some(c), Some(b)) => b.partial_cmp(&c).unwrap_or(Ordering::Equal),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => Ordering::Equal,
+                        },
+                        "in_flight_asc" => bucket_terms[candidate].0.cmp(&bucket_terms[best].0),
+                        "active_segments_asc" => bucket_terms[candidate].1.cmp(&bucket_terms[best].1),
+                        "sessions_asc" => loads[candidate].cmp(&loads[best]),
+                        "parent_account_last" => bucket_terms[candidate].2.cmp(&bucket_terms[best].2),
+                        _ => Ordering::Equal,
+                    };
+                    if ord != Ordering::Equal { break; }
+                }
+                if ord == Ordering::Equal {
+                    ord = if segment_strategy {
+                        let a = (bucket_terms[candidate].0, bucket_terms[candidate].1, bucket_terms[candidate].2, rand[candidate]);
+                        let b = (bucket_terms[best].0, bucket_terms[best].1, bucket_terms[best].2, rand[best]);
+                        a.cmp(&b)
+                    } else {
+                        (loads[candidate], rand[candidate]).cmp(&(loads[best], rand[best]))
+                    };
+                }
+                if ord.is_lt() { best = candidate; }
+            }
+            best
+        } else if segment_strategy {
+            let mut best: Option<((usize, usize, usize, u64), usize)> = None;
+            for (index, (m, _, _)) in eligible.iter().enumerate() {
+                let (a1, a2, a3) = bucket_terms[index];
+                let mut hasher = random.build_hasher();
+                (seed, m, index).hash(&mut hasher);
+                let tuple = (a1, a2, a3, hasher.finish());
+                if best.as_ref().map_or(true, |(old, _)| tuple < *old) { best = Some((tuple, index)); }
+            }
+            best.map(|(_, i)| i).unwrap_or(0)
+        } else {
+            let minimum = eligible.iter().map(|(m, _, _)| load(state, id, m)).min().unwrap();
+            let tied: Vec<_> = eligible.iter().enumerate().filter(|(_, (m, _, _))| load(state, id, m) == minimum).map(|(i, _)| i).collect();
+            let mut hash = random.build_hasher(); request.session_id.hash(&mut hash); state.next.hash(&mut hash);
+            tied[(hash.finish() as usize) % tied.len()]
+        }
+    }
+}
+
+enum PlanChoice { Ready(usize), Rank }
+struct Plan { choice: PlanChoice, preference_model: Option<String>, segment_scoped: bool }
+
+// BAL-API-03: poll all member queries concurrently in this task with zero spawned tasks.
+async fn query_wave<'a>(service: Arc<dyn rcode_protocol::ProviderUsageService>, scope: &'a Scope, members: Vec<String>) -> CoreResult<()> {
+    if scope.cancellation().is_cancelled() { return Err(CoreError::Cancelled); }
+    let mut futures: Vec<_> = members.iter().map(|member| service.query(scope, Some(member.as_str()), true)).collect();
+    let mut pending = vec![true; futures.len()];
+    let mut remaining = futures.len();
+    std::future::poll_fn(move |cx| {
+        if scope.cancellation().is_cancelled() { return std::task::Poll::Ready(Err(CoreError::Cancelled)); }
+        for (i, future) in futures.iter_mut().enumerate() {
+            if !pending[i] { continue; }
+            match future.as_mut().poll(cx) {
+                std::task::Poll::Ready(Ok(_)) => { pending[i] = false; remaining -= 1; }
+                std::task::Poll::Ready(Err(err)) => {
+                    if matches!(err, CoreError::Cancelled) || scope.cancellation().is_cancelled() {
+                        return std::task::Poll::Ready(Err(CoreError::Cancelled));
+                    }
+                    pending[i] = false;
+                    remaining -= 1;
+                }
+                std::task::Poll::Pending => {}
+            }
+        }
+        if remaining == 0 {
+            if scope.cancellation().is_cancelled() { std::task::Poll::Ready(Err(CoreError::Cancelled)) } else { std::task::Poll::Ready(Ok(())) }
+        } else {
+            std::task::Poll::Pending
+        }
+    }).await
 }
 
 #[async_trait::async_trait]
 impl ProviderRouter for Balancer {
-    async fn resolve(&self, _scope: &Scope, request: &RouteRequest) -> CoreResult<RouteSelection> {
+    async fn resolve(&self, scope: &Scope, request: &RouteRequest) -> CoreResult<RouteSelection> {
+        enum FirstPass {
+            Done(CoreResult<RouteSelection>),
+            Wave { group_gen: u64, members: Vec<String> },
+        }
+
         let groups = self.group_configs();
         let Some(group) = groups.get(&request.logical.provider) else {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -472,6 +710,8 @@ impl ProviderRouter for Balancer {
         let logical_model = &request.logical.model;
         let strategy = group.strategy.as_str();
         let segment_strategy = strategy == "cache_aware";
+        let preference: Option<Vec<String>> = group.preference.clone();
+        let ratio_pref = preference.as_deref().is_some_and(|keys| keys.iter().any(|k| k == "remaining_ratio_desc"));
         let registry = self.registry.upgrade().ok_or_else(unavailable)?;
         let members = self.members(group);
         let generation = registry.generation();
@@ -490,160 +730,104 @@ impl ProviderRouter for Balancer {
                 None => Bucket::Member(member.clone()),
             });
         }
-        let bucket_for = |member: &str| buckets.get(member).cloned().unwrap_or_else(|| Bucket::Member(member.to_owned()));
 
         let mut candidates = Vec::new();
+        let mut ratios: HashMap<String, Option<f64>> = HashMap::new();
         for (member, provider) in &members {
             if !request.physical_candidates.contains(member) || request.excluded_members.contains(member) { continue; }
             let Some(model) = config::model(group, logical_model, member)? else { continue; };
-            if self.quota(group, provider, model).0 { continue; }
+            let (excluded, ratio) = self.quota(group, provider, model);
+            if excluded { continue; }
+            let known = if provider.usage_identity().is_some() { ratio.filter(|r| r.is_finite()) } else { None };
+            ratios.insert(member.clone(), known);
             candidates.push((member.clone(), model.to_owned(), provider.clone()));
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.sealed { return Err(unavailable()); }
-        Self::sync_groups(&mut state, &groups);
-        Self::sync_incarnation(&mut state, &request.session_id, request.session_incarnation);
-        let group_gen = state.group_epochs.get(id).copied().ok_or_else(unavailable)?;
-        let epoch_scope = (request.session_id.clone(), request.agent_id.clone(), id.clone(), request.session_incarnation);
-        let seg_id = SegIdentity { session: request.session_id.clone(), incarnation: request.session_incarnation, agent: request.agent_id.clone(), group: id.clone(), epoch: request.segment_epoch, group_gen };
 
-        if !request.native_pinned {
-            // BAL-API-03: advancing segment_epoch retires prior epoch bindings and intents only.
-            let current = state.current_epoch.get(&epoch_scope).copied().unwrap_or(0);
-            if state.current_epoch.get(&epoch_scope).is_none() || request.segment_epoch >= current {
-                state.current_epoch.insert(epoch_scope.clone(), request.segment_epoch);
-                state.segments.retain(|k, _| !(k.seg.session == request.session_id && k.seg.agent == request.agent_id && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch < request.segment_epoch));
-                state.intents.retain(|k, _| !(k.seg.session == request.session_id && k.seg.agent == request.agent_id && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch < request.segment_epoch));
-                state.seg_tokens.retain(|_, seg| !(seg.session == request.session_id && seg.agent == request.agent_id && seg.group == *id && seg.incarnation == request.session_incarnation && seg.epoch < request.segment_epoch));
-                state.seg_retained.retain(|seg, _| !(seg.session == request.session_id && seg.agent == request.agent_id && seg.group == *id && seg.incarnation == request.session_incarnation && seg.epoch < request.segment_epoch));
+        let first = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.sealed {
+                FirstPass::Done(Err(unavailable()))
+            } else {
+                Self::sync_groups(&mut state, &groups);
+                Self::sync_incarnation(&mut state, &request.session_id, request.session_incarnation);
+                match state.group_epochs.get(id).copied() {
+                    None => FirstPass::Done(Err(unavailable())),
+                    Some(group_gen) => {
+                        let seg_id = SegIdentity { session: request.session_id.clone(), incarnation: request.session_incarnation, agent: request.agent_id.clone(), group: id.clone(), epoch: request.segment_epoch, group_gen };
+                        state.cooldowns.retain(|c| c.until > now_ms());
+                        let eligible: Vec<_> = candidates.into_iter().filter(|(_, _, provider)| Self::cooling(&state, id, Some(logical_model), provider).is_none()).collect();
+                        if eligible.is_empty() {
+                            FirstPass::Done(Err(unavailable()))
+                        } else {
+                            let plan = self.plan_selection(&state, group, &members, request, segment_strategy, generation, group_gen, &seg_id, &eligible);
+                            let missing: Vec<String> = if ratio_pref && matches!(plan.choice, PlanChoice::Rank) {
+                                eligible.iter()
+                                    .filter(|(m, _, p)| p.usage_identity().is_some() && ratios.get(m).copied().flatten().is_none())
+                                    .map(|(m, _, _)| m.clone())
+                                    .collect()
+                            } else { Vec::new() };
+                            if !missing.is_empty() && registry.usage().is_some() {
+                                // Release the router lock before the query wave's first `.await`.
+                                FirstPass::Wave { group_gen, members: missing }
+                            } else {
+                                FirstPass::Done(self.reserve_with_plan(&mut state, group, request, seg_id, generation, effective_window, strategy, preference.as_deref(), eligible, &buckets, &ratios, plan))
+                            }
+                        }
+                    }
+                }
             }
-            state.pinned_segments.remove(&seg_id);
-        } else {
-            state.pinned_segments.insert(seg_id.clone());
+        }; // state guard dropped here, before any query `.await`.
+
+        let (group_gen, query_members) = match first {
+            FirstPass::Done(result) => return result,
+            FirstPass::Wave { group_gen, members } => (group_gen, members),
+        };
+        if scope.cancellation().is_cancelled() { return Err(CoreError::Cancelled); }
+        let service = registry.usage().ok_or_else(unavailable)?;
+        query_wave(service, scope, query_members).await?;
+        if scope.cancellation().is_cancelled() { return Err(CoreError::Cancelled); }
+
+        // BAL-API-03 post-await revalidation: synchronous config/registry/quota sampling BEFORE taking state.
+        let groups_after = self.group_configs();
+        let group_after = groups_after.get(id);
+        let members_after = group_after.map(|g| self.members(g)).unwrap_or_default();
+        let generation_after = registry.generation();
+        let mut buckets_after: HashMap<String, Bucket> = HashMap::new();
+        for (member, provider) in &members_after {
+            buckets_after.insert(member.clone(), match provider.usage_identity() {
+                Some(identity) => Bucket::Account(identity),
+                None => Bucket::Member(member.clone()),
+            });
+        }
+        let mut prepared: Vec<(String, String, Arc<dyn LlmProvider>, bool)> = Vec::new();
+        let mut ratios_after: HashMap<String, Option<f64>> = HashMap::new();
+        if let Some(group_after) = group_after {
+            for (member, provider) in &members_after {
+                if !request.physical_candidates.contains(member) || request.excluded_members.contains(member) { continue; }
+                let Some(model) = config::model(group_after, logical_model, member)? else { continue; };
+                let (excluded, ratio) = self.quota(group_after, provider, model);
+                let known = if provider.usage_identity().is_some() { ratio.filter(|r| r.is_finite()) } else { None };
+                ratios_after.insert(member.clone(), known);
+                prepared.push((member.clone(), model.to_owned(), provider.clone(), excluded));
+            }
         }
 
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.sealed { return Err(unavailable()); }
+        Self::sync_groups(&mut state, &groups_after);
+        if group_after.is_none() || state.group_epochs.get(id).copied() != Some(group_gen) { return Err(unavailable()); }
+        Self::sync_incarnation(&mut state, &request.session_id, request.session_incarnation);
+        if state.incarnations.get(&request.session_id).copied() != Some(request.session_incarnation) { return Err(unavailable()); }
         state.cooldowns.retain(|c| c.until > now_ms());
-        let mut eligible: Vec<_> = candidates.into_iter().filter(|(_, _, provider)| Self::cooling(&state, id, Some(logical_model), provider).is_none()).collect();
+        let group_after = group_after.expect("checked group_after presence");
+        let eligible: Vec<_> = prepared.into_iter()
+            .filter(|(_, _, provider, excluded)| !excluded && Self::cooling(&state, id, Some(logical_model), provider).is_none())
+            .map(|(m, model, p, _)| (m, model, p))
+            .collect();
         if eligible.is_empty() { return Err(unavailable()); }
-
-        // BAL-API-01: a reusable remembered segment stays on the segment commit path across warm strategy changes.
-        let warm_segment: Option<(String, Option<String>)> = if !segment_strategy && !request.native_pinned {
-            let exception_key = SegBindingKey { seg: seg_id.clone(), model: Some(logical_model.clone()) };
-            let primary_key = SegBindingKey { seg: seg_id.clone(), model: None };
-            let binding_model = if state.segments.contains_key(&exception_key) {
-                Some(logical_model.clone())
-            } else if let Some(primary) = state.segments.get(&primary_key) {
-                if config::model(group, logical_model, &primary.member)?.is_some() { None } else { Some(logical_model.clone()) }
-            } else { Some(logical_model.clone()) };
-            let key = SegBindingKey { seg: seg_id.clone(), model: binding_model.clone() };
-            state.segments.get(&key).filter(|b| b.native_segment).map(|b| b.member.clone())
-                .filter(|m| eligible.iter().any(|(em, _, _)| em == m))
-                .map(|m| (m, binding_model))
-        } else { None };
-        let segment_scoped = segment_strategy || warm_segment.is_some();
-
-        let (member, model, provider, preference_model) = if request.native_pinned {
-            // PROTO-API-05: native pins choose only from narrowed physical_candidates with zero affinity/intent writes.
-            let (m, model, p) = eligible.remove(0);
-            let key_model = if request.preferences.iter().any(|pr| pr.group == *id && pr.model.as_deref() == Some(logical_model.as_str())) { Some(logical_model.clone()) } else { None };
-            (m, model, p, key_model)
-        } else if segment_strategy {
-            let exception_key = SegBindingKey { seg: seg_id.clone(), model: Some(logical_model.clone()) };
-            let primary_key = SegBindingKey { seg: seg_id.clone(), model: None };
-            let has_exception = state.segments.contains_key(&exception_key);
-            let primary_binding = state.segments.get(&primary_key);
-            let binding_model = if has_exception { Some(logical_model.clone()) } else if let Some(primary) = primary_binding {
-                if config::model(group, logical_model, &primary.member)?.is_some() { None } else { Some(logical_model.clone()) }
-            } else { None };
-            let binding_key = SegBindingKey { seg: seg_id.clone(), model: binding_model.clone() };
-
-            // Pending manual intent may provisionally guide selection, never mutating binding or intent.
-            let intent_member = state.intents.get(&binding_key).filter(|intent| {
-                intent.incarnation == request.session_incarnation && intent.group_gen == group_gen && intent.generation == generation
-            }).map(|intent| intent.desired.clone());
-            let sticky = state.segments.get(&binding_key).map(|b| b.member.clone()).filter(|m| eligible.iter().any(|(em, _, _)| em == m));
-
-            let chosen = if let Some(desired) = intent_member.filter(|m| eligible.iter().any(|(em, _, _)| em == m)) {
-                Some(desired)
-            } else if let Some(sticky) = sticky {
-                Some(sticky)
-            } else {
-                None
-            };
-            if let Some(member) = chosen {
-                let (m, model, p) = eligible.into_iter().find(|(em, _, _)| em == &member).expect("chosen member is eligible");
-                (m, model, p, binding_model)
-            } else {
-                // BAL-API-03: rank by (in_flight + reservations, active segments, parent penalty, random) per account bucket.
-                let mut t1: HashMap<Bucket, usize> = HashMap::new();
-                for (m, count) in &state.attempt_load { *t1.entry(bucket_for(m)).or_default() += *count; }
-                for r in state.reservations.values().filter(|r| r.outstanding) { *t1.entry(bucket_for(&r.member)).or_default() += 1; }
-                let mut t2: HashMap<Bucket, usize> = HashMap::new();
-                for (seg, (m, _)) in &state.active_segments { let _ = seg; *t2.entry(bucket_for(m)).or_default() += 1; }
-                let parent_bucket: Option<Bucket> = request.parent_agent_id.as_ref().and_then(|pa| {
-                    state.segments.iter()
-                        .filter(|(k, _)| k.seg.session == request.session_id && &k.seg.agent == pa && k.seg.group == *id && k.seg.incarnation == request.session_incarnation && k.seg.epoch == state.current_epoch.get(&(request.session_id.clone(), pa.clone(), id.clone(), request.session_incarnation)).copied().unwrap_or(k.seg.epoch))
-                        .max_by_key(|(k, _)| usize::from(k.model.is_none()))
-                        .map(|(_, b)| bucket_for(&b.member))
-                });
-                let random = std::collections::hash_map::RandomState::new();
-                let seed = state.next;
-                let mut best: Option<((usize, usize, usize, u64), usize)> = None;
-                for (index, (m, _, _)) in eligible.iter().enumerate() {
-                    let b = bucket_for(m);
-                    let a1 = t1.get(&b).copied().unwrap_or(0);
-                    let a2 = t2.get(&b).copied().unwrap_or(0);
-                    let a3 = parent_bucket.as_ref().map_or(0, |pb| usize::from(*pb == b));
-                    let mut hasher = random.build_hasher();
-                    (seed, m, index).hash(&mut hasher);
-                    let tuple = (a1, a2, a3, hasher.finish());
-                    if best.as_ref().map_or(true, |(old, _)| tuple < *old) { best = Some((tuple, index)); }
-                }
-                let index = best.map(|(_, i)| i).unwrap_or(0);
-                let (m, model, p) = eligible.swap_remove(index);
-                (m, model, p, binding_model)
-            }
-        } else if let Some((warm_member, binding_model)) = warm_segment {
-            // BAL-API-01 / BAL-API-05: segment commit path only, never SessionLease/session preference writes.
-            let (m, model, p) = eligible.into_iter().find(|(em, _, _)| em == &warm_member).expect("warm member is eligible");
-            (m, model, p, binding_model)
-        } else {
-            // Explicit least_sessions: prefer existing session binding, share eligible same-key reservation, then least-loaded.
-            let primary = request.preferences.iter().find(|p| p.group == *id && p.model.is_none());
-            let primary_in_group = primary.is_some_and(|p| members.iter().any(|(m, _)| m == &p.member));
-            let exception = request.preferences.iter().find(|p| p.group == *id && p.model.as_deref() == Some(logical_model.as_str()));
-            let preferred = exception.or(primary);
-            let preference_index = preferred.and_then(|p| eligible.iter().position(|(m, _, _)| m == &p.member));
-            let preference_model = if exception.is_some() || primary_mapping_blocked_calc(primary_in_group, primary, group, logical_model) { Some(logical_model.clone()) } else { None };
-            let shared_index = state.reservations.iter()
-                .filter(|(_, r)| r.outstanding && !r.native_pinned && !r.segment_scoped && r.key.0 == request.session_id && r.key.1 == *id && r.key.2 == preference_model)
-                .filter(|(_, r)| eligible.iter().any(|(em, _, _)| em == &r.member))
-                .min_by_key(|(token, _)| *token)
-                .and_then(|(_, r)| eligible.iter().position(|(em, _, _)| em == &r.member));
-            let index = preference_index.or(shared_index).unwrap_or_else(|| {
-                let minimum = eligible.iter().map(|(m, _, _)| load(&state, id, m)).min().unwrap();
-                let tied: Vec<_> = eligible.iter().enumerate().filter(|(_, (m, _, _))| load(&state, id, m) == minimum).map(|(i, _)| i).collect();
-                let random = std::collections::hash_map::RandomState::new(); let mut hash = random.build_hasher(); request.session_id.hash(&mut hash); state.next.hash(&mut hash); tied[(hash.finish() as usize) % tied.len()]
-            });
-            let (m, model, p) = eligible.swap_remove(index);
-            (m, model, p, preference_model)
-        };
-
-        let preference = RoutePreference { group: id.clone(), model: preference_model.clone(), member: member.clone() };
-        let key = (request.session_id.clone(), id.clone(), preference_model.clone());
-        state.next = state.next.checked_add(1).ok_or_else(unavailable)?;
-        let token = state.next;
-        state.reservations.insert(token, Reservation {
-            key, member: member.clone(), logical_model: logical_model.clone(), incarnation: request.session_incarnation,
-            outstanding: true, native_pinned: request.native_pinned, segment_scoped,
-            seg_id: Some(seg_id), binding_model: preference_model,
-        });
-        Ok(RouteSelection {
-            physical_provider: member.clone(), physical_model: model, thinking_level: request.logical.thinking_level.clone(), effective_window,
-            outcome: RouteOutcome { group_id: id.clone(), member_id: member, model: logical_model.clone(), generation, activation_identity: activation(&provider), account_identity: provider.usage_identity(), revision: generation },
-            retry_policy: retry(group), cooldown_secs: group.failover.cooldown_secs, respect_retry_after: group.failover.respect_retry_after,
-            preference, reservation: token, segment_scoped,
-        })
+        let seg_id = SegIdentity { session: request.session_id.clone(), incarnation: request.session_incarnation, agent: request.agent_id.clone(), group: id.clone(), epoch: request.segment_epoch, group_gen };
+        let plan = self.plan_selection(&state, group_after, &members_after, request, segment_strategy, generation_after, group_gen, &seg_id, &eligible);
+        self.reserve_with_plan(&mut state, group_after, request, seg_id, generation_after, effective_window, strategy, preference.as_deref(), eligible, &buckets_after, &ratios_after, plan)
     }
 
     fn feedback(&self, selection: &RouteSelection, failure: &ProviderFailure, dispatch_identity: Option<&str>) -> RouteFeedback {

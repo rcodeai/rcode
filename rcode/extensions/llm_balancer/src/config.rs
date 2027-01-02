@@ -23,6 +23,9 @@ pub(crate) struct Group {
     /// Member selection strategy: `"cache_aware"` (default) or `"least_sessions"`.
     #[serde(default = "strategy")]
     pub strategy: String,
+    /// Ordered ranking keys compared on new or reselected bindings before strategy ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preference: Option<Vec<String>>,
     /// Per-alias model mapping rules from member pattern to upstream model ID.
     #[serde(default)]
     pub models: BTreeMap<String, BTreeMap<String, String>>,
@@ -33,6 +36,9 @@ pub(crate) struct Group {
     #[serde(default)]
     pub failover: Failover,
 }
+pub(crate) const PREFERENCE_KEYS: &[&str] = &[
+    "remaining_ratio_desc", "in_flight_asc", "active_segments_asc", "sessions_asc", "parent_account_last",
+];
 fn strategy() -> String { "cache_aware".into() }
 fn statuses() -> Vec<u16> { vec![429] }
 fn cooldown() -> u64 { 60 }
@@ -92,6 +98,11 @@ pub(crate) fn parse_section(section: Option<&serde_json::Value>) -> CoreResult<C
     };
     for (id, group) in &config.providers {
         if !valid(id) || id.chars().any(|c| c == '*' || c == '?') || group.members.is_empty() || !matches!(group.strategy.as_str(), "cache_aware" | "least_sessions") || group.context_window == Some(0) || group.members.iter().chain(&group.exclude).any(|p| !valid(p)) || group.failover.http_status.iter().any(|s| !(400..=599).contains(s)) { return Err(invalid()); }
+        if let Some(preference) = &group.preference {
+            let unique: std::collections::BTreeSet<&str> = preference.iter().map(String::as_str).collect();
+            if preference.is_empty() || preference.len() > PREFERENCE_KEYS.len() || unique.len() != preference.len()
+                || preference.iter().any(|k| !PREFERENCE_KEYS.contains(&k.as_str())) { return Err(invalid()); }
+        }
         for (alias, mappings) in &group.models {
             if !valid(alias) || mappings.is_empty() || mappings.iter().any(|(p,m)| !valid(p) || !valid(m)) { return Err(invalid()); }
         }
@@ -168,7 +179,7 @@ mod tests {
     }
     #[test]
     fn alias_ranking_and_conflict() {
-        let mut group = Group { members: vec!["*".into()], exclude: vec![], strategy: strategy(), models: BTreeMap::new(), context_window: None, failover: Failover::default() };
+        let mut group = Group { members: vec!["*".into()], exclude: vec![], strategy: strategy(), preference: None, models: BTreeMap::new(), context_window: None, failover: Failover::default() };
         group.models.insert("logical".into(), BTreeMap::from([("a*".into(), "one".into()), ("*a".into(), "two".into())]));
         assert!(model(&group, "logical", "aa").is_err());
         group.models.get_mut("logical").unwrap().insert("aa".into(), "exact".into());
@@ -198,5 +209,29 @@ mod tests {
         assert_eq!(parsed_k.providers["g"].context_window, Some(128_000));
         let parsed_m = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": "1.5M"}}}))).unwrap();
         assert_eq!(parsed_m.providers["g"].context_window, Some(1_500_000));
+    }
+
+    // Spec: BAL-API-01, BAL-ACC-08
+    #[test]
+    fn bal_pref_defaults_and_valid_keys() {
+        let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"]}}}))).unwrap();
+        assert_eq!(parsed.providers["g"].preference, None);
+        for key in PREFERENCE_KEYS {
+            let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "preference": [key]}}}))).unwrap();
+            assert_eq!(parsed.providers["g"].preference.as_deref(), Some(&[key.to_string()][..]));
+        }
+        let all = serde_json::json!(PREFERENCE_KEYS);
+        let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "preference": all}}}))).unwrap();
+        assert_eq!(parsed.providers["g"].preference.as_ref().unwrap().len(), 5);
+    }
+
+    // Spec: BAL-API-01, BAL-ACC-08
+    #[test]
+    fn bal_pref_rejects_empty_duplicate_and_unknown_keys() {
+        for pref in [serde_json::json!([]), serde_json::json!(["in_flight_asc", "in_flight_asc"]),
+            serde_json::json!(["quota_first"]), serde_json::json!([""]),
+            serde_json::json!(["remaining_ratio_desc", "in_flight_asc", "active_segments_asc", "sessions_asc", "parent_account_last", "in_flight_asc"])] {
+            assert!(parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "preference": pref}}}))).is_err());
+        }
     }
 }

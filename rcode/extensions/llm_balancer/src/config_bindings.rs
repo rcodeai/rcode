@@ -16,6 +16,7 @@ const GROUPS: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
     ("members", MemberSelection::Array(&MemberSelection::Scalar)),
     ("exclude", MemberSelection::Array(&MemberSelection::Scalar)),
     ("strategy", MemberSelection::Scalar),
+    ("preference", MemberSelection::Array(&MemberSelection::Scalar)),
     ("models", MemberSelection::Map(&MemberSelection::Map(&MemberSelection::Scalar))),
     ("context_window", MemberSelection::Scalar),
     ("failover", MemberSelection::Fields(&[
@@ -40,6 +41,8 @@ Membership:
 - `exclude` is an optional array of the same patterns; exclusion wins over every inclusion and overrides `members`.
 - `strategy` accepts `cache_aware` (the default) or `least_sessions`. Strategy changes hot-reload without restart: a reusable per-agent segment keeps its remembered eligible `cache_aware` member affinity across the change while a new agent segment or advanced `segment_epoch` uses the new strategy immediately. Segment bindings and persisted `provider_routes_v1` session preferences never convert into one another. Other field changes take effect on the next unpinned resolution. Reconcile membership when enabled providers change; an empty resolved member set makes the group unavailable instead of routing outside it.
 
+- `preference` is an optional nonempty array of up to five unique keys: `remaining_ratio_desc`, `in_flight_asc`, `active_segments_asc`, `sessions_asc`, `parent_account_last`. New or reselected bindings compare candidates lexicographically in listed order before the strategy's original ranking and random tie; sticky, pinned, intent and session-preference paths are unaffected. `remaining_ratio_desc` ranks fresh per-member ratios descending (unknown last) and triggers one concurrent refreshing quota query for candidates lacking a usable ratio. Absent leaves ranking unchanged; hot reload applies without restart.
+
 `models` maps a logical alias to nonempty pattern-to-physical-model mappings. For a declared alias, only matching mapped members qualify; an unmapped model name passes through unchanged and keeps its thinking level. Aliases shadow same-named physical catalog entries, and an alias is never inferred from a catalog display name. Pattern precedence for a member: an exact member ID wins, then the pattern with the most literal characters, then the fewest wildcards. Equal-ranked patterns that map the same member to different physical models are rejected for every candidate member before publication; equal-ranked identical targets are allowed. Use the shared `/model` catalog (`/model ls`, `/model refresh`) to inspect currently listed physical model IDs and advertised thinking levels; this guide never embeds configured or discovered identifiers.
 
 `context_window` accepts a positive integer token count or a strict base-1000 count string with unit `k`, `m`, `g`, or `t` (decimals allowed, exact positive conversion). It overrides the derived catalog limit for aliases and pass-through models. Without it, a group advertises the minimum known positive window of all eligible mapped physical targets only when every target has a known positive value; any unknown target or no eligible target leaves the window unknown. The window is metadata, not a dispatch allowlist, and physical metadata still governs routing.
@@ -58,6 +61,7 @@ Synthetic TOML example (illustrative values, not defaults or current identifiers
 members = ["example-provider-*", "example-backup"]
 exclude = ["example-provider-disabled"]
 strategy = "least_sessions"
+preference = ["remaining_ratio_desc", "in_flight_asc"]
 context_window = "64k"
 
 [llm_balancer.providers.example_group.models."example-chat"]
@@ -91,6 +95,10 @@ const GROUP_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
             ObjectFieldSyntax { name: "members", required: true, syntax: InputSyntax::Array(&ArraySyntax { items: PATTERN, min_items: Some(1), max_items: None, unique: false, rule: Some("control-free patterns of enabled physical provider IDs") }) },
             ObjectFieldSyntax { name: "exclude", required: false, syntax: InputSyntax::Array(&ArraySyntax { items: PATTERN, min_items: None, max_items: None, unique: false, rule: Some("control-free patterns of enabled physical provider IDs") }) },
             ObjectFieldSyntax { name: "strategy", required: false, syntax: InputSyntax::Enum(&["cache_aware", "least_sessions"]) },
+            ObjectFieldSyntax { name: "preference", required: false, syntax: InputSyntax::Array(&ArraySyntax {
+                items: InputSyntax::Enum(config::PREFERENCE_KEYS), min_items: Some(1), max_items: Some(5), unique: true,
+                rule: Some("ordered unique ranking keys applied on new or reselected bindings before the strategy ranking"),
+            }) },
             ObjectFieldSyntax { name: "models", required: false, syntax: InputSyntax::Map(&MapSyntax {
                 key: MapKeySyntax { non_empty: true, rule: Some("model alias without control characters") },
                 value: MAPPINGS, key_completion: MapKeyCompletion::None, rule: None,
@@ -254,5 +262,18 @@ mod syntax_tests {
         assert!(guide.contains("stable limit IDs"));
         assert!(guide.contains("/usage"));
         assert!(guide.contains("/model"));
+    }
+
+    // Spec: BAL-API-01, BAL-ACC-08
+    #[test]
+    fn bal_pref_recursive_syntax_contract() {
+        let InputSyntax::Map(root) = GROUP_SYNTAX else { panic!("expected map") };
+        let InputSyntax::Object(group) = root.value else { panic!("expected group object") };
+        let field = group.fields.iter().find(|field| field.name == "preference").expect("preference field");
+        assert!(!field.required);
+        let InputSyntax::Array(array) = field.syntax else { panic!("expected preference array") };
+        assert_eq!((array.min_items, array.max_items, array.unique), (Some(1), Some(5), true));
+        let InputSyntax::Enum(keys) = array.items else { panic!("expected preference enum") };
+        assert_eq!(keys, ["remaining_ratio_desc", "in_flight_asc", "active_segments_asc", "sessions_asc", "parent_account_last"]);
     }
 }

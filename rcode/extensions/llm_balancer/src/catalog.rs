@@ -105,7 +105,7 @@ mod tests {
             generation: Some(1), models, refreshed_at_ms: Some(5) }
     }
     fn group() -> Group {
-        Group { members: vec!["*".into()], exclude: vec![], strategy: "least_sessions".into(),
+        Group { members: vec!["*".into()], exclude: vec![], strategy: "least_sessions".into(), preference: None,
             models: BTreeMap::from([("alias".into(), BTreeMap::from([("a".into(), "x".into()), ("b".into(), "y".into())]))]),
             context_window: None, failover: Failover::default() }
     }
