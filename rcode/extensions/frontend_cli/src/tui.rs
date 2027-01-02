@@ -7408,8 +7408,10 @@ impl TuiModel {
             self.input_is_caller = self.current_input_is_registered_caller();
             changed = true;
         }
+        let mut session_context_changed = false;
         if self.completion_context.session_id.as_ref() != view.focused {
             self.completion_context.session_id = view.focused.cloned();
+            session_context_changed = true;
             changed = true;
         }
         let mut completion_sessions = Vec::with_capacity(view.sessions.len());
@@ -7438,7 +7440,11 @@ impl TuiModel {
         });
         if self.completion_context.sessions != completion_sessions {
             self.completion_context.sessions = completion_sessions;
+            session_context_changed = true;
             changed = true;
+        }
+        if session_context_changed {
+            self.refresh_fs_completion();
         }
         let status_items_changed = self.status_items != *view.status_items;
         if status_items_changed {
@@ -10187,7 +10193,10 @@ impl TuiModel {
     fn edit(&mut self, key: &KeyEvent) -> bool {
         match editor_edit_key(&mut self.input, &mut self.cursor, key) {
             EditorEdit::Ignored => false,
-            EditorEdit::CursorMoved => true,
+            EditorEdit::CursorMoved => {
+                self.refresh_fs_completion();
+                true
+            }
             EditorEdit::TextChanged => {
                 self.input_edited();
                 true

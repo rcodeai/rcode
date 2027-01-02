@@ -155,13 +155,26 @@ pub(super) fn resolve_destination_path(cwd: &Path, raw: &str) -> Result<PathBuf,
     Ok(canonical)
 }
 
+fn process_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const VARIABLE: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const VARIABLE: &str = "HOME";
+
+    std::env::var_os(VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 fn candidate_path(cwd: &Path, raw: &str, label: &str) -> Result<PathBuf, String> {
     if raw.is_empty() {
         return Err(format!("{label} path must not be empty"));
     }
-    let path = Path::new(raw);
+    let home = process_home_dir();
+    let path = rcode_protocol::expand_tilde_str(raw, home.as_deref())
+        .map_err(|error| format!("cannot resolve {label} path '{raw}': {error}"))?;
     Ok(if path.is_absolute() {
-        path.to_path_buf()
+        path
     } else {
         cwd.join(path)
     })

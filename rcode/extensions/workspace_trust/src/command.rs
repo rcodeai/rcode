@@ -444,7 +444,15 @@ async fn resolve_target_directory(
             if raw.is_empty() {
                 return Err("directory argument is empty".to_string());
             }
-            let path = PathBuf::from(raw);
+            #[cfg(windows)]
+            const HOME_VAR: &str = "USERPROFILE";
+            #[cfg(not(windows))]
+            const HOME_VAR: &str = "HOME";
+            let home = std::env::var_os(HOME_VAR)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let path = rcode_protocol::expand_tilde_str(raw, home.as_deref())
+                .map_err(|error| error.to_string())?;
             let candidate = if path.is_absolute() {
                 path
             } else {

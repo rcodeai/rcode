@@ -626,51 +626,104 @@ fn active_raw_string_prefix(active: &str) -> String {
 
 const MAX_FS_COMPLETION_ENTRIES: usize = 256;
 
+fn process_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const VARIABLE: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const VARIABLE: &str = "HOME";
+
+    std::env::var_os(VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn fs_path_is_sep(ch: char, windows_style: bool) -> bool {
+    ch == '/' || (windows_style && ch == '\\')
+}
+
+fn fs_is_windows_drive_absolute(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
 fn list_fs_candidates(
     base_dir: Option<&Path>,
     raw_prefix: &str,
     dirs_only: bool,
 ) -> Vec<CommandCandidateValue> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let (display_dir_prefix, fs_dir, basename_prefix) = if let Some(rest) = raw_prefix.strip_prefix("~/") {
-        let Some(home_dir) = home.as_ref() else {
-            return Vec::new();
-        };
-        match rest.rfind('/') {
-            Some(idx) => {
-                let rel_dir = &rest[..=idx];
-                (format!("~/{rel_dir}"), home_dir.join(rel_dir), &rest[idx + 1..])
+    let home = process_home_dir();
+    list_fs_candidates_with(
+        base_dir,
+        home.as_deref(),
+        raw_prefix,
+        dirs_only,
+        std::path::MAIN_SEPARATOR,
+    )
+}
+
+fn list_fs_candidates_with(
+    base_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    raw_prefix: &str,
+    dirs_only: bool,
+    sep: char,
+) -> Vec<CommandCandidateValue> {
+    let windows_style = sep == '\\';
+    let (display_dir_prefix, fs_dir, basename_prefix) =
+        if let Some(rest) = raw_prefix
+            .strip_prefix("~/")
+            .or_else(|| windows_style.then(|| raw_prefix.strip_prefix("~\\")).flatten())
+        {
+            let Some(home) = home_dir else {
+                return Vec::new();
+            };
+            let leading = &raw_prefix[..2];
+            match rest.rfind(|c| fs_path_is_sep(c, windows_style)) {
+                Some(idx) => {
+                    let rel_dir = &rest[..=idx];
+                    (format!("{leading}{rel_dir}"), home.join(rel_dir), &rest[idx + 1..])
+                }
+                None => (leading.to_string(), home.to_path_buf(), rest),
             }
-            None => ("~/".to_string(), home_dir.clone(), rest),
-        }
-    } else if raw_prefix == "~" {
-        if home.is_some() {
-            return vec![CommandCandidateValue {
-                value: "~/".to_string(),
-                label: "~/".to_string(),
-                description: "Home directory".to_string(),
-            }];
-        }
-        return Vec::new();
-    } else if raw_prefix.starts_with('/') {
-        let idx = raw_prefix.rfind('/').unwrap_or(0);
-        let dir_str = &raw_prefix[..=idx];
-        (dir_str.to_string(), PathBuf::from(dir_str), &raw_prefix[idx + 1..])
-    } else {
-        let root = base_dir
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let Some(root) = root else {
-            return Vec::new();
-        };
-        match raw_prefix.rfind('/') {
-            Some(idx) => {
-                let rel_dir = &raw_prefix[..=idx];
-                (rel_dir.to_string(), root.join(rel_dir), &raw_prefix[idx + 1..])
+        } else if raw_prefix == "~" {
+            if home_dir.is_some() {
+                let value = format!("~{sep}");
+                return vec![CommandCandidateValue {
+                    label: value.clone(),
+                    value,
+                    description: "Home directory".to_string(),
+                }];
             }
-            None => (String::new(), root, raw_prefix),
-        }
-    };
+            return Vec::new();
+        } else if raw_prefix.starts_with('/')
+            || (windows_style
+                && (fs_is_windows_drive_absolute(raw_prefix) || raw_prefix.starts_with("\\\\")))
+        {
+            let idx = raw_prefix
+                .rfind(|c| fs_path_is_sep(c, windows_style))
+                .unwrap_or(0);
+            let dir_str = &raw_prefix[..=idx];
+            (dir_str.to_string(), PathBuf::from(dir_str), &raw_prefix[idx + 1..])
+        } else {
+            let (root, fell_back_to_home) = match (base_dir, home_dir) {
+                (Some(dir), _) => (dir, false),
+                (None, Some(home)) => (home, true),
+                (None, None) => return Vec::new(),
+            };
+            match raw_prefix.rfind(|c| fs_path_is_sep(c, windows_style)) {
+                Some(idx) => {
+                    let rel_dir = &raw_prefix[..=idx];
+                    (rel_dir.to_string(), root.join(rel_dir), &raw_prefix[idx + 1..])
+                }
+                None if raw_prefix.is_empty() && fell_back_to_home => {
+                    (format!("~{sep}"), root.to_path_buf(), "")
+                }
+                None => (String::new(), root.to_path_buf(), raw_prefix),
+            }
+        };
 
     let Ok(read_dir) = std::fs::read_dir(&fs_dir) else {
         return Vec::new();
@@ -690,7 +743,10 @@ fn list_fs_candidates(
         if !name.starts_with(basename_prefix) {
             continue;
         }
-        let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
+        // Follow symlinks so symlinked directories like macOS `/tmp -> private/tmp` are included.
+        let is_dir = std::fs::metadata(entry.path())
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         if dirs_only && !is_dir {
             continue;
         }
@@ -701,8 +757,11 @@ fn list_fs_candidates(
     entries
         .into_iter()
         .map(|(is_dir, name)| {
-            let suffix = if is_dir { "/" } else { "" };
-            let value = format!("{display_dir_prefix}{name}{suffix}");
+            let value = if is_dir {
+                format!("{display_dir_prefix}{name}{sep}")
+            } else {
+                format!("{display_dir_prefix}{name}")
+            };
             CommandCandidateValue {
                 label: value.clone(),
                 value,
@@ -1392,6 +1451,18 @@ mod completion_tests {
         let dirs_only = list_fs_candidates(Some(&dir), "", true);
         assert_eq!(dirs_only.len(), 1);
         assert_eq!(dirs_only[0].value, "subdir/");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("symlink_target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linked_dir")).unwrap();
+            let with_sym = list_fs_candidates(Some(&dir), "", true);
+            assert!(with_sym.iter().any(|c| c.value == "linked_dir/"), "{with_sym:?}");
+        }
+
+        let home_fallback = list_fs_candidates_with(None, Some(&dir), "", true, '/');
+        assert!(home_fallback.iter().any(|c| c.value == "~/subdir/"), "{home_fallback:?}");
 
         let hidden = list_fs_candidates(Some(&dir), ".", false);
         assert!(hidden.iter().any(|c| c.value == ".hidden"));

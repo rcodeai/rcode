@@ -107,14 +107,27 @@ pub(crate) fn io_error(operation: &str, path: &Path, source: std::io::Error) -> 
 
 /// Resolves and canonicalizes the full ancestry chain plus the effective workspace root.
 ///
+pub(crate) fn process_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const VARIABLE: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const VARIABLE: &str = "HOME";
+
+    std::env::var_os(VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// One working-directory base is captured for the operation so every relative boundary resolves
 /// against the same snapshot. Each consecutive canonical child MUST stay inside its canonical
 /// parent; unresolvable boundaries fail closed.
 ///
-/// Spec: TOOL-API-03, TOOL-API-04, TOOL-ACC-03
+/// Spec: TOOL-API-03, TOOL-API-04, TOOL-ACC-03, CTR-INV-18
 pub(crate) async fn resolve_boundaries(policy: &WorkspacePolicy) -> CoreResult<Boundaries> {
+    let home = process_home_dir();
     let base = match policy.base_directory.as_deref() {
-        Some(base) => base.to_path_buf(),
+        Some(base) => rcode_protocol::expand_tilde(base, home.as_deref())
+            .map_err(|error| tool_error(error.to_string()))?,
         None => std::env::current_dir().map_err(|error| {
             tool_error(format!(
                 "workspace policy violation: cannot capture the working directory: {error}"
@@ -171,28 +184,34 @@ pub(crate) async fn resolve_boundaries_from(
 }
 
 fn lexical_boundary(boundary: &Path, base: &Path) -> PathBuf {
-    let resolved = if boundary.is_absolute() {
-        boundary.to_path_buf()
+    let home = process_home_dir();
+    let expanded = rcode_protocol::expand_tilde(boundary, home.as_deref())
+        .unwrap_or_else(|_| boundary.to_path_buf());
+    let resolved = if expanded.is_absolute() {
+        expanded
     } else {
-        base.join(boundary)
+        base.join(expanded)
     };
     normalize_lexical(&resolved)
 }
 
 async fn canonicalize_boundary(boundary: &Path, base: &Path) -> CoreResult<PathBuf> {
-    let resolved: std::borrow::Cow<'_, Path> = if boundary.is_absolute() {
-        std::borrow::Cow::Borrowed(boundary)
+    let home = process_home_dir();
+    let expanded = rcode_protocol::expand_tilde(boundary, home.as_deref())
+        .map_err(|error| tool_error(error.to_string()))?;
+    let resolved: std::borrow::Cow<'_, Path> = if expanded.is_absolute() {
+        std::borrow::Cow::Owned(expanded)
     } else {
         #[cfg(windows)]
         {
-            match anchor_drive_relative_boundary(boundary, base)? {
+            match anchor_drive_relative_boundary(&expanded, base)? {
                 Some(anchored) => std::borrow::Cow::Owned(anchored),
-                None => std::borrow::Cow::Owned(base.join(boundary)),
+                None => std::borrow::Cow::Owned(base.join(&expanded)),
             }
         }
         #[cfg(not(windows))]
         {
-            std::borrow::Cow::Owned(base.join(boundary))
+            std::borrow::Cow::Owned(base.join(&expanded))
         }
     };
     tokio::fs::canonicalize(resolved.as_ref()).await.map_err(|error| {
@@ -267,15 +286,19 @@ fn escape_error(
     ))
 }
 
-/// Resolves a tool argument path; relative targets are anchored at the canonical workspace root.
+/// Resolves a tool argument path; leading `~` expands against the user home directory (`CTR-INV-18`),
+/// and relative targets are anchored at the canonical workspace root.
 ///
-/// Spec: TOOL-API-04, TOOL-ACC-03
-pub(crate) fn resolve_target(boundaries: &Boundaries, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
+/// Spec: TOOL-API-04, TOOL-ACC-03, CTR-INV-18
+pub(crate) fn resolve_target(boundaries: &Boundaries, path: &Path) -> CoreResult<PathBuf> {
+    let home = process_home_dir();
+    let expanded = rcode_protocol::expand_tilde(path, home.as_deref())
+        .map_err(|error| tool_error(error.to_string()))?;
+    Ok(if expanded.is_absolute() {
+        expanded
     } else {
-        boundaries.workspace_root.join(path)
-    }
+        boundaries.workspace_root.join(expanded)
+    })
 }
 
 /// Rejects a resolved target outside the canonical effective workspace root.

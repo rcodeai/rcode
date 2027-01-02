@@ -97,7 +97,15 @@ fn has_attachment_capacity(staged: &StagedImages, session: &SessionId) -> bool {
 }
 
 async fn read_staged_image(path: &str) -> CoreResult<Arc<[u8]>> {
-    let file = tokio::fs::File::open(path).await?;
+    #[cfg(windows)]
+    const HOME_VAR: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const HOME_VAR: &str = "HOME";
+    let home = std::env::var_os(HOME_VAR)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let expanded = rcode_protocol::expand_tilde_str(path, home.as_deref())?;
+    let file = tokio::fs::File::open(&expanded).await?;
     let mut bytes = Vec::new();
     file.take(MAX_STAGED_IMAGE_BYTES + 1).read_to_end(&mut bytes).await?;
     if bytes.len() as u64 > MAX_STAGED_IMAGE_BYTES {

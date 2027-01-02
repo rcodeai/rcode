@@ -138,6 +138,45 @@ fn invalid_data_root() -> CoreError {
     CoreError::Config("invalid data root".to_string())
 }
 
+/// Pure home-tilde path expansion without I/O or environment access (`PROTO-API-15`, `CTR-INV-18`).
+///
+/// Expands bare `~` and `~/...` (plus `~\...` on Windows) strictly against `home`, stripping
+/// repeated leading separators after `~/` so `home.join` never replaces `home` with a rooted path.
+/// `~user` forms and non-tilde paths are returned unchanged. Missing `home` for a bare `~` or
+/// `~/...` path fails closed with `CoreError::Config`.
+pub fn expand_tilde(raw: &Path, home: Option<&Path>) -> CoreResult<PathBuf> {
+    let mut components = raw.components();
+    let is_home_tilde = matches!(
+        components.next(),
+        Some(std::path::Component::Normal(part)) if part == "~"
+    );
+    if !is_home_tilde {
+        return Ok(raw.to_path_buf());
+    }
+    let home = home.ok_or_else(|| {
+        CoreError::Config("cannot expand '~': home directory is unavailable".to_string())
+    })?;
+    let rest = raw.strip_prefix("~").map_err(|_| {
+        CoreError::Config("cannot expand '~': invalid tilde path".to_string())
+    })?;
+    if rest.as_os_str().is_empty() {
+        return Ok(home.to_path_buf());
+    }
+    // Strip any leading root/separator components defensively so `join` stays inside `home`.
+    let mut joined = home.to_path_buf();
+    for component in rest.components() {
+        if !matches!(component, std::path::Component::RootDir) {
+            joined.push(component.as_os_str());
+        }
+    }
+    Ok(joined)
+}
+
+/// Convenience wrapper over [`expand_tilde`] for `&str` paths (`PROTO-API-15`, `CTR-INV-18`).
+pub fn expand_tilde_str(raw: &str, home: Option<&Path>) -> CoreResult<PathBuf> {
+    expand_tilde(Path::new(raw), home)
+}
+
 fn expand_explicit_root(raw: &Path, home: Option<&Path>) -> CoreResult<DataRoot> {
     if raw.as_os_str().as_encoded_bytes().first() == Some(&b'~') {
         let mut components = raw.components();
@@ -148,13 +187,7 @@ fn expand_explicit_root(raw: &Path, home: Option<&Path>) -> CoreResult<DataRoot>
         if !bare {
             return Err(invalid_data_root());
         }
-        let home = home.ok_or_else(invalid_data_root)?;
-        let rest = raw.strip_prefix("~").map_err(|_| invalid_data_root())?;
-        let expanded = if rest.as_os_str().is_empty() {
-            home.to_path_buf()
-        } else {
-            home.join(rest)
-        };
+        let expanded = expand_tilde(raw, home).map_err(|_| invalid_data_root())?;
         return DataRoot::new(expanded);
     }
     DataRoot::new(raw.to_path_buf())
@@ -2104,5 +2137,35 @@ mod tests {
             DataExpectation::Any,
         )));
         assert_unsupported(poll_ready(lease.data_clear(&owner, &namespace)));
+    }
+
+    // Spec: PROTO-API-15, CTR-INV-18
+    #[test]
+    fn expand_tilde_handles_home_subpaths_repeated_slashes_other_users_and_missing_home() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(expand_tilde_str("~", Some(home)).unwrap(), PathBuf::from("/Users/tester"));
+        assert_eq!(expand_tilde_str("~/", Some(home)).unwrap(), PathBuf::from("/Users/tester"));
+        assert_eq!(
+            expand_tilde_str("~/Projects/rcode", Some(home)).unwrap(),
+            PathBuf::from("/Users/tester/Projects/rcode")
+        );
+        assert_eq!(
+            expand_tilde_str("~//Projects//rcode", Some(home)).unwrap(),
+            PathBuf::from("/Users/tester/Projects/rcode")
+        );
+        assert_eq!(
+            expand_tilde_str("~other/file", Some(home)).unwrap(),
+            PathBuf::from("~other/file")
+        );
+        assert_eq!(
+            expand_tilde_str("relative/path", None).unwrap(),
+            PathBuf::from("relative/path")
+        );
+        assert_eq!(
+            expand_tilde_str("/abs/path", None).unwrap(),
+            PathBuf::from("/abs/path")
+        );
+        assert!(expand_tilde_str("~", None).is_err());
+        assert!(expand_tilde_str("~/sub", None).is_err());
     }
 }

@@ -2,11 +2,11 @@ use super::lexer::{encode_word, next_word, raw_initial_slash_start, Word, WordMo
 use super::parser::{self, validate_spec};
 use super::{
     compact_branch_label_syntax, compact_hint_syntax, compact_usage_syntax, safe_display_text,
-    CommandArgCardinality, CommandArgKind, CommandAlternative, CommandCandidateSource,
-    CommandCandidateValue, CommandCompletionContext, CommandOptionArity, CommandRawSyntaxSource,
-    CommandSpec, CommandSyntax, CommandSyntaxRole, CommandSyntaxSpan, CompletionCandidate,
-    CompletionResult, ModelCatalogCompletionCandidates, RawSyntax, SegmentedCandidate,
-    SegmentedSource,
+    CommandAlternative, CommandArgCardinality, CommandArgKind, CommandCandidateSource,
+    CommandCandidateValue, CommandCompletionContext, CommandCompletionSlot, CommandLexQuote,
+    CommandOptionArity, CommandRawSyntaxSource, CommandSpec, CommandSyntax, CommandSyntaxRole,
+    CommandSyntaxSpan, CompletionCandidate, CompletionResult, ModelCatalogCompletionCandidates,
+    RawSyntax, SegmentedCandidate, SegmentedSource,
 };
 use std::borrow::Cow;
 use std::ops::Range;
@@ -244,6 +244,157 @@ fn complete_input_with_catalog_and_raw_syntax_inner(
         include_syntax,
     )
 }
+/// Returns the tolerant lexical command name, completed decoded words, active decoded prefix,
+/// and active token quote style at `cursor` without performing I/O (`PROTO-API-08`).
+pub fn command_completion_slot(input: &str, cursor: usize) -> Option<CommandCompletionSlot> {
+    let cursor = clamp_cursor(input, cursor);
+    if input.chars().any(is_line_terminator) {
+        return None;
+    }
+    let prefix = &input[..cursor];
+    let command_start = raw_initial_slash_start(prefix)?;
+    let command_word = next_word(prefix, command_start, WordMode::Tolerant)
+        .ok()
+        .flatten()?;
+    if !command_word.decoded.starts_with('/') {
+        return None;
+    }
+    let command_has_separator = prefix[command_word.span.end..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace);
+    if !command_has_separator {
+        return None;
+    }
+    let mut words = Vec::new();
+    let mut scan_from = command_word.span.end;
+    while let Some(word) = next_word(prefix, scan_from, WordMode::Tolerant)
+        .ok()
+        .flatten()
+    {
+        if word.span.end <= scan_from {
+            return None;
+        }
+        scan_from = word.span.end;
+        words.push(word);
+    }
+    let (active_prefix, active_quote) = if words.last().is_some_and(|word| word.span.end == cursor)
+    {
+        let active = words.pop().expect("last word was checked");
+        let quote = active_quote_style(&prefix[active.span.start..cursor]);
+        (active.decoded.into_owned(), quote)
+    } else {
+        (String::new(), CommandLexQuote::None)
+    };
+    Some(CommandCompletionSlot {
+        command_name: command_word.decoded.into_owned(),
+        completed: words
+            .into_iter()
+            .map(|word| word.decoded.into_owned())
+            .collect(),
+        active_prefix,
+        active_quote,
+    })
+}
+
+fn active_quote_style(raw_prefix: &str) -> CommandLexQuote {
+    let mut quote = CommandLexQuote::None;
+    let mut chars = raw_prefix.chars();
+    let mut started_single = false;
+    let mut started_double = false;
+    if let Some(first) = raw_prefix.chars().next() {
+        started_single = first == '\'';
+        started_double = first == '"';
+    }
+    while let Some(ch) = chars.next() {
+        match quote {
+            CommandLexQuote::None => match ch {
+                '\'' => quote = CommandLexQuote::Single,
+                '"' => quote = CommandLexQuote::Double,
+                '\\' => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            },
+            CommandLexQuote::Single => {
+                if ch == '\'' {
+                    quote = CommandLexQuote::None;
+                }
+            }
+            CommandLexQuote::Double => match ch {
+                '"' => quote = CommandLexQuote::None,
+                '\\' => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            },
+        }
+    }
+    match quote {
+        CommandLexQuote::Single => CommandLexQuote::Single,
+        CommandLexQuote::Double => CommandLexQuote::Double,
+        CommandLexQuote::None if started_single => CommandLexQuote::Single,
+        CommandLexQuote::None if started_double => CommandLexQuote::Double,
+        CommandLexQuote::None => CommandLexQuote::None,
+    }
+}
+
+fn is_fs_path_context_key(key: &str) -> bool {
+    matches!(key, "fs.dirs" | "fs.paths")
+}
+
+fn is_directory_path_value(value: &str) -> bool {
+    value.ends_with('/') || value.ends_with('\\')
+}
+
+fn encode_unquoted_path_word(value: &str, escape_leading_dash: bool) -> String {
+    let mut encoded = String::with_capacity(value.len().saturating_add(4));
+    for (index, ch) in value.char_indices() {
+        let needs_escape = ch.is_whitespace()
+            || matches!(ch, '\\' | '"' | '\'')
+            || (escape_leading_dash && index == 0 && ch == '-');
+        if needs_escape {
+            encoded.push('\\');
+        }
+        encoded.push(ch);
+    }
+    encoded
+}
+
+fn encode_double_quoted_word(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len().saturating_add(2));
+    encoded.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\') {
+            encoded.push('\\');
+        }
+        encoded.push(ch);
+    }
+    encoded.push('"');
+    encoded
+}
+
+fn encode_path_candidate(
+    value: &str,
+    quote: CommandLexQuote,
+    intermediate: bool,
+    escape_leading_dash: bool,
+) -> (String, Option<usize>) {
+    match quote {
+        CommandLexQuote::None => (encode_unquoted_path_word(value, escape_leading_dash), None),
+        CommandLexQuote::Single if !value.contains('\'') => {
+            let encoded = format!("'{value}'");
+            let cursor_offset = intermediate.then(|| encoded.len().saturating_sub(1));
+            (encoded, cursor_offset)
+        }
+        CommandLexQuote::Single | CommandLexQuote::Double => {
+            let encoded = encode_double_quoted_word(value);
+            let cursor_offset = intermediate.then(|| encoded.len().saturating_sub(1));
+            (encoded, cursor_offset)
+        }
+    }
+}
+
 /// Decodes completed argument words using the same lexer as completion.
 pub(super) fn preceding_words(input: &str, cursor: usize) -> Vec<String> {
     let cursor = clamp_cursor(input, cursor);
@@ -355,6 +506,13 @@ fn complete_input_inner(
     let slot_start = active
         .as_ref()
         .map_or(cursor, |token| token.range.start);
+    let active_quote = active.as_ref().map_or(CommandLexQuote::None, |token| {
+        if token.range.start <= cursor {
+            active_quote_style(&input[token.range.start..cursor])
+        } else {
+            CommandLexQuote::None
+        }
+    });
     let input_before_slot = &input[..slot_start];
     let prefix_value = active.as_ref().map_or("", |token| token.prefix.as_ref());
 
@@ -524,16 +682,25 @@ fn complete_input_inner(
                     {
                         continue;
                     }
-                    let insert_text = list_slot.as_ref().map_or_else(
-                        || encode_option_value(&logical.value).into_owned(),
-                        |slot| {
+                    let (insert_text, cursor_offset) = if let Some(slot) = &list_slot {
+                        (
                             encode_list_item(
                                 &logical.value,
                                 slot.quote_before,
                                 slot.completion_quote_after(),
-                            )
-                        },
-                    );
+                            ),
+                            None,
+                        )
+                    } else if logical.path_value {
+                        encode_path_candidate(
+                            &logical.value,
+                            active_quote,
+                            logical.intermediate,
+                            true,
+                        )
+                    } else {
+                        (encode_option_value(&logical.value).into_owned(), None)
+                    };
                     let trailing_space = list_slot.is_none()
                         && !logical.intermediate
                         && !has_following_whitespace(input, range.end);
@@ -574,6 +741,7 @@ fn complete_input_inner(
                         .any(|(existing, existing_intermediate)| {
                             existing.insert_text == insert_text
                                 && existing.trailing_space == trailing_space
+                                && existing.cursor_offset == cursor_offset
                                 && *existing_intermediate == logical.intermediate
                         })
                     {
@@ -591,7 +759,7 @@ fn complete_input_inner(
                             label,
                             description: logical.description.into_owned(),
                             trailing_space,
-                            cursor_offset: None,
+                            cursor_offset,
                         },
                         logical.intermediate,
                         label_syntax,
@@ -819,16 +987,26 @@ fn complete_input_inner(
                 if list_separator.is_some_and(|separator| logical.value.contains(separator)) {
                     continue;
                 }
-                let insert_text = if let Some(slot) = &list_slot {
-                    encode_list_item(
+                let (insert_text, cursor_offset) = if let Some(slot) = &list_slot {
+                    (
+                        encode_list_item(
+                            &logical.value,
+                            slot.quote_before,
+                            slot.completion_quote_after(),
+                        ),
+                        None,
+                    )
+                } else if logical.path_value {
+                    encode_path_candidate(
                         &logical.value,
-                        slot.quote_before,
-                        slot.completion_quote_after(),
+                        active_quote,
+                        logical.intermediate,
+                        !alternative.options.is_empty(),
                     )
                 } else if alternative.options.is_empty() {
-                    encode_word(&logical.value).into_owned()
+                    (encode_word(&logical.value).into_owned(), None)
                 } else {
-                    encode_option_value(&logical.value).into_owned()
+                    (encode_option_value(&logical.value).into_owned(), None)
                 };
                 let trailing_space = list_slot.is_none()
                     && !logical.intermediate
@@ -871,6 +1049,7 @@ fn complete_input_inner(
                     .any(|(existing, existing_intermediate)| {
                         existing.insert_text == insert_text
                             && existing.trailing_space == trailing_space
+                            && existing.cursor_offset == cursor_offset
                             && *existing_intermediate == logical.intermediate
                     })
                 {
@@ -902,7 +1081,7 @@ fn complete_input_inner(
                         label,
                         description: logical.description.into_owned(),
                         trailing_space,
-                        cursor_offset: None,
+                        cursor_offset,
                     },
                     logical.intermediate,
                     label_syntax,
@@ -1118,9 +1297,7 @@ fn push_quoted_dynamic_suggestions(
         let Some(quoted) = quote_toml_choice(&candidate.value) else {
             continue;
         };
-        let cursor_offset = candidate
-            .value
-            .ends_with('/')
+        let cursor_offset = is_directory_path_value(&candidate.value)
             .then(|| quoted.len().saturating_sub(1));
         let label = if candidate.label.trim().is_empty() {
             quoted.clone()
@@ -1266,10 +1443,12 @@ fn raw_atom_suggestions(
                             safe_display_text(&candidate.description).into_owned()
                         };
                         let (insert_text, cursor_offset) = if closed {
-                            let offset = candidate.value.ends_with('/').then_some(content.len());
+                            let offset = is_directory_path_value(&candidate.value)
+                                .then_some(content.len());
                             (content, offset)
                         } else {
-                            let offset = candidate.value.ends_with('/').then_some(content.len());
+                            let offset = is_directory_path_value(&candidate.value)
+                                .then_some(content.len());
                             (format!("{content}{quote}"), offset)
                         };
                         out.push(RawSuggestion {
@@ -2325,6 +2504,7 @@ struct LogicalCandidate<'a> {
     description: Cow<'a, str>,
     intermediate: bool,
     static_candidate: bool,
+    path_value: bool,
 }
 
 fn argument_candidates<'a>(
@@ -2387,6 +2567,7 @@ fn argument_candidates<'a>(
                             ),
                             intermediate: false,
                             static_candidate: false,
+                            path_value: false,
                         },
                         &argument.kind,
                     );
@@ -2402,16 +2583,19 @@ fn argument_candidates<'a>(
                     segmented_prefix.unwrap_or(prefix),
                 );
             } else if let Some(values) = context.contextual_candidates.get(key) {
+                let path_value = is_fs_path_context_key(key);
                 for candidate in values {
                     if candidate.value.starts_with(prefix) {
+                        let intermediate = path_value && is_directory_path_value(&candidate.value);
                         push_provider_candidate(
                             &mut candidates,
                             LogicalCandidate {
                                 value: Cow::Borrowed(&candidate.value),
                                 label: Cow::Borrowed(&candidate.label),
                                 description: Cow::Borrowed(&candidate.description),
-                                intermediate: false,
+                                intermediate,
                                 static_candidate: false,
+                                path_value,
                             },
                             &argument.kind,
                         );
@@ -2468,6 +2652,7 @@ fn append_segmented_candidates<'a>(
                 description: Cow::Borrowed(description),
                 intermediate,
                 static_candidate: false,
+                path_value: false,
             },
             kind,
         );
@@ -2530,6 +2715,7 @@ fn fixed_candidate<'a>(value: &'a str, description: &'a str) -> LogicalCandidate
         description: Cow::Borrowed(description),
         intermediate: false,
         static_candidate: true,
+        path_value: false,
     }
 }
 
@@ -2676,5 +2862,163 @@ mod segmented_label_tests {
         let mut candidates = Vec::new();
         append_segmented_candidates(&mut candidates, &leaves, &CommandArgKind::Token, "root.");
         assert_eq!(candidates[0].label, "root.child.");
+    }
+
+    // Spec: PROTO-API-08
+    #[test]
+    fn command_completion_slot_handles_quotes_escapes_and_cursor_inside_quotes() {
+        let slot = command_completion_slot(r#"/new -d "My Folder/sub""#, r#"/new -d "My Folder/sub"#.len())
+            .expect("double-quoted slot");
+        assert_eq!(slot.command_name, "/new");
+        assert_eq!(slot.completed, vec!["-d"]);
+        assert_eq!(slot.active_prefix, "My Folder/sub");
+        assert_eq!(slot.active_quote, CommandLexQuote::Double);
+
+        let slot = command_completion_slot(r"/new -d My\ Folder/sub", r"/new -d My\ Folder/sub".len())
+            .expect("escaped unquoted slot");
+        assert_eq!(slot.completed, vec!["-d"]);
+        assert_eq!(slot.active_prefix, "My Folder/sub");
+        assert_eq!(slot.active_quote, CommandLexQuote::None);
+
+        let slot = command_completion_slot(r"/new -d 'C:\My Folder\'", r"/new -d 'C:\My Folder\".len())
+            .expect("single-quoted windows slot");
+        assert_eq!(slot.completed, vec!["-d"]);
+        assert_eq!(slot.active_prefix, r"C:\My Folder\");
+        assert_eq!(slot.active_quote, CommandLexQuote::Single);
+
+        let slot = command_completion_slot(r"/new -d C:\\My\ Folder\\", r"/new -d C:\\My\ Folder\\".len())
+            .expect("unquoted windows slot");
+        assert_eq!(slot.completed, vec!["-d"]);
+        assert_eq!(slot.active_prefix, r"C:\My Folder\");
+        assert_eq!(slot.active_quote, CommandLexQuote::None);
+    }
+
+    // Spec: PROTO-API-08
+    #[test]
+    fn fs_path_completion_is_intermediate_quote_aware_and_supports_spaces_and_windows_backslashes() {
+        use super::super::{CommandGrammar, CommandInputPolicy, CommandOptionSpec};
+
+        let spec = CommandSpec {
+            name: "/new".to_string(),
+            aliases: Vec::new(),
+            summary: "create a session".to_string(),
+            grammar: CommandGrammar {
+                alternatives: vec![CommandAlternative {
+                    arguments: Vec::new(),
+                    options: vec![CommandOptionSpec {
+                        name: "dir".to_string(),
+                        long: "dir".to_string(),
+                        short: Some('d'),
+                        description: "working directory".to_string(),
+                        arity: CommandOptionArity::Value {
+                            kind: CommandArgKind::Token,
+                            candidate_source: Some(CommandCandidateSource::Context {
+                                key: "fs.dirs".to_string(),
+                            }),
+                        },
+                        repeatable: false,
+                    }],
+                    input_policy: None,
+                }],
+            },
+            input_policy: CommandInputPolicy::default(),
+        };
+
+        let mut ctx = CommandCompletionContext::default();
+        ctx.contextual_candidates.insert(
+            "fs.dirs".to_string(),
+            vec![
+                CommandCandidateValue {
+                    value: "Application Support/".to_string(),
+                    label: "Application Support/".to_string(),
+                    description: "Directory".to_string(),
+                },
+                CommandCandidateValue {
+                    value: "-dash dir/".to_string(),
+                    label: "-dash dir/".to_string(),
+                    description: "Directory".to_string(),
+                },
+                CommandCandidateValue {
+                    value: r"C:\Users\My Folder\".to_string(),
+                    label: r"C:\Users\My Folder\".to_string(),
+                    description: "Directory".to_string(),
+                },
+            ],
+        );
+
+        // Unquoted: backslash-escaped spaces, Windows `\\`, no trailing space, no closing quote.
+        let unquoted = complete_input("/new -d ", "/new -d ".len(), std::slice::from_ref(&spec), &ctx)
+            .expect("unquoted completion");
+        let app = unquoted
+            .candidates
+            .iter()
+            .find(|c| c.label == "Application Support/")
+            .expect("space dir candidate");
+        assert_eq!(app.insert_text, r"Application\ Support/");
+        assert!(!app.trailing_space);
+        assert_eq!(app.cursor_offset, None);
+
+        let dash = unquoted
+            .candidates
+            .iter()
+            .find(|c| c.label == "-dash dir/")
+            .expect("leading dash dir candidate");
+        assert_eq!(dash.insert_text, r"\-dash\ dir/");
+        assert!(!dash.trailing_space);
+
+        let win = unquoted
+            .candidates
+            .iter()
+            .find(|c| c.label == r"C:\Users\My Folder\")
+            .expect("windows dir candidate");
+        assert_eq!(win.insert_text, r"C:\\Users\\My\ Folder\\");
+        assert!(!win.trailing_space);
+        assert_eq!(win.cursor_offset, None);
+
+        // Single-quoted Windows path: literal `\` with cursor inside closing `'`, no trailing space.
+        let single_input = r"/new -d 'C:\Use";
+        let single = complete_input(single_input, single_input.len(), std::slice::from_ref(&spec), &ctx)
+            .expect("single-quoted completion");
+        assert_eq!(single.candidates.len(), 1);
+        assert_eq!(single.candidates[0].insert_text, r"'C:\Users\My Folder\'");
+        assert!(!single.candidates[0].trailing_space);
+        assert_eq!(
+            single.candidates[0].cursor_offset,
+            Some(r"'C:\Users\My Folder\'".len() - 1)
+        );
+
+        // Double-quoted path: cursor stays before closing `"` and replaces whole quoted token on next level.
+        let double_input = r#"/new -d "App"#;
+        let double = complete_input(double_input, double_input.len(), std::slice::from_ref(&spec), &ctx)
+            .expect("double-quoted completion");
+        assert_eq!(double.candidates.len(), 1);
+        assert_eq!(double.candidates[0].insert_text, "\"Application Support/\"");
+        assert!(!double.candidates[0].trailing_space);
+        assert_eq!(
+            double.candidates[0].cursor_offset,
+            Some("\"Application Support/\"".len() - 1)
+        );
+
+        // Continuing inside already-closed double quotes: cursor right before `"`.
+        ctx.contextual_candidates.insert(
+            "fs.dirs".to_string(),
+            vec![CommandCandidateValue {
+                value: "Application Support/Orca/".to_string(),
+                label: "Application Support/Orca/".to_string(),
+                description: "Directory".to_string(),
+            }],
+        );
+        let nested_input = "/new -d \"Application Support/\"";
+        let nested_cursor = nested_input.len() - 1;
+        let nested = complete_input(nested_input, nested_cursor, std::slice::from_ref(&spec), &ctx)
+            .expect("nested inside quotes");
+        assert_eq!(nested.replace_range, Some((8, nested_input.len())));
+        assert_eq!(nested.candidates.len(), 1);
+        assert_eq!(nested.candidates[0].insert_text, "\"Application Support/Orca/\"");
+        assert!(!nested.candidates[0].trailing_space);
+        assert_eq!(
+            nested.candidates[0].cursor_offset,
+            Some("\"Application Support/Orca/\"".len() - 1)
+        );
     }
 }

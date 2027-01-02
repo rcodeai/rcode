@@ -6028,8 +6028,24 @@ impl std::error::Error for SessionDirectoryError {
     }
 }
 
+pub(crate) fn process_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const VARIABLE: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const VARIABLE: &str = "HOME";
+
+    std::env::var_os(VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub(crate) fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf> {
-    let path = match directory {
+    let home = process_home_dir();
+    let expanded = match directory {
+        Some(path) => Some(rcode_protocol::expand_tilde(&path, home.as_deref())?),
+        None => None,
+    };
+    let path = match expanded {
         Some(path) if path.is_absolute() => path,
         Some(path) => std::env::current_dir()?.join(path),
         None => std::env::current_dir()?,

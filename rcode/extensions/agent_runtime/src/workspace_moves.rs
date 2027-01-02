@@ -326,12 +326,15 @@ impl MoveAdmissionRegistry {
 }
 
 fn canonical_source_directory(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+    let home = crate::runtime::process_home_dir();
+    let expanded = rcode_protocol::expand_tilde(path, home.as_deref())
+        .unwrap_or_else(|_| path.to_path_buf());
+    let absolute = if expanded.is_absolute() {
+        expanded
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+            .map(|cwd| cwd.join(&expanded))
+            .unwrap_or(expanded)
     };
     std::fs::canonicalize(&absolute).unwrap_or(absolute)
 }

@@ -607,8 +607,10 @@ async fn authorize_inner(
         }
     }
     let boundaries = policy::resolve_boundaries(policy).await?;
-    let requested_path = normalize_requested_path(&boundaries, path);
-    let requested_destination = destination.map(|path| normalize_requested_path(&boundaries, path));
+    let requested_path = normalize_requested_path(&boundaries, path)?;
+    let requested_destination = destination
+        .map(|path| normalize_requested_path(&boundaries, path))
+        .transpose()?;
 
     let resolved_path = resolve_actual_path(&requested_path).await?;
     let resolved_destination = match &requested_destination {
@@ -888,13 +890,16 @@ fn write_path_presentation(call: &ToolCallRequest) -> ToolPresentationHints {
     }
 }
 
-fn normalize_requested_path(boundaries: &Boundaries, path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
+fn normalize_requested_path(boundaries: &Boundaries, path: &Path) -> CoreResult<PathBuf> {
+    let home = policy::process_home_dir();
+    let expanded = rcode_protocol::expand_tilde(path, home.as_deref())
+        .map_err(|error| policy::tool_error(error.to_string()))?;
+    let joined = if expanded.is_absolute() {
+        expanded
     } else {
-        boundaries.workspace_root.join(path)
+        boundaries.workspace_root.join(expanded)
     };
-    policy::normalize_lexical(&joined)
+    Ok(policy::normalize_lexical(&joined))
 }
 
 /// Resolves a normalized absolute path to its canonical actual location, following symlinks even

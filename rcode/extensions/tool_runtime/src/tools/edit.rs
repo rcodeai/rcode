@@ -1320,9 +1320,11 @@ fn verify_hashline_provenance(
 
 async fn path_policy_for(workspace_policy: &WorkspacePolicy) -> CoreResult<PathPolicy> {
     let boundaries = policy::resolve_boundaries(workspace_policy).await?;
+    let home_dir = policy::process_home_dir()
+        .unwrap_or_else(|| boundaries.workspace_root.clone());
     Ok(PathPolicy {
         cwd: boundaries.workspace_root.clone(),
-        home_dir: boundaries.workspace_root.clone(),
+        home_dir,
         url_schemes: Vec::new(),
         url_alias_schemes: Vec::new(),
         // rcode has no plan mode; this root also scopes hashline tag path recovery to the

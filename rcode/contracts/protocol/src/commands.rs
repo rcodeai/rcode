@@ -22,9 +22,10 @@ mod parser;
 mod usage;
 
 pub use completion::{
-    complete_input, complete_input_with_catalog, complete_input_with_catalog_and_raw_syntax,
-    complete_input_with_syntax_spans, complete_input_with_raw_syntax,
-    complete_input_with_segments, complete_input_with_sources, CompletionSyntax,
+    command_completion_slot, complete_input, complete_input_with_catalog,
+    complete_input_with_catalog_and_raw_syntax, complete_input_with_raw_syntax,
+    complete_input_with_segments, complete_input_with_sources, complete_input_with_syntax_spans,
+    CompletionSyntax,
 };
 pub use parser::{classify_command_name, parse_command};
 pub use usage::{
@@ -1335,6 +1336,27 @@ pub struct CommandCandidateValue {
     pub label: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// Lexical quote style of the active command token at the completion cursor.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandLexQuote {
+    None,
+    Single,
+    Double,
+}
+
+/// Tolerant lexical view of the command completion slot at a cursor position.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCompletionSlot {
+    pub command_name: String,
+    pub completed: Vec<String>,
+    pub active_prefix: String,
+    pub active_quote: CommandLexQuote,
 }
 /// A display-safe logical candidate with optional intermediate completion stops.
 ///

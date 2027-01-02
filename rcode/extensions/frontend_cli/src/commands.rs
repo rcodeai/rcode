@@ -554,62 +554,45 @@ const MAX_FS_COMPLETION_ENTRIES: usize = 256;
 
 /// Returns `(context_key, active_prefix, dirs_only)` when `input[..cursor]` targets a command
 /// slot that supports bounded local filesystem completion (`/attach`, `/new --dir`,
-/// `/session mv`, `/workspace mv`). Never matches `/trust` (`CLI-ACC-27`).
+/// `/session mv`, `/workspace mv`). Uses the protocol quote/escape-aware lexer so paths with
+/// spaces, backslash escapes, or quotes resolve accurately. Never matches `/trust` (`CLI-ACC-27`).
 #[cfg(any(feature = "tui", test))]
 pub(crate) fn active_fs_completion_request(
     input: &str,
     cursor: usize,
 ) -> Option<(&'static str, String, bool)> {
-    let cursor = cursor.min(input.len());
-    let prefix = input.get(..cursor)?;
-    let classification = classify_command_name(prefix)?;
-    if classification.ambiguous {
-        return None;
-    }
-    let after_name = prefix.get(classification.raw_span.end..)?;
-    if after_name.is_empty() || !after_name.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let trailing_space = after_name.chars().last().is_some_and(char::is_whitespace);
-    let tokens: Vec<&str> = after_name.split_whitespace().collect();
-    let active_raw = if trailing_space {
-        ""
-    } else {
-        tokens.last().copied().unwrap_or("")
-    };
-    let active = active_raw
-        .trim_start_matches(|ch| ch == '"' || ch == '\'')
-        .to_string();
-    let completed = if trailing_space {
-        &tokens[..]
-    } else {
-        &tokens[..tokens.len().saturating_sub(1)]
-    };
-    match classification.decoded_name.as_str() {
+    let slot = rcode_protocol::command_completion_slot(input, cursor)?;
+    let completed = slot.completed.as_slice();
+    match slot.command_name.as_str() {
         "/attach" => {
-            if completed.is_empty() && !active_raw.starts_with('-') {
-                Some((FS_PATHS_COMPLETION_KEY, active, false))
+            if completed.is_empty()
+                && !(slot.active_quote == rcode_protocol::CommandLexQuote::None
+                    && slot.active_prefix.starts_with('-'))
+            {
+                Some((FS_PATHS_COMPLETION_KEY, slot.active_prefix, false))
             } else {
                 None
             }
         }
         "/new" => {
-            if matches!(completed.last().copied(), Some("--dir" | "-d")) {
-                Some((FS_DIRS_COMPLETION_KEY, active, true))
+            if matches!(completed.last().map(String::as_str), Some("--dir" | "-d")) {
+                Some((FS_DIRS_COMPLETION_KEY, slot.active_prefix, true))
             } else {
                 None
             }
         }
         "/session" => {
-            if completed.first().copied() == Some("mv") && completed.len() == 2 {
-                Some((FS_DIRS_COMPLETION_KEY, active, true))
+            if completed.first().map(String::as_str) == Some("mv") && completed.len() == 2 {
+                Some((FS_DIRS_COMPLETION_KEY, slot.active_prefix, true))
             } else {
                 None
             }
         }
         "/workspace" => {
-            if completed.first().copied() == Some("mv") && matches!(completed.len(), 1 | 2) {
-                Some((FS_DIRS_COMPLETION_KEY, active, true))
+            if completed.first().map(String::as_str) == Some("mv")
+                && matches!(completed.len(), 1 | 2)
+            {
+                Some((FS_DIRS_COMPLETION_KEY, slot.active_prefix, true))
             } else {
                 None
             }
@@ -618,53 +601,171 @@ pub(crate) fn active_fs_completion_request(
     }
 }
 
-/// Bounded, non-recursive single-directory filesystem suggestions for command path slots.
+#[cfg(feature = "tui")]
+fn process_home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    const VARIABLE: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const VARIABLE: &str = "HOME";
+
+    std::env::var_os(VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 #[cfg(any(feature = "tui", test))]
+fn path_is_sep(ch: char, windows_style: bool) -> bool {
+    ch == '/' || (windows_style && ch == '\\')
+}
+
+#[cfg(any(feature = "tui", test))]
+fn is_windows_drive_absolute(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+#[cfg(any(feature = "tui", test))]
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[cfg(any(feature = "tui", test))]
+fn display_prefix_for_dir(
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+    sep: char,
+) -> String {
+    if let Some(home_dir) = home {
+        if let Ok(rest) = dir.strip_prefix(home_dir) {
+            if rest.as_os_str().is_empty() {
+                return format!("~{sep}");
+            }
+            let mut out = format!("~{sep}");
+            for component in rest.components() {
+                if let std::path::Component::Normal(part) = component {
+                    out.push_str(&part.to_string_lossy());
+                    out.push(sep);
+                }
+            }
+            return out;
+        }
+    }
+    let mut out = dir.to_string_lossy().into_owned();
+    if !out.ends_with('/') && !out.ends_with('\\') {
+        out.push(sep);
+    }
+    out
+}
+
+/// Bounded, non-recursive single-directory filesystem suggestions for command path slots.
+#[cfg(feature = "tui")]
 pub(crate) fn fs_path_completion_candidates(
     base_dir: Option<&std::path::Path>,
     raw_prefix: &str,
     dirs_only: bool,
 ) -> Vec<rcode_protocol::CommandCandidateValue> {
-    use std::path::{Path, PathBuf};
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = process_home_dir();
+    let cwd = std::env::current_dir().ok();
+    fs_path_completion_candidates_with(
+        base_dir,
+        home.as_deref(),
+        cwd.as_deref(),
+        raw_prefix,
+        dirs_only,
+        std::path::MAIN_SEPARATOR,
+    )
+}
+
+#[cfg(any(feature = "tui", test))]
+pub(crate) fn fs_path_completion_candidates_with(
+    base_dir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+    raw_prefix: &str,
+    dirs_only: bool,
+    sep: char,
+) -> Vec<rcode_protocol::CommandCandidateValue> {
+    use std::path::PathBuf;
+    let windows_style = sep == '\\';
     let (display_dir_prefix, fs_dir, basename_prefix) =
-        if let Some(rest) = raw_prefix.strip_prefix("~/") {
-            let Some(home_dir) = home.as_ref() else {
+        if let Some(rest) = raw_prefix
+            .strip_prefix("~/")
+            .or_else(|| windows_style.then(|| raw_prefix.strip_prefix("~\\")).flatten())
+        {
+            let Some(home) = home_dir else {
                 return Vec::new();
             };
-            match rest.rfind('/') {
+            let leading = &raw_prefix[..2];
+            match rest.rfind(|c| path_is_sep(c, windows_style)) {
                 Some(idx) => {
                     let rel_dir = &rest[..=idx];
-                    (format!("~/{rel_dir}"), home_dir.join(rel_dir), &rest[idx + 1..])
+                    (
+                        format!("{leading}{rel_dir}"),
+                        home.join(rel_dir),
+                        &rest[idx + 1..],
+                    )
                 }
-                None => ("~/".to_string(), home_dir.clone(), rest),
+                None => (leading.to_string(), home.to_path_buf(), rest),
             }
         } else if raw_prefix == "~" {
-            if home.is_some() {
+            if home_dir.is_some() {
+                let value = format!("~{sep}");
                 return vec![rcode_protocol::CommandCandidateValue {
-                    value: "~/".to_string(),
-                    label: "~/".to_string(),
+                    label: value.clone(),
+                    value,
                     description: "Home directory".to_string(),
                 }];
             }
             return Vec::new();
-        } else if raw_prefix.starts_with('/') {
-            let idx = raw_prefix.rfind('/').unwrap_or(0);
+        } else if raw_prefix.starts_with('/')
+            || (windows_style
+                && (is_windows_drive_absolute(raw_prefix) || raw_prefix.starts_with("\\\\")))
+        {
+            let idx = raw_prefix
+                .rfind(|c| path_is_sep(c, windows_style))
+                .unwrap_or(0);
             let dir_str = &raw_prefix[..=idx];
-            (dir_str.to_string(), PathBuf::from(dir_str), &raw_prefix[idx + 1..])
+            (
+                dir_str.to_string(),
+                PathBuf::from(dir_str),
+                &raw_prefix[idx + 1..],
+            )
         } else {
-            let root = base_dir
-                .map(Path::to_path_buf)
-                .or_else(|| std::env::current_dir().ok());
-            let Some(root) = root else {
-                return Vec::new();
+            let (root, fell_back_to_home) = match (base_dir, home_dir, cwd) {
+                (Some(dir), _, _) => (dir, false),
+                (None, Some(home), _) => (home, true),
+                (None, None, Some(c)) => (c, false),
+                (None, None, None) => return Vec::new(),
             };
-            match raw_prefix.rfind('/') {
+            match raw_prefix.rfind(|c| path_is_sep(c, windows_style)) {
                 Some(idx) => {
                     let rel_dir = &raw_prefix[..=idx];
-                    (rel_dir.to_string(), root.join(rel_dir), &raw_prefix[idx + 1..])
+                    (
+                        rel_dir.to_string(),
+                        root.join(rel_dir),
+                        &raw_prefix[idx + 1..],
+                    )
                 }
-                None => (String::new(), root, raw_prefix),
+                None if raw_prefix.is_empty() => {
+                    let display = if fell_back_to_home {
+                        format!("~{sep}")
+                    } else if cwd.is_some_and(|c| same_directory(root, c)) {
+                        String::new()
+                    } else {
+                        display_prefix_for_dir(root, home_dir, sep)
+                    };
+                    (display, root.to_path_buf(), "")
+                }
+                None => (String::new(), root.to_path_buf(), raw_prefix),
             }
         };
 
@@ -686,7 +787,10 @@ pub(crate) fn fs_path_completion_candidates(
         if !name.starts_with(basename_prefix) {
             continue;
         }
-        let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
+        // Follow symlinks so symlinked directories like macOS `/tmp -> private/tmp` are included.
+        let is_dir = std::fs::metadata(entry.path())
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         if dirs_only && !is_dir {
             continue;
         }
@@ -697,8 +801,11 @@ pub(crate) fn fs_path_completion_candidates(
     entries
         .into_iter()
         .map(|(is_dir, name)| {
-            let suffix = if is_dir { "/" } else { "" };
-            let value = format!("{display_dir_prefix}{name}{suffix}");
+            let value = if is_dir {
+                format!("{display_dir_prefix}{name}{sep}")
+            } else {
+                format!("{display_dir_prefix}{name}")
+            };
             rcode_protocol::CommandCandidateValue {
                 label: value.clone(),
                 value,
@@ -2018,6 +2125,27 @@ mod workspace_trust_completion_tests {
             None,
             "/trust must stay zero-FS-I/O"
         );
+        assert_eq!(
+            active_fs_completion_request(
+                r#"/new -d "My Folder/sub""#,
+                r#"/new -d "My Folder/sub"#.len()
+            ),
+            Some((FS_DIRS_COMPLETION_KEY, "My Folder/sub".to_string(), true))
+        );
+        assert_eq!(
+            active_fs_completion_request(
+                r"/new -d My\ Folder/sub",
+                r"/new -d My\ Folder/sub".len()
+            ),
+            Some((FS_DIRS_COMPLETION_KEY, "My Folder/sub".to_string(), true))
+        );
+        assert_eq!(
+            active_fs_completion_request(
+                r"/new -d 'C:\My Folder\'",
+                r"/new -d 'C:\My Folder\".len()
+            ),
+            Some((FS_DIRS_COMPLETION_KEY, r"C:\My Folder\".to_string(), true))
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "rcode-cli-fs-test-{}",
@@ -2026,14 +2154,56 @@ mod workspace_trust_completion_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(dir.join("child_dir")).unwrap();
-        std::fs::write(dir.join("pic.png"), "").unwrap();
-        let all = fs_path_completion_candidates(Some(&dir), "", false);
+        let home = dir.join("fake-home");
+        let project = home.join("Projects").join("demo");
+        let symlink_target = dir.join("real-target");
+        std::fs::create_dir_all(project.join("child_dir")).unwrap();
+        std::fs::create_dir_all(&symlink_target).unwrap();
+        std::fs::write(project.join("pic.png"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&symlink_target, project.join("linked_dir")).unwrap();
+
+        // Focused session == cwd -> concise relative entries + symlinked directory included.
+        let all = fs_path_completion_candidates_with(
+            Some(&project),
+            Some(&home),
+            Some(&project),
+            "",
+            false,
+            '/',
+        );
         assert!(all.iter().any(|c| c.value == "child_dir/"));
         assert!(all.iter().any(|c| c.value == "pic.png"));
-        let dirs = fs_path_completion_candidates(Some(&dir), "", true);
-        assert_eq!(dirs.len(), 1);
-        assert_eq!(dirs[0].value, "child_dir/");
+        let dirs = fs_path_completion_candidates_with(
+            Some(&project),
+            Some(&home),
+            Some(&project),
+            "",
+            true,
+            '/',
+        );
+        assert!(dirs.iter().any(|c| c.value == "child_dir/"));
+        #[cfg(unix)]
+        assert!(dirs.iter().any(|c| c.value == "linked_dir/"), "symlinked dir must appear: {dirs:?}");
+
+        // Focused session != cwd -> tilde-abbreviated prefix so `/new -d` resolves to session dir.
+        let prefixed = fs_path_completion_candidates_with(
+            Some(&project),
+            Some(&home),
+            Some(&dir),
+            "",
+            true,
+            '/',
+        );
+        assert!(prefixed.iter().any(|c| c.value == "~/Projects/demo/child_dir/"), "{prefixed:?}");
+
+        // No focused session -> falls back to user home directory with `~/` (Unix) / `~\` (Windows).
+        let home_unix = fs_path_completion_candidates_with(None, Some(&home), Some(&dir), "", true, '/');
+        assert!(home_unix.iter().any(|c| c.value == "~/Projects/"), "{home_unix:?}");
+
+        let home_win = fs_path_completion_candidates_with(None, Some(&home), Some(&dir), "", true, '\\');
+        assert!(home_win.iter().any(|c| c.value == r"~\Projects\"), "{home_win:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

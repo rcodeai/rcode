@@ -187,7 +187,7 @@ impl ShellTool {
 
         let working_directory = match requested_cwd {
             Some(path) => {
-                let target = policy::resolve_target(&boundaries, Path::new(path));
+                let target = policy::resolve_target(&boundaries, Path::new(path))?;
                 let canonical = tokio::fs::canonicalize(&target)
                     .await
                     .map_err(|error| {
