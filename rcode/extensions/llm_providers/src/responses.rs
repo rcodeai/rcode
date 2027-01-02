@@ -1237,6 +1237,21 @@ fn project_output(
     Ok(output)
 }
 
+fn message_part_kinds(item: &Value) -> Vec<&str> {
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("type").and_then(Value::as_str))
+        .collect()
+}
+
+fn nonempty_string_field<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
+    item.get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 fn validate_output_item_status(
     provider_id: &str,
     item: &Value,
@@ -2888,6 +2903,114 @@ impl ResponsesAssembler {
         Ok(Assembled::default())
     }
 
+    fn verify_complete_item_matches_terminal(
+        &self,
+        index: u64,
+        done_item: &Value,
+        terminal_item: &Value,
+        terminal_projection: &OutputItemProjection,
+    ) -> CoreResult<()> {
+        // Spec: LLM-API-03
+        if done_item == terminal_item {
+            return Ok(());
+        }
+        let done_output = project_output(
+            &self.provider_id,
+            self.dialect,
+            std::slice::from_ref(done_item),
+            false,
+            false,
+            None,
+        )?;
+        let done_projection = done_output.items.first().ok_or_else(|| {
+            external(format!(
+                "{} Responses output_item.done projected no item for output_index {index}",
+                self.provider_id
+            ))
+        })?;
+        match terminal_projection.kind.as_str() {
+            "message" => {
+                let done_kinds = message_part_kinds(done_item);
+                let terminal_kinds = message_part_kinds(terminal_item);
+                let both_empty_non_refusal = done_projection.text.is_empty()
+                    && terminal_projection.text.is_empty()
+                    && !done_kinds.contains(&"refusal")
+                    && !terminal_kinds.contains(&"refusal");
+                if !both_empty_non_refusal && done_kinds != terminal_kinds {
+                    return Err(external(format!(
+                        "{} Responses output_item.done message content part types disagree with terminal output_index {index}",
+                        self.provider_id
+                    )));
+                }
+                if done_projection.text != terminal_projection.text
+                    || (!both_empty_non_refusal
+                        && done_projection.text_parts != terminal_projection.text_parts)
+                {
+                    return Err(external(format!(
+                        "{} Responses output_item.done message content disagrees with terminal output_index {index}",
+                        self.provider_id
+                    )));
+                }
+                Ok(())
+            }
+            "reasoning" => {
+                if self.dialect.is_openai() {
+                    let summary_both_empty = done_projection.summary.is_empty()
+                        && terminal_projection.summary.is_empty();
+                    if done_projection.summary != terminal_projection.summary
+                        || (!summary_both_empty
+                            && done_projection.summary_parts != terminal_projection.summary_parts)
+                    {
+                        return Err(external(format!(
+                            "{} Responses output_item.done reasoning summary disagrees with terminal output_index {index}",
+                            self.provider_id
+                        )));
+                    }
+                    let reasoning_both_empty = done_projection.reasoning_text.is_empty()
+                        && terminal_projection.reasoning_text.is_empty();
+                    if done_projection.reasoning_text != terminal_projection.reasoning_text
+                        || (!reasoning_both_empty
+                            && done_projection.reasoning_text_parts
+                                != terminal_projection.reasoning_text_parts)
+                    {
+                        return Err(external(format!(
+                            "{} Responses output_item.done reasoning text disagrees with terminal output_index {index}",
+                            self.provider_id
+                        )));
+                    }
+                    if let (Some(done_encrypted), Some(terminal_encrypted)) = (
+                        nonempty_string_field(done_item, "encrypted_content"),
+                        nonempty_string_field(terminal_item, "encrypted_content"),
+                    ) {
+                        if done_encrypted != terminal_encrypted {
+                            return Err(external(format!(
+                                "{} Responses output_item.done encrypted_content disagrees with terminal output_index {index}",
+                                self.provider_id
+                            )));
+                        }
+                    }
+                } else {
+                    let thinking_both_empty = done_projection.thinking.is_empty()
+                        && terminal_projection.thinking.is_empty();
+                    if done_projection.thinking != terminal_projection.thinking
+                        || (!thinking_both_empty
+                            && done_projection.thinking_parts != terminal_projection.thinking_parts)
+                    {
+                        return Err(external(format!(
+                            "{} Responses output_item.done reasoning content disagrees with terminal output_index {index}",
+                            self.provider_id
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(external(format!(
+                "{} Responses output_item.done disagrees with terminal output_index {index}",
+                self.provider_id
+            ))),
+        }
+    }
+
     fn verify_indexed_parts(
         provider_id: &str,
         output_index: u64,
@@ -3021,12 +3144,12 @@ impl ResponsesAssembler {
                     }
                 }
             } else if let Some(item) = &state.complete_item {
-                if item != terminal_item {
-                    return Err(external(format!(
-                        "{} Responses output_item.done disagrees with terminal output_index {index}",
-                        self.provider_id
-                    )));
-                }
+                self.verify_complete_item_matches_terminal(
+                    *index,
+                    item,
+                    terminal_item,
+                    projection,
+                )?;
             }
             Self::verify_indexed_parts(
                 &self.provider_id,
@@ -4469,6 +4592,266 @@ mod indexed_state_tests {
                 .content,
             "AB"
         );
+    }
+
+    #[test]
+    fn output_item_done_ignores_benign_wire_shape_differences_against_terminal() {
+        // Spec: LLM-API-03
+        let mut assembler = assembler();
+        handle(
+            &mut assembler,
+            "response.reasoning_text.delta",
+            json!({
+                "item_id": "rs_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Let's read mcp://index.",
+            }),
+        );
+        handle(
+            &mut assembler,
+            "response.output_item.done",
+            json!({
+                "output_index": 0,
+                "item": {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "content": [{"type": "reasoning_text", "text": "Let's read mcp://index."}],
+                    "encrypted_content": null,
+                },
+            }),
+        );
+        handle(
+            &mut assembler,
+            "response.output_item.done",
+            json!({
+                "output_index": 1,
+                "item": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": [{"type": "output_text", "text": "Checking MCP."}],
+                },
+            }),
+        );
+        handle(
+            &mut assembler,
+            "response.completed",
+            json!({
+                "response": {
+                    "id": "resp",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "rs_1",
+                            "type": "reasoning",
+                            "status": "completed",
+                            "summary": [],
+                            "content": [{"type": "reasoning_text", "text": "Let's read mcp://index."}],
+                            "encrypted_content": "opaque-terminal-token",
+                        },
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "phase": "commentary",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "Checking MCP.",
+                                "annotations": [],
+                                "logprobs": [],
+                            }],
+                        },
+                    ],
+                },
+            }),
+        );
+        let response = assembler
+            .on_eof()
+            .expect("benign wire differences must not fail terminal validation")
+            .completed
+            .expect("completed response");
+        assert_eq!(response.message.content, "Checking MCP.");
+        assert_eq!(
+            response.extra.get("thinking").and_then(Value::as_str),
+            Some("Let's read mcp://index.")
+        );
+    }
+
+    #[test]
+    fn output_item_done_rejects_semantic_disagreements_with_specific_reason() {
+        // Spec: LLM-API-03
+        let cases = [
+            (
+                "reasoning summary",
+                json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "plan A"}],
+                }),
+                json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "plan B"}],
+                }),
+            ),
+            (
+                "reasoning text",
+                json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "thought A"}],
+                }),
+                json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "thought B"}],
+                }),
+            ),
+            (
+                "encrypted_content",
+                json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "encrypted_content": "secret-blob-A",
+                }),
+                json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "encrypted_content": "secret-blob-B",
+                }),
+            ),
+            (
+                "message content",
+                json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hello"}],
+                }),
+                json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "goodbye"}],
+                }),
+            ),
+            (
+                "message content part types",
+                json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "same"}],
+                }),
+                json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "same"}],
+                }),
+            ),
+        ];
+
+        for (expected_reason, done_item, terminal_item) in cases {
+            let mut assembler = assembler();
+            handle(
+                &mut assembler,
+                "response.output_item.done",
+                json!({"output_index": 0, "item": done_item}),
+            );
+            let error = assembler
+                .handle(SseEvent {
+                    event: Some("response.completed".to_string()),
+                    data: json!({
+                        "response": {
+                            "id": "resp",
+                            "status": "completed",
+                            "output": [terminal_item],
+                        },
+                    })
+                    .to_string(),
+                })
+                .err()
+                .expect("semantic mismatch must fail")
+                .to_string();
+            assert!(
+                error.contains(expected_reason),
+                "expected '{expected_reason}' in error: {error}"
+            );
+            assert!(
+                !error.contains("secret-blob-A") && !error.contains("secret-blob-B"),
+                "error must not echo encrypted_content: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_output_item_done_accepts_empty_forms_and_rejects_text_conflict() {
+        let mut ok_assembler = ResponsesAssembler::new(
+            "deepseek".to_string(),
+            ResponsesDialect::Deepseek,
+            ThinkingSource::LiveFirst,
+            test_dispatch_credential("deepseek"),
+            None,
+            None,
+        );
+        handle(
+            &mut ok_assembler,
+            "response.output_item.done",
+            json!({
+                "output_index": 0,
+                "item": {"id": "rs_1", "type": "reasoning", "content": null},
+            }),
+        );
+        handle(
+            &mut ok_assembler,
+            "response.completed",
+            json!({
+                "response": {
+                    "id": "resp",
+                    "status": "completed",
+                    "output": [{"id": "rs_1", "type": "reasoning", "status": "completed", "content": ""}],
+                },
+            }),
+        );
+        assert!(ok_assembler.on_eof().expect("empty reasoning forms match").completed.is_some());
+
+        let mut bad_assembler = ResponsesAssembler::new(
+            "deepseek".to_string(),
+            ResponsesDialect::Deepseek,
+            ThinkingSource::LiveFirst,
+            test_dispatch_credential("deepseek"),
+            None,
+            None,
+        );
+        handle(
+            &mut bad_assembler,
+            "response.output_item.done",
+            json!({
+                "output_index": 0,
+                "item": {"id": "rs_1", "type": "reasoning", "content": "thought 1"},
+            }),
+        );
+        let error = bad_assembler
+            .handle(SseEvent {
+                event: Some("response.completed".to_string()),
+                data: json!({
+                    "response": {
+                        "id": "resp",
+                        "status": "completed",
+                        "output": [{"id": "rs_1", "type": "reasoning", "content": "thought 2"}],
+                    },
+                })
+                .to_string(),
+            })
+            .err()
+            .expect("conflicting DeepSeek reasoning must fail")
+            .to_string();
+        assert!(error.contains("reasoning content"), "unexpected error: {error}");
     }
 }
 #[cfg(test)]
