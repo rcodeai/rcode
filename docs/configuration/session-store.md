@@ -15,13 +15,33 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 
 <ConfigSectionTable section="session_store" />
 
-For JSONL, the default session directory is `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root `~/.rcode`), with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, a private-results collection, and an `agents/` directory with one history file per agent.
+For JSONL, the default session directory is `<DataRoot>/workspaces/<uuid-v4>/sessions/<session_id>/` (`~/.rcode/workspaces/<uuid-v4>/sessions/<session_id>/` under the default data root `~/.rcode`), with no extra `data/` level. Session files such as `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, private results, recovery files, and `agents/` sit directly inside that directory.
 
-Bootstrap resolves the root before configuration sources; omitted `data_dir` follows that immutable root. With an explicit `data_dir`, those files sit directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory.
+Bootstrap resolves the root before configuration sources; omitted `data_dir` follows that immutable root and uses the workspace UUID layout above. `<uuid-v4>` is a fresh random UUID v4 bound to one canonical workspace path by `<uuid>/metadata.json`. Runtime `SessionMeta.directory` is projected from that enclosing workspace metadata; a stored `directory` field in session `meta.json` is ignored.
+
+With an explicit `session_store.data_dir`, files instead sit under `<data_dir>/sessions/<id>/`, and that tree is never enumerated, relocated, or moved by workspace storage. An explicit `data_dir` outside `DataRoot` is not covered by the root lifetime lock.
+
+Default workspace-backed JSONL never falls back to `<DataRoot>/local/sessions/<id>/data/`. Legacy default session trees are left byte-intact: never read for default discovery, listed, migrated, or deleted. Direct `SessionStore::create_session` in default workspace mode rejects `meta.directory = None` before writing; runtime/controller creation still resolves an omitted cwd to the process working directory, and `Memory` or explicit-`data_dir` stores keep their existing directory rules.
 
 Session leases exclude other holders of the same session inside the owning process without blocking distinct sessions. JSONL creates no per-session OS lock and no sibling `<id>.lock` file; namespace operations likewise use no namespace lock files. Cross-process session or namespace sharing is unsupported: default root-derived storage relies on the host-held `DataRoot` lifetime lock, and an outside `data_dir` is not protected by that lock. In-process synchronization, CAS checks, journal integrity, and recovery rules are unchanged.
 
 Both official backends preserve complete per-agent histories and report no removals through the append receipt; no count-based pruning or compaction rewrites stored messages. A custom `SessionStore` implementation that removes history messages must report its exact removals through that receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
+
+## Workspace moves and offline recovery
+
+Default workspace-backed JSONL supports whole-workspace relocation and single-session transfer. Both require moves of unloaded, unleased stored data: live sessions (even idle), leased sessions, and in-flight create/attach/close/delete work reject without mutation. Frontends route moves through the root `WorkspaceMoves` service. `Memory` and explicit-`data_dir` JSONL return unsupported errors for move primitives, and an explicit `data_dir` tree is never structurally moved.
+
+Whole-workspace relocation requires a canonical source and an existing canonical destination directory. It atomically rewrites only `metadata.json.directory` and keeps the workspace UUID and physical root unchanged. Every session file, including `prompt-cache.json` and workspace namespaces such as stored MCP enable records, stays byte-for-byte intact. Project scopes, config projections, and exact-path trust are re-established fresh at the destination path rather than copied.
+
+A cross-UUID `move_session` transfers one session to another workspace UUID and clears only that session's `prompt-cache.json`, leaving history, blobs, `session_data.jsonl`, and metadata otherwise intact with the same `SessionId`. Same-workspace transfers are no-ops that preserve prompt cache. The destination binding and full target parent chain are synced durably before source transfer, retirement, or deletion, and an existing target is never overwritten.
+
+Same-filesystem session moves commit by atomic rename. Cross-device moves copy into private destination staging outside `sessions/`, verify every file byte-for-byte, durably record ID-only phases in a private transient journal, and atomically publish into destination `sessions/<id>` as the logical commit. Only after the durable target chain and identical destination copy are verified does source retirement move the source to a hidden private backup and delete it.
+
+Before every workspace-mode session operation, including reads, the store recovers pending move journals under the workspace gate without creating workspaces. Verified unpublished scratch files are cleaned up. Corrupt, truncated, or conflicting committed journals fail closed with all artifacts preserved, blocking subsequent workspace-mode operations until externally resolved; valid committed journals finish verified publication and source cleanup or preserve source.
+
+Cancellation before publication leaves no commit; once publication wins the handoff, commit, target durability, and cleanup run to completion even if the caller drops its future. A post-commit directory sync or cleanup failure after commit returns success with `durability_warning = true` rather than rolling back or retrying, while no-op moves return `false`.
+
+Moving an unleased, unloaded session directory manually between two `workspaces/<uuid>/sessions/` directories is recognized on the next `load_session`, `list_sessions`, or `lease_session` (and cold runtime attach) under the new containing workspace's canonical directory. No cached index hides offline moves, and no startup migration or metadata rewrite runs. If two workspace roots contain the same `SessionId`, lookup fails closed.
 
 ## Session settings
 
@@ -75,7 +95,7 @@ Selected values whose evidence comes from `!command` or is otherwise unproven re
 
 Prompt-cache storage contains bounded cache metadata only; it does not store provider KV data or conversation history. The JSONL backend keeps this metadata in the optional `prompt-cache.json` sidecar, so it can remain available across process restarts.
 
-The memory backend keeps it only in process-local memory.
+The memory backend keeps it only in process-local memory. Whole-workspace relocation preserves `prompt-cache.json` byte-for-byte; only an explicit transfer of that session to a different workspace UUID clears it.
 
 Persisted metadata is only a hint for a future request. Provider, route, binding, prefix, and cache-policy differences can make it unusable, so persistence does not guarantee a cache hit.
 

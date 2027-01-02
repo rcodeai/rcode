@@ -46,12 +46,26 @@ RCODE_DATA_DIR=/path/to/rcode-data cargo rcode-preset run daemon
 ├── shared/
 │   ├── data_store/namespaces/<encoded_namespace>.json
 │   └── extensions/<encoded_extension_id>/
-└── local/
+├── local/
+│   ├── data_store/namespaces/<encoded_namespace>.json
+│   └── extensions/<encoded_extension_id>/
+└── workspaces/<uuid-v4>/
+    ├── metadata.json
     ├── data_store/namespaces/<encoded_namespace>.json
-    └── extensions/<encoded_extension_id>/
+    └── sessions/<session_id>/
 ```
 
-Existing owner entries are not DataStore-owned and are never modified by activation or data operations. They include `shared/config.toml`, `local/sessions/<id>/data/`, `local/vault.db`, `local/vault.key`, and `local/frontend-cli-state.json`.
+Other owner entries are not global DataStore-owned and are never modified by global activation or data operations. They include `shared/config.toml`, `local/vault.db`, `local/vault.key`, and `local/frontend-cli-state.json`. Session files under `workspaces/<uuid-v4>/sessions/<session_id>/` belong to the session store.
+
+Legacy `<DataRoot>/local/sessions/` trees and legacy global `Local` MCP `"ws."` plus `<64hex>` enable records are inert leftovers of the previous layout. They are never read for default discovery or mapping, migrated, rewritten, or deleted. Accessing old session data requires an explicit external `session_store.data_dir` or manual placement, never automatic fallback.
+
+## Workspace storage
+
+Default workspace-backed JSONL placement maps each canonical workspace directory to `<DataRoot>/workspaces/<uuid-v4>/`, whose entry name is a fresh lowercase UUID v4 rather than a path hash or digest. `metadata.json` stores `{ "directory": "<canonical absolute path>" }` as binding metadata, replaced atomically under the DataStore-owned workspace gate. UUID workspace roots and `data_store/namespaces` are created lazily on persistent writes, not on passive lookup.
+
+No index file or database persists path-to-UUID state: `lookup`, `list`, and session discovery resolve mappings on demand from workspace `metadata.json` files. Durable project data is placed by workspace UUID and `SessionId`, while canonical paths serve only binding metadata, live lookup/scopes, containment, and exact-path security trust.
+
+`WorkspaceNamespaces` (obtained through `workspace_namespaces(&entry)`) stores workspace-scoped namespaces in `<entry.root>/data_store/namespaces` with the same format, limits, CAS, and commit-point rules as global namespaces. Operations serialize under the workspace gate and revalidate the workspace binding so writes never land in a rebound root. Project MCP manual-enable records use namespace `mcp.servers` here, keyed by plain `<local_id>`.
 
 Activation requires an absolute root. It creates missing root, `shared`, and `local` directories plus both scopes' `data_store`, `data_store/namespaces`, and `extensions` directories, then validates existing paths. The root, both scopes, and their namespace and extension roots must be real pairwise-distinct directories strictly contained beneath the canonical activated root. Symlinks, junctions, reparse points, file aliases, traversal, and outside-root escapes fail activation with no fallback.
 

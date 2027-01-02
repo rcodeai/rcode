@@ -4,19 +4,17 @@
 //! Layout (IDs are validated single path components before any path is derived):
 //!
 //! ```text
-//! # Omitted data_dir (JSONL default, `<data_root>/local/sessions/`):
-//! <data_root>/local/sessions/
-//! └── <session_id>/
-//!     └── data/
-//!         ├── meta.json
-//!         ├── turns.jsonl
-//!         ├── children.jsonl
-//!         ├── session_data.jsonl # incremental session data
-//!         ├── prompt-cache.json  # optional cache metadata
-//!         └── agents/
-//!             ├── <agent_id>.jsonl
-//!             ├── <agent_id>.jsonl.pending  # unresolved append barrier
-//!             └── <agent_id>.recovery.json  # per-agent recovery record
+//! # Omitted data_dir (JSONL default, workspace-backed):
+//! <data_root>/workspaces/<workspace_uuid>/sessions/<session_id>/
+//! ├── meta.json
+//! ├── turns.jsonl
+//! ├── children.jsonl
+//! ├── session_data.jsonl
+//! ├── prompt-cache.json
+//! └── agents/
+//!     ├── <agent_id>.jsonl
+//!     ├── <agent_id>.jsonl.pending
+//!     └── <agent_id>.recovery.json
 //!
 //! # Explicit data_dir:
 //! <data_dir>/sessions/
@@ -41,8 +39,8 @@
 //! every appended message. Forks atomically replace the target history with a point-in-time
 //! snapshot of the source through a unique same-directory temporary file plus atomic rename.
 //!
-//! Every session operation runs under one process-local per-session gate keyed by the resolved
-//! session root and shared across store instances in this process (`STR-API-05`, `STR-DEC-05`).
+//! Every session operation runs under one process-local session gate shared across store
+//! instances; workspace-backed sessions use stable workspace-storage and session identities.
 //! No session lock file is created, opened, or acquired, and pre-existing sibling files are
 //! left untouched. No JSONL writer is cached across appends or lease boundaries: every append
 //! opens the current file afresh, so a `rename` performed while no lease is held can never be
@@ -61,7 +59,10 @@ use crate::common::{
     released_lease, sort_sessions, unknown_session, validate_recovery_record,
 };
 use crate::id;
-use crate::locks::{shared_session_gate, KeyedLocks};
+use crate::locks::{
+    lock_or_recover, pending_creates, shared_session_gate, shared_workspace_session_gate, KeyedLocks,
+    PendingCreate,
+};
 use crate::runtime::{HotSettings, JsonlLayout, StoreRuntime};
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::prompt_cache::{
@@ -73,7 +74,7 @@ use rcode_protocol::{
     SessionDataOwner, SessionId, SessionLease, SessionMeta, SessionModelPatch,
     SessionSettingsInitializer, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
     TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
-    TURN_METRICS_PAGE_MAX_LIMIT,
+    WorkspaceStorage, WorkspaceStorageEntry, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -88,23 +89,29 @@ use tokio::sync::{watch, OwnedMutexGuard, RwLock};
 const PROMPT_CACHE_FILE: &str = "prompt-cache.json";
 
 mod private_results;
+mod move_journal;
+mod workspace_moves;
 
 /// Durable JSONL `SessionStore` backend rooted at the layout resolved during `init`.
 pub(crate) struct JsonlSessionStore {
     runtime: Arc<StoreRuntime>,
     layout: JsonlLayout,
     sessions_root: PathBuf,
-    context_locks: KeyedLocks<ContextKey>,
+    workspace_entry: Option<WorkspaceStorageEntry>,
+    workspace_origin: Option<Arc<dyn WorkspaceStorage>>,
+    context_locks: Arc<KeyedLocks<ContextKey>>,
     /// Recovery records last written by this live store instance. A record whose exact bytes
     /// still match may be used for in-process barriers; a pre-existing or replaced record cannot
     /// authorize crash retry without durable write evidence (`STR-API-03`).
-    recovery_writes: std::sync::Mutex<HashMap<(SessionId, AgentId), [u8; 32]>>,
+    recovery_writes: Arc<std::sync::Mutex<HashMap<(SessionId, AgentId), [u8; 32]>>>,
     #[cfg(test)]
     recovery_replacement_durable: bool,
     #[cfg(test)]
     test_gate: Option<Arc<TransactionGate>>,
     #[cfg(test)]
     test_list_gate: Option<Arc<ListingGate>>,
+    #[cfg(test)]
+    creation_pause: std::sync::Mutex<Option<Arc<CreationPauseGate>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -159,20 +166,93 @@ impl JsonlSessionStore {
                     "session_store JSONL storage layout is unavailable".to_string(),
                 )
             })?;
-        let sessions_root = layout.sessions_root();
-        tokio::fs::create_dir_all(&sessions_root).await?;
+        let sessions_root = match &layout {
+            JsonlLayout::Explicit { .. } => {
+                let root = layout.sessions_root();
+                tokio::fs::create_dir_all(&root).await?;
+                root
+            }
+            JsonlLayout::Workspace { .. } => PathBuf::new(),
+        };
         Ok(Self {
             runtime,
             layout,
             sessions_root,
-            context_locks: KeyedLocks::new(),
-            recovery_writes: std::sync::Mutex::new(HashMap::new()),
+            workspace_entry: None,
+            workspace_origin: None,
+            context_locks: Arc::new(KeyedLocks::new()),
+            recovery_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             recovery_replacement_durable: cfg!(unix),
             #[cfg(test)]
             test_gate: None,
             #[cfg(test)]
             test_list_gate: None,
+            #[cfg(test)]
+            creation_pause: std::sync::Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_workspace_for_test(
+        storage: Arc<dyn WorkspaceStorage>,
+    ) -> CoreResult<Arc<Self>> {
+        let config = crate::SessionStoreConfig {
+            backend: crate::StoreBackend::Jsonl,
+            data_dir: None,
+            fsync_on_append: false,
+        };
+        let context = Arc::new(rcode_core::ConfigResolutionContext::new(None));
+        let runtime = Arc::new(StoreRuntime::new(&config, context, Some(storage))?);
+        Ok(Arc::new(Self::open(runtime).await?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_creation_pause(&self, gate: Arc<CreationPauseGate>) {
+        *crate::locks::lock_or_recover(&self.creation_pause) = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_pending_create_removed(&self, session_id: &SessionId) {
+        if let Some(storage) = self.workspace_storage() {
+            let registry = pending_creates(&storage);
+            loop {
+                let registered = lock_or_recover(&registry).iter().any(|entry| entry.id == *session_id);
+                if !registered {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    fn workspace_storage(&self) -> Option<Arc<dyn WorkspaceStorage>> {
+        match &self.layout {
+            JsonlLayout::Workspace { storage } => Some(Arc::clone(storage)),
+            JsonlLayout::Explicit { .. } => None,
+        }
+    }
+
+    fn bound_to_workspace(&self, entry: &WorkspaceStorageEntry) -> Arc<Self> {
+        let layout = JsonlLayout::Explicit { data_dir: entry.root.clone() };
+        Arc::new(Self {
+            runtime: Arc::clone(&self.runtime),
+            sessions_root: layout.sessions_root(),
+            layout,
+            workspace_entry: Some(entry.clone()),
+            workspace_origin: self.workspace_storage(),
+            context_locks: Arc::clone(&self.context_locks),
+            recovery_writes: Arc::clone(&self.recovery_writes),
+            #[cfg(test)]
+            recovery_replacement_durable: self.recovery_replacement_durable,
+            #[cfg(test)]
+            test_gate: self.test_gate.clone(),
+            #[cfg(test)]
+            test_list_gate: self.test_list_gate.clone(),
+            #[cfg(test)]
+            creation_pause: std::sync::Mutex::new(
+                crate::locks::lock_or_recover(&self.creation_pause).clone(),
+            ),
         })
     }
 
@@ -291,9 +371,124 @@ impl JsonlSessionStore {
         session_id: &SessionId,
     ) -> CoreResult<JsonlSessionLease> {
         id::validate_session_id(session_id)?;
-        let gate = shared_session_gate(self.layout.session_root(session_id));
-        let gate = gate.lock_owned().await;
+        if let Some(storage) = self.workspace_storage() {
+            let gate = shared_workspace_session_gate(&storage, session_id).lock_owned().await;
+            return self.workspace_lease_with_hold(&storage, session_id, gate).await;
+        }
+        let gate = shared_session_gate(self.layout.session_root(session_id)).lock_owned().await;
         self.lease_with_hold(session_id, gate).await
+    }
+
+    async fn workspace_lease_with_hold(
+        self: &Arc<Self>,
+        storage: &Arc<dyn WorkspaceStorage>,
+        session_id: &SessionId,
+        gate: OwnedMutexGuard<()>,
+    ) -> CoreResult<JsonlSessionLease> {
+        let mut transaction = storage.transaction().await?;
+        let entries = transaction.list().await?;
+        move_journal::recover(&entries)?;
+        let found = Self::find_workspace_entry(&entries, session_id).await?;
+        drop(transaction);
+        if let Some(entry) = found {
+            let bound = self.bound_to_workspace(&entry);
+            return bound.lease_with_hold(session_id, gate).await;
+        }
+        let hold = Arc::new(JsonlLeaseHold {
+            _gate: gate,
+            in_flight: InFlightOperations::new(),
+        });
+        Ok(JsonlSessionLease::new(session_id.clone(), Arc::clone(self), hold))
+    }
+
+    async fn find_workspace_entry(
+        entries: &[WorkspaceStorageEntry],
+        session_id: &SessionId,
+    ) -> CoreResult<Option<WorkspaceStorageEntry>> {
+        let mut found = None;
+        for entry in entries {
+            let path = entry.root.join("sessions").join(&session_id.0);
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(metadata) if metadata.file_type().is_dir() => {
+                    if found.replace(entry.clone()).is_some() {
+                        return Err(data_error("duplicate session identity across workspaces"));
+                    }
+                }
+                Ok(_) => return Err(data_error("session directory is not a directory")),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Ensures workspace placement before lease admission and keeps creation registered
+    /// under the storage gate until the session directory has been committed.
+    async fn workspace_creation(
+        self: &Arc<Self>,
+        storage: &Arc<dyn WorkspaceStorage>,
+        meta: SessionMeta,
+    ) -> CoreResult<(JsonlSessionLease, Arc<PendingCreateGuard>)> {
+        let session_id = meta.session_id.clone();
+        let directory = meta.directory.clone().expect("validated creation directory");
+        let registry = pending_creates(storage);
+        {
+            let mut transaction = storage.transaction().await?;
+            let entries = transaction.list().await?;
+            move_journal::recover(&entries)?;
+            let exists = Self::find_workspace_entry(&entries, &session_id).await?.is_some();
+            let mut pending = lock_or_recover(&registry);
+            if pending.iter().any(|entry| entry.id == session_id) || exists {
+                return Err(duplicate_session(&session_id));
+            }
+            pending.push(PendingCreate { id: session_id.clone(), directory: directory.clone() });
+        }
+
+        let guard = PendingCreateGuard::new(
+            Arc::clone(storage),
+            registry.clone(),
+            session_id.clone(),
+        );
+        #[cfg(test)]
+        let pause = crate::locks::lock_or_recover(&self.creation_pause).clone();
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            pause.pause().await;
+        }
+        let entry = match self.ensure_creation_workspace(storage, &directory).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                guard.clear().await;
+                return Err(error);
+            }
+        };
+        let gate = shared_workspace_session_gate(storage, &session_id).lock_owned().await;
+        let bound = self.bound_to_workspace(&entry);
+        let lease = match bound.lease_with_hold(&session_id, gate).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                guard.clear().await;
+                return Err(error);
+            }
+        };
+        if lease.validated_meta.is_some() {
+            guard.clear().await;
+            return released(Err(duplicate_session(&session_id)), lease.release().await);
+        }
+        Ok((lease, guard))
+    }
+
+    async fn ensure_creation_workspace(
+        &self,
+        storage: &Arc<dyn WorkspaceStorage>,
+        directory: &Path,
+    ) -> CoreResult<WorkspaceStorageEntry> {
+        let mut transaction = storage.transaction().await?;
+        let outcome = transaction.ensure(directory).await?;
+        if outcome.durability_warning {
+            tracing::warn!("workspace publication committed but required directory sync failed");
+        }
+        Ok(outcome.value)
     }
 
     async fn lease_with_hold(
@@ -308,18 +503,22 @@ impl JsonlSessionStore {
         let mut lease = JsonlSessionLease::new(
             session_id.clone(),
             Arc::clone(self),
-            hold,
+            Arc::clone(&hold),
         );
-        let operation = lease.begin_operation().await?;
+        let operation = hold.begin();
         let requested_session = session_id.clone();
         let session_root = self.layout.session_root(session_id);
         let meta_path = self.meta_path(session_id);
+        let workspace_mode = self.workspace_entry.is_some();
         let meta = run_blocking(operation, move || {
-            read_session_meta_sync(&requested_session, &session_root, &meta_path)
+            read_session_meta_mode_sync(&requested_session, &session_root, &meta_path, workspace_mode)
         })
         .await;
         match meta {
-            Ok(meta) => {
+            Ok(mut meta) => {
+                if let (Some(meta), Some(entry)) = (&mut meta, &self.workspace_entry) {
+                    meta.directory = Some(entry.directory.clone());
+                }
                 lease.validated_meta = meta;
                 Ok(lease)
             }
@@ -346,21 +545,39 @@ impl JsonlSessionStore {
     /// admit exactly one winner.
     pub(crate) async fn create_session(
         self: &Arc<Self>,
-        meta: SessionMeta,
+        mut meta: SessionMeta,
     ) -> CoreResult<()> {
         let session_id = meta.session_id.clone();
-        let lease = self.acquire_lease(&session_id).await?;
+        id::validate_session_id(&session_id)?;
+        let (lease, pending_guard) = if let Some(storage) = self.workspace_storage() {
+            let directory = meta.directory.as_deref().ok_or_else(|| {
+                CoreError::Config("workspace directory is required".to_string())
+            })?;
+            if !directory.is_absolute() || tokio::fs::canonicalize(directory).await? != directory {
+                return Err(CoreError::Config("workspace directory must be canonical".to_string()));
+            }
+            let (lease, guard) = self.workspace_creation(&storage, meta.clone()).await?;
+            (lease, Some(guard))
+        } else {
+            (self.acquire_lease(&session_id).await?, None)
+        };
         let existing_session = lease.validated_meta.is_some();
         let operation = lease.begin_operation().await?;
-        let meta_path = self.meta_path(&session_id);
-        let session_root = self.layout.session_root(&session_id);
-        let session_dir = self.layout.session_dir(&session_id);
-        let agents_dir = self.agents_dir(&session_id);
+        let meta_path = lease.store.meta_path(&session_id);
+        let session_root = lease.store.layout.session_root(&session_id);
+        let session_dir = lease.store.layout.session_dir(&session_id);
+        let agents_dir = lease.store.agents_dir(&session_id);
+        if lease.store.workspace_entry.is_some() {
+            meta.directory = None;
+        }
+        let workspace_mode = lease.store.workspace_entry.is_some();
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
         let cleanup_session = session_id.clone();
+        let worker_guard = pending_guard.clone();
         let result = run_blocking(operation, move || -> CoreResult<()> {
+            let _pending_guard = worker_guard;
             let mut created_session_root = false;
             let mut created_session_dir = false;
             let mut created_agents_dir = false;
@@ -380,9 +597,7 @@ impl JsonlSessionStore {
                     std::fs::create_dir(&agents_dir)?;
                     created_agents_dir = true;
                 }
-                let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
-                    data_error(format!("failed to encode session metadata: {error}"))
-                })?;
+                let encoded = encode_session_meta(&meta, workspace_mode)?;
                 #[cfg(test)]
                 let written = write_atomic_sync(&meta_path, &encoded, fsync, &pause);
                 #[cfg(not(test))]
@@ -411,6 +626,9 @@ impl JsonlSessionStore {
         if result.is_ok() {
             self.forget_recovery_writes(&cleanup_session);
         }
+        if let Some(guard) = &pending_guard {
+            guard.clear().await;
+        }
         released(result, lease.release().await)
     }
 
@@ -430,10 +648,17 @@ impl JsonlSessionStore {
         session_id: &SessionId,
     ) -> CoreResult<Arc<dyn SessionLease>> {
         id::validate_session_id(session_id)?;
-        let gate = shared_session_gate(self.layout.session_root(session_id))
-            .try_lock_owned()
-            .map_err(|_| data_error("session is busy"))?;
-        let lease = self.lease_with_hold(session_id, gate).await?;
+        let lease = if let Some(storage) = self.workspace_storage() {
+            let gate = shared_workspace_session_gate(&storage, session_id)
+                .try_lock_owned()
+                .map_err(|_| data_error("session is busy"))?;
+            self.workspace_lease_with_hold(&storage, session_id, gate).await?
+        } else {
+            let gate = shared_session_gate(self.layout.session_root(session_id))
+                .try_lock_owned()
+                .map_err(|_| data_error("session is busy"))?;
+            self.lease_with_hold(session_id, gate).await?
+        };
         if lease.validated_meta.is_none() {
             return released(Err(unknown_session(session_id)), lease.release().await);
         }
@@ -475,7 +700,8 @@ impl JsonlSessionStore {
             .clone()
             .expect("existing lease carries validated session metadata");
         let operation = lease.begin_operation().await?;
-        let path = self.meta_path(session_id);
+        let path = lease.store.meta_path(session_id);
+        let workspace_mode = lease.store.workspace_entry.is_some();
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
@@ -490,9 +716,7 @@ impl JsonlSessionStore {
                     }
                 }
             }
-            let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
-                data_error(format!("failed to encode session metadata: {error}"))
-            })?;
+            let encoded = encode_session_meta(&meta, workspace_mode)?;
             #[cfg(test)]
             let written = write_atomic_sync(&path, &encoded, fsync, &pause);
             #[cfg(not(test))]
@@ -538,14 +762,13 @@ impl JsonlSessionStore {
         }
 
         let operation = lease.begin_operation().await?;
-        let path = self.meta_path(session_id);
+        let path = lease.store.meta_path(session_id);
+        let workspace_mode = lease.store.workspace_entry.is_some();
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
         let result = run_blocking(operation, move || -> CoreResult<StoreModelPatchOutcome> {
-            let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
-                data_error(format!("failed to encode session metadata: {error}"))
-            })?;
+            let encoded = encode_session_meta(&meta, workspace_mode)?;
             #[cfg(test)]
             let written = write_atomic_sync(&path, &encoded, fsync, &pause);
             #[cfg(not(test))]
@@ -582,14 +805,13 @@ impl JsonlSessionStore {
             Err(error) => return released(Err(error), lease.release().await),
         };
         let operation = lease.begin_operation().await?;
-        let path = self.meta_path(session_id);
+        let path = lease.store.meta_path(session_id);
+        let workspace_mode = lease.store.workspace_entry.is_some();
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
         let result = run_blocking(operation, move || -> CoreResult<StoreModelPatchOutcome> {
-            let encoded = serde_json::to_vec_pretty(&merged).map_err(|error| {
-                data_error(format!("failed to encode session metadata: {error}"))
-            })?;
+            let encoded = encode_session_meta(&merged, workspace_mode)?;
             #[cfg(test)]
             let written = write_atomic_sync(&path, &encoded, fsync, &pause);
             #[cfg(not(test))]
@@ -602,6 +824,28 @@ impl JsonlSessionStore {
     }
 
     pub(crate) async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        if let Some(storage) = self.workspace_storage() {
+            let mut transaction = storage.transaction().await?;
+            let workspaces = transaction.list().await?;
+            move_journal::recover(&workspaces)?;
+            let mut metas = Vec::new();
+            let mut identities = HashSet::new();
+            for workspace in &workspaces {
+                for mut meta in self.bound_to_workspace(workspace).list_sessions_in_dir().await? {
+                    if !identities.insert(meta.session_id.clone()) {
+                        return Err(data_error("duplicate session identity across workspaces"));
+                    }
+                    meta.directory = Some(workspace.directory.clone());
+                    metas.push(meta);
+                }
+            }
+            sort_sessions(&mut metas);
+            return Ok(metas);
+        }
+        self.list_sessions_in_dir().await
+    }
+
+    async fn list_sessions_in_dir(&self) -> CoreResult<Vec<SessionMeta>> {
         let mut entries = match tokio::fs::read_dir(&self.sessions_root).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -629,9 +873,7 @@ impl JsonlSessionStore {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            let meta = serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
-                data_error(format!("failed to decode {}: {error}", meta_path.display()))
-            })?;
+            let meta = decode_session_meta(&encoded, self.workspace_entry.is_some())?;
             metas.push(meta);
         }
         sort_sessions(&mut metas);
@@ -650,7 +892,7 @@ impl JsonlSessionStore {
             return released(Ok(StoreDeleteOutcome::NotFound), lease.release().await);
         }
         let operation = lease.begin_operation().await?;
-        let session_root = self.layout.session_root(session_id);
+        let session_root = lease.store.layout.session_root(session_id);
         #[cfg(test)]
         let pause = self.test_pause();
         let result = run_blocking(operation, move || -> CoreResult<StoreDeleteOutcome> {
@@ -675,6 +917,116 @@ impl JsonlSessionStore {
     /// (`STR-API-01`, `STR-API-05`).
     pub(crate) async fn flush(&self) -> CoreResult<()> {
         Ok(())
+    }
+}
+
+struct PendingCreateGuard {
+    inner: Arc<PendingCreateGuardInner>,
+}
+
+struct PendingCreateGuardInner {
+    storage: Arc<dyn WorkspaceStorage>,
+    registry: Arc<std::sync::Mutex<Vec<PendingCreate>>>,
+    id: SessionId,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl PendingCreateGuard {
+    fn new(
+        storage: Arc<dyn WorkspaceStorage>,
+        registry: Arc<std::sync::Mutex<Vec<PendingCreate>>>,
+        id: SessionId,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(PendingCreateGuardInner {
+                storage,
+                registry,
+                id,
+                active: std::sync::atomic::AtomicBool::new(true),
+            }),
+        })
+    }
+
+    async fn clear(&self) {
+        if !self.inner.active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let transaction = self.inner.storage.transaction().await;
+        {
+            let mut pending = lock_or_recover(&self.inner.registry);
+            pending.retain(|entry| entry.id != self.inner.id);
+        }
+        drop(transaction);
+    }
+}
+
+impl Drop for PendingCreateGuardInner {
+    fn drop(&mut self) {
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let storage = Arc::clone(&self.storage);
+        let registry = Arc::clone(&self.registry);
+        let id = self.id.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let transaction = storage.transaction().await;
+                {
+                    let mut pending = lock_or_recover(&registry);
+                    pending.retain(|entry| entry.id != id);
+                }
+                drop(transaction);
+            });
+        } else {
+            let mut pending = lock_or_recover(&self.registry);
+            pending.retain(|entry| entry.id != id);
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreationPauseState {
+    Idle,
+    Entered,
+    Released,
+}
+
+/// One-shot pause between pending-create registration and workspace `ensure`.
+/// Dropping a future paused here cancels its wait and drops its pending registration.
+#[cfg(test)]
+pub(crate) struct CreationPauseGate {
+    state: watch::Sender<CreationPauseState>,
+}
+
+#[cfg(test)]
+impl CreationPauseGate {
+    pub(crate) fn new() -> Self {
+        let (state, _) = watch::channel(CreationPauseState::Idle);
+        Self { state }
+    }
+
+    pub(crate) async fn wait_entered(&self) {
+        let mut state = self.state.subscribe();
+        let _ = state
+            .wait_for(|value| {
+                matches!(value, CreationPauseState::Entered | CreationPauseState::Released)
+            })
+            .await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.state.send_replace(CreationPauseState::Released);
+    }
+
+    async fn pause(&self) {
+        let released = *self.state.borrow() == CreationPauseState::Released;
+        if released {
+            return;
+        }
+        self.state.send_replace(CreationPauseState::Entered);
+        let mut state = self.state.subscribe();
+        let _ = state.wait_for(|value| *value == CreationPauseState::Released).await;
     }
 }
 
@@ -1107,11 +1459,18 @@ impl JsonlSessionLease {
         if state.released {
             return Err(released_lease(&self.session_id));
         }
-        state
+        let operation = state
             .hold
             .as_ref()
             .map(|hold| hold.begin())
-            .ok_or_else(|| released_lease(&self.session_id))
+            .ok_or_else(|| released_lease(&self.session_id))?;
+        drop(state);
+        if let Some(storage) = &self.store.workspace_origin {
+            let mut transaction = storage.transaction().await?;
+            let entries = transaction.list().await?;
+            move_journal::recover(&entries)?;
+        }
+        Ok(operation)
     }
 
     fn context_key(&self, agent_id: &AgentId) -> ContextKey {
@@ -1332,12 +1691,13 @@ impl SessionLease for JsonlSessionLease {
         let operation = self.begin_operation().await?;
         let path = self.store.meta_path(&self.session_id);
         let session_id = self.session_id.clone();
+        let directory = self.store.workspace_entry.as_ref().map(|entry| entry.directory.clone());
         run_blocking(operation, move || {
             let _lock = lock;
             let bytes = std::fs::read(path)?;
-            let meta: SessionMeta = serde_json::from_slice(&bytes)
-                .map_err(|_| data_error("invalid session metadata"))?;
+            let mut meta = decode_session_meta(&bytes, directory.is_some())?;
             if meta.session_id != session_id { return Err(unknown_session(&session_id)); }
+            if let Some(directory) = directory { meta.directory = Some(directory); }
             Ok(meta)
         }).await
     }
@@ -1351,20 +1711,19 @@ impl SessionLease for JsonlSessionLease {
         let operation = self.begin_operation().await?;
         let path = self.store.meta_path(&self.session_id);
         let session_id = self.session_id.clone();
+        let directory = self.store.workspace_entry.as_ref().map(|entry| entry.directory.clone());
         let fsync = self.store.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.store.test_pause();
         run_blocking(operation, move || {
             let _lock = lock;
             let bytes = std::fs::read(&path)?;
-            let mut meta: SessionMeta = serde_json::from_slice(&bytes)
-                .map_err(|_| data_error("invalid session metadata"))?;
+            let mut meta = decode_session_meta(&bytes, directory.is_some())?;
             if meta.session_id != session_id { return Err(unknown_session(&session_id)); }
             let original = meta.clone();
             let matched = rcode_protocol::patch_route_preference(&mut meta, expected.as_ref(), &replacement)?;
             if matched {
-                let encoded = serde_json::to_vec_pretty(&meta)
-                    .map_err(|_| data_error("failed to encode session metadata"))?;
+                let encoded = encode_session_meta(&meta, directory.is_some())?;
                 if meta != original {
                     #[cfg(test)]
                     write_atomic_sync(&path, &encoded, fsync, &pause)?;
@@ -1372,6 +1731,7 @@ impl SessionLease for JsonlSessionLease {
                     write_atomic_sync(&path, &encoded, fsync)?;
                 }
             }
+            if let Some(directory) = directory { meta.directory = Some(directory); }
             Ok((meta, matched))
         }).await
     }
@@ -1385,23 +1745,25 @@ impl SessionLease for JsonlSessionLease {
         let operation = self.begin_operation().await?;
         let path = self.store.meta_path(&self.session_id);
         let session_id = self.session_id.clone();
+        let directory = self.store.workspace_entry.as_ref().map(|entry| entry.directory.clone());
         let fsync = self.store.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.store.test_pause();
         run_blocking(operation, move || {
             let _lock = lock;
             let bytes = std::fs::read(&path)?;
-            let mut meta: SessionMeta = serde_json::from_slice(&bytes).map_err(|_| data_error("invalid session metadata"))?;
+            let mut meta = decode_session_meta(&bytes, directory.is_some())?;
             if meta.session_id != session_id { return Err(unknown_session(&session_id)); }
             let original = meta.clone();
             let matched = rcode_protocol::restore_route_preference(&mut meta, &expected, replacement.as_ref())?;
             if matched && meta != original {
-                let encoded = serde_json::to_vec_pretty(&meta).map_err(|_| data_error("failed to encode session metadata"))?;
+                let encoded = encode_session_meta(&meta, directory.is_some())?;
                 #[cfg(test)]
                 write_atomic_sync(&path, &encoded, fsync, &pause)?;
                 #[cfg(not(test))]
                 write_atomic_sync(&path, &encoded, fsync)?;
             }
+            if let Some(directory) = directory { meta.directory = Some(directory); }
             Ok((meta, matched))
         }).await
     }
@@ -2319,13 +2681,42 @@ fn is_cache_digest(digest: &str) -> bool {
 }
 
 
+fn encode_session_meta(meta: &SessionMeta, workspace_mode: bool) -> CoreResult<Vec<u8>> {
+    if !workspace_mode {
+        return serde_json::to_vec_pretty(meta)
+            .map_err(|error| data_error(format!("failed to encode session metadata: {error}")));
+    }
+    let mut value = serde_json::to_value(meta)
+        .map_err(|error| data_error(format!("failed to encode session metadata: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("directory");
+    }
+    serde_json::to_vec_pretty(&value)
+        .map_err(|error| data_error(format!("failed to encode session metadata: {error}")))
+}
+
+fn decode_session_meta(encoded: &[u8], workspace_mode: bool) -> CoreResult<SessionMeta> {
+    if !workspace_mode {
+        return serde_json::from_slice(encoded)
+            .map_err(|error| data_error(format!("failed to decode session metadata: {error}")));
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(encoded)
+        .map_err(|error| data_error(format!("failed to decode session metadata: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("directory");
+    }
+    serde_json::from_value(value)
+        .map_err(|error| data_error(format!("failed to decode session metadata: {error}")))
+}
+
 fn session_meta_matches_id(meta: &SessionMeta, session_id: &SessionId) -> bool {
     &meta.session_id == session_id
 }
-fn read_session_meta_sync(
+fn read_session_meta_mode_sync(
     session_id: &SessionId,
     session_root: &Path,
     meta_path: &Path,
+    workspace_mode: bool,
 ) -> CoreResult<Option<SessionMeta>> {
     match std::fs::metadata(session_root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -2335,9 +2726,7 @@ fn read_session_meta_sync(
     }
 
     let encoded = std::fs::read(meta_path)?;
-    let meta = serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
-        data_error(format!("failed to decode {}: {error}", meta_path.display()))
-    })?;
+    let meta = decode_session_meta(&encoded, workspace_mode)?;
     if !session_meta_matches_id(&meta, session_id) {
         return Err(unknown_session(session_id));
     }
@@ -5319,5 +5708,146 @@ mod in_flight_tests {
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .expect("wait_idle must wake after all queued notifications");
+    }
+}
+
+#[cfg(test)]
+mod pending_create_tests {
+    use super::*;
+    use rcode_protocol::{
+        MoveOutcome, WorkspaceNamespaces, WorkspaceStorageTransaction,
+    };
+
+    struct TestWorkspaceStorage {
+        root: PathBuf,
+        entries: Arc<tokio::sync::Mutex<Vec<WorkspaceStorageEntry>>>,
+    }
+
+    struct TestTransaction {
+        root: PathBuf,
+        entries: tokio::sync::OwnedMutexGuard<Vec<WorkspaceStorageEntry>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceStorageTransaction for TestTransaction {
+        async fn list(&mut self) -> CoreResult<Vec<WorkspaceStorageEntry>> {
+            Ok(self.entries.clone())
+        }
+
+        async fn ensure(&mut self, directory: &Path) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>> {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.directory == directory) {
+                return Ok(MoveOutcome { value: entry.clone(), durability_warning: false });
+            }
+            let id = format!("00000000-0000-4000-8000-{:012x}", self.entries.len() + 1);
+            let root = self.root.join("workspaces").join(&id);
+            std::fs::create_dir_all(&root)?;
+            let root = std::fs::canonicalize(root)?;
+            std::fs::write(
+                root.join("metadata.json"),
+                serde_json::to_vec(&serde_json::json!({ "directory": directory })).unwrap(),
+            )?;
+            let entry = WorkspaceStorageEntry { id, directory: directory.to_path_buf(), root };
+            self.entries.push(entry.clone());
+            Ok(MoveOutcome { value: entry, durability_warning: false })
+        }
+
+        async fn relocate(
+            &mut self,
+            from: &Path,
+            to: &Path,
+        ) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>> {
+            let entry = self.entries.iter_mut().find(|entry| entry.directory == from)
+                .ok_or_else(|| CoreError::Config("workspace not found".into()))?;
+            entry.directory = to.to_path_buf();
+            Ok(MoveOutcome { value: entry.clone(), durability_warning: false })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceStorage for TestWorkspaceStorage {
+        async fn lookup(&self, directory: &Path) -> CoreResult<Option<WorkspaceStorageEntry>> {
+            Ok(self.entries.lock().await.iter().find(|entry| entry.directory == directory).cloned())
+        }
+
+        async fn list(&self) -> CoreResult<Vec<WorkspaceStorageEntry>> {
+            Ok(self.entries.lock().await.clone())
+        }
+
+        async fn ensure(&self, directory: &Path) -> CoreResult<WorkspaceStorageEntry> {
+            Ok(self.transaction().await?.ensure(directory).await?.value)
+        }
+
+        async fn transaction(&self) -> CoreResult<Box<dyn WorkspaceStorageTransaction>> {
+            Ok(Box::new(TestTransaction {
+                root: self.root.clone(),
+                entries: Arc::clone(&self.entries).lock_owned().await,
+            }))
+        }
+
+        fn workspace_namespaces(
+            &self,
+            _entry: &WorkspaceStorageEntry,
+        ) -> CoreResult<Arc<dyn WorkspaceNamespaces>> {
+            Err(CoreError::Config("test namespaces unsupported".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn ws02_cancelled_create_keeps_pending_until_worker_settlement() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("workspace");
+        std::fs::create_dir(&directory).unwrap();
+        let canonical = std::fs::canonicalize(&directory).unwrap();
+        let storage: Arc<dyn WorkspaceStorage> = Arc::new(TestWorkspaceStorage {
+            root: canonical.clone(),
+            entries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        });
+        let mut store = JsonlSessionStore::open_workspace_for_test(Arc::clone(&storage))
+            .await
+            .expect("open workspace store");
+        let worker_gate = Arc::new(TransactionGate::new());
+        Arc::get_mut(&mut store).unwrap().install_test_gate(Arc::clone(&worker_gate));
+
+        let session_id = SessionId::new("session-cancel-worker");
+        let create_store = Arc::clone(&store);
+        let create_directory = canonical.clone();
+        let task_id = session_id.clone();
+        let task = tokio::spawn(async move {
+            create_store
+                .create_session(SessionMeta {
+                    session_id: task_id,
+                    title: None,
+                    directory: Some(create_directory),
+                    created_at_ms: 1,
+                    tags: Vec::new(),
+                    metadata: BTreeMap::new(),
+                    extra: serde_json::Map::new(),
+                })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), worker_gate.wait_entered())
+            .await
+            .expect("worker reaches metadata pause");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let registry = pending_creates(&storage);
+        assert!(
+            lock_or_recover(&registry).iter().any(|entry| entry.id == session_id),
+            "cancelling the caller must not release the pending create before the blocking worker settles"
+        );
+
+        worker_gate.release();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            store.wait_pending_create_removed(&session_id),
+        )
+        .await
+        .expect("worker settlement removes pending registration");
+
+        let loaded = store.load_session(&session_id).await.expect("session committed by worker");
+        assert_eq!(loaded.directory, Some(canonical));
     }
 }

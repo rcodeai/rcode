@@ -22,9 +22,11 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use crate::transport::McpConnection;
 
 mod workspace;
+#[cfg(test)]
+pub(crate) mod workspace_storage_fixture;
 use workspace::WorkspaceSlot;
 pub use workspace::{
-    live_session_cwd, project_enable_key, McpCommandTarget, ProjectServerBinding,
+    live_session_cwd, McpCommandTarget, ProjectServerBinding,
     WorkspaceProjectionPin, WorkspaceServerEntry,
 };
 pub use crate::discovery::WorkspaceToolPin;
@@ -813,6 +815,9 @@ impl DeferredToolPresentationPolicy for McpPresentationPolicy {
 
 #[cfg(test)]
 mod w08_tests;
+
+#[cfg(test)]
+mod w10_tests;
 
 #[cfg(test)]
 mod tests {

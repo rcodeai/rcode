@@ -12,6 +12,8 @@ async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
 
 # Test-only dependencies: `tokio` (`macros`, `rt-multi-thread`) for deterministic async tests and
 # `tempfile` for unique per-test temporary directories (`CTR-INV-07`). No sibling extension crates.

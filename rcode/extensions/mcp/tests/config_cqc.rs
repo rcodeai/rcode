@@ -13,11 +13,9 @@ use rcode_core::{
     ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigSourceAuthority,
     ConfigValidationPayload, CoreError, Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
-use rcode_mcp::bindings::{
-    layer_permission, project_enable_key, project_identity_digest,
-};
+use rcode_mcp::bindings::{layer_permission, project_identity_digest};
 use rcode_mcp::config::{
-    parse_mcp_config, parse_project_servers, McpConfig, McpServerId, McpServerTransport, ToolPolicy,
+    parse_mcp_config, parse_project_servers, project_server_raw_cwd, McpConfig, McpServerId, McpServerTransport, ToolPolicy,
 };
 use rcode_mcp::state::{McpShared, WorkspaceToolPin};
 use rcode_mcp::{create_extension, McpExtension};
@@ -315,51 +313,45 @@ fn w08_project_layer_only_global_priority_and_stdio_cwd() {
 }
 
 #[test]
-fn w08_project_identity_and_enable_key_namespace_separation() {
+fn w08_project_identity_namespace_separation() {
     let context = ConfigResolutionContext::new(None);
-    let parsed = parse_mcp_config(
-        &document(json!({"mcp": {"servers": {"s": {
-            "transport": "stdio", "command": "srv", "cwd": "/tmp"
-        }}}})),
-        &context,
-        None,
-    )
-    .unwrap();
-    let base_cfg = &parsed.servers[&McpServerId::parse("s").unwrap()];
-    let id_a = McpServerId::parse("ws-s").unwrap();
-    let cwd_a = PathBuf::from("/ws/a");
-    let cwd_b = PathBuf::from("/ws/b");
+    let layer_doc = document(json!({"mcp": {"servers": {
+        "s": {"transport": "stdio", "command": "srv", "cwd": "work"},
+        "omitted": {"transport": "stdio", "command": "srv"}
+    }}}));
+    let parsed = parse_project_servers(&layer_doc, &context, &McpConfig::default(), Path::new("/ws/a"));
+    let base_cfg = &parsed[&McpServerId::parse("ws-s").unwrap()];
+    assert_eq!(
+        match &base_cfg.transport {
+            McpServerTransport::Stdio { cwd, .. } => cwd.as_deref(),
+            _ => None,
+        },
+        Some(Path::new("/ws/a/work"))
+    );
+    let id_a = McpServerId::parse("s").unwrap();
 
-    let digest_a = project_identity_digest(&cwd_a, &id_a, base_cfg);
+    let digest_a = project_identity_digest(&id_a, base_cfg, project_server_raw_cwd(&layer_doc, "s"));
     assert_eq!(digest_a.len(), 64);
-    assert_ne!(digest_a, project_identity_digest(&cwd_b, &id_a, base_cfg));
-    assert_ne!(digest_a, project_identity_digest(&cwd_a, &McpServerId::parse("ws-other").unwrap(), base_cfg));
+    assert_ne!(digest_a, project_identity_digest(&McpServerId::parse("other").unwrap(), base_cfg, Some("work")));
+    assert_ne!(digest_a, project_identity_digest(&id_a, base_cfg, None));
+    assert_ne!(digest_a, project_identity_digest(&id_a, base_cfg, Some("./work")));
 
     let mut non_reset = base_cfg.clone();
     non_reset.tool_policy = ToolPolicy::Ask;
     non_reset.timeout_ms = 500;
     non_reset.protocol_version = rcode_mcp::config::McpProtocolVersion::V2025_11_25;
-    assert_eq!(digest_a, project_identity_digest(&cwd_a, &id_a, &non_reset));
+    assert_eq!(digest_a, project_identity_digest(&id_a, &non_reset, Some("work")));
 
     let mut reset = base_cfg.clone();
     reset.transport = McpServerTransport::Stdio {
         command: "srv2".to_string(),
         args: Vec::new(),
-        cwd: Some(PathBuf::from("/tmp")),
+        cwd: Some(PathBuf::from("work")),
         env: Default::default(),
     };
-    assert_ne!(digest_a, project_identity_digest(&cwd_a, &id_a, &reset));
-
-    let key_a = project_enable_key(&cwd_a, "s");
-    let key_b = project_enable_key(&cwd_b, "s");
-    assert_eq!(key_a.len(), 67);
-    assert!(key_a.starts_with("ws."));
-    assert!(key_a[3..].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-    assert!(McpServerId::parse(&key_a).is_err(), "`.` must fail global McpServerId grammar");
-    assert_ne!(key_a, key_b);
-    let hex64_global = "a".repeat(64);
-    assert!(McpServerId::parse(&hex64_global).is_ok());
-    assert_ne!(key_a, format!("ws.{hex64_global}"));
+    assert_ne!(digest_a, project_identity_digest(&id_a, &reset, Some("work")));
+    assert_eq!(project_server_raw_cwd(&layer_doc, "omitted"), None);
+    assert_eq!(project_server_raw_cwd(&layer_doc, "s"), Some("work"));
 }
 
 struct W08Source {

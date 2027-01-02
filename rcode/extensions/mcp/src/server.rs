@@ -1,6 +1,7 @@
 //! Per-server supervisor keyed by `(server_id, config_generation, attempt_id)`, DataStore enable
 //! reconciliation, backoff 1s→30s, and lifecycle fences/cleanup (`MCP-API-02`, `MCP-INV-01`).
 
+use crate::command::persistence::Persistence;
 use crate::config::{McpAuthConfig, McpProtocolVersion, McpServerConfig, McpServerTransport};
 use crate::discovery::Discovery;
 use crate::state::{
@@ -756,7 +757,8 @@ async fn run_server_worker(
     }
 }
 
-async fn reconcile_workspace_datastore_entry(
+
+pub(crate) async fn reconcile_workspace_datastore_entry(
     shared: &Arc<McpShared>,
     scope: &Scope,
     cwd: &Path,
@@ -774,17 +776,25 @@ async fn reconcile_workspace_datastore_entry(
         return;
     };
     let epoch = shared.workspace_server_fence_epoch(cwd, server_id);
-    let Some(store) = scope.service::<dyn DataStore>() else {
-        return;
-    };
-    if store.data_root().is_err() {
-        return;
-    }
-    let ns = enable_namespace();
-    // Project opt-in record lives ONLY under the disjoint `"ws."+hex` key — never a global `<id>` key.
     let key = shared.workspace_enable_key(cwd, server_id);
-    match store.get(DataScope::Local, &ns, key.as_str()).await {
-        Ok(Some(entry)) => match classify_record(&entry.value, &digest) {
+    let store = Persistence::resolve(scope, Some(cwd), false).await;
+    let entry = match store {
+        Ok(Some(store)) => match store.get(&key).await {
+            Ok(Some(entry)) => Some(entry),
+            Ok(None) => None,
+            Err(_) => {
+                shared.apply_workspace_verified_datastore_state(cwd, server_id, DataStoreRecordState::Disabled, epoch);
+                return;
+            }
+        },
+        Ok(None) => None,
+        Err(_) => {
+            shared.apply_workspace_verified_datastore_state(cwd, server_id, DataStoreRecordState::Disabled, epoch);
+            return;
+        }
+    };
+    match entry {
+        Some(entry) => match classify_record(&entry.value, &digest) {
             DataStoreRecordState::Enabled(record_digest) => {
                 shared.apply_workspace_verified_datastore_state(
                     cwd,
@@ -794,14 +804,6 @@ async fn reconcile_workspace_datastore_entry(
                 );
             }
             DataStoreRecordState::Mismatch => {
-                let _ = store
-                    .remove(
-                        DataScope::Local,
-                        &ns,
-                        key.as_str(),
-                        DataExpectation::Revision(entry.revision),
-                    )
-                    .await;
                 shared.apply_workspace_verified_datastore_state(
                     cwd,
                     server_id,
@@ -818,19 +820,11 @@ async fn reconcile_workspace_datastore_entry(
                 );
             }
         },
-        Ok(None) => {
+        None => {
             shared.apply_workspace_verified_datastore_state(
                 cwd,
                 server_id,
                 DataStoreRecordState::Absent,
-                epoch,
-            );
-        }
-        Err(_) => {
-            shared.apply_workspace_verified_datastore_state(
-                cwd,
-                server_id,
-                DataStoreRecordState::Disabled,
                 epoch,
             );
         }
@@ -1528,7 +1522,8 @@ mod tests {
             cwd,
         ) {
             let local_id = id.as_str().strip_prefix("ws-").unwrap().to_string();
-            let identity_digest = crate::bindings::project_identity_digest(cwd, &id, &cfg);
+            let raw_cwd = crate::config::project_server_raw_cwd(layer.document(), &local_id);
+            let identity_digest = crate::bindings::project_identity_digest(&crate::config::McpServerId::parse(&local_id).unwrap(), &cfg, raw_cwd);
             out.insert(
                 id.as_str().to_string(),
                 crate::state::WorkspaceServerEntry {
@@ -1571,11 +1566,8 @@ mod tests {
         let epoch_a = shared.workspace_server_fence_epoch(&cwd_a, "ws-srv");
         let epoch_b = shared.workspace_server_fence_epoch(&cwd_b, "ws-srv");
         let global_epoch = shared.server_fence_epoch("srv");
-        assert_ne!(
-            shared.workspace_enable_key(&cwd_a, "ws-srv"),
-            shared.workspace_enable_key(&cwd_b, "ws-srv"),
-            "per-workspace enable keys must differ across canonical cwd"
-        );
+        assert_eq!(shared.workspace_enable_key(&cwd_a, "ws-srv"), "srv");
+        assert_eq!(shared.workspace_enable_key(&cwd_b, "ws-srv"), "srv");
 
         supervisor.local_disable_workspace_first(&cwd_a, "ws-srv");
 

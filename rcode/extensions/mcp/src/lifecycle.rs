@@ -160,7 +160,9 @@ fn build_workspace_entries(
             let Some(local_id) = server_id.as_str().strip_prefix("ws-") else {
                 continue;
             };
-            let identity_digest = project_identity_digest(canonical_cwd, &server_id, &config);
+            let local_server_id = crate::config::McpServerId::parse(local_id).expect("parsed project server ID");
+            let raw_cwd = crate::config::project_server_raw_cwd(layer_snapshot.document(), local_id);
+            let identity_digest = project_identity_digest(&local_server_id, &config, raw_cwd);
             out.insert(
                 server_id.as_str().to_string(),
                 WorkspaceServerEntry {
@@ -376,6 +378,7 @@ pub(crate) async fn run_supervised(
     let mut created_rx = bus.subscribe(&protocol_topics::SESSION_CREATED, ScopeFilter::All)?;
     let mut closed_rx = bus.subscribe(&protocol_topics::SESSION_CLOSED, ScopeFilter::All)?;
     let mut meta_rx = bus.subscribe(&protocol_topics::SESSION_METADATA_UPDATED, ScopeFilter::All)?;
+    let mut status_rx = bus.subscribe(&protocol_topics::STATUS_BAR_UPDATED, ScopeFilter::All)?;
     let mut stop_rx = runtime.stop_tx.subscribe();
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<PathBuf>();
 
@@ -440,6 +443,16 @@ pub(crate) async fn run_supervised(
                         event.payload.meta.directory.clone(),
                     );
                     sync_membership(&shared, &scope, &runtime, &context, &wake_tx, false).await;
+                }
+                event = status_rx.recv() => {
+                    let Some(event) = event else { return Ok(()); };
+                    // Cold attach emits no `session.created`; the root live-count
+                    // invalidation prompts re-reading `list_active_sessions`.
+                    if event.payload.session_id.is_none()
+                        && event.payload.key.as_deref() == Some("live_session_count")
+                    {
+                        sync_membership(&shared, &scope, &runtime, &context, &wake_tx, false).await;
+                    }
                 }
                 cwd = wake_rx.recv() => {
                     let Some(cwd) = cwd else { return Ok(()); };
@@ -623,5 +636,291 @@ mod tests {
         assert_eq!(desired_cwds(&sessions).into_iter().next(), Some(cwd_a));
         sessions.remove(&s2);
         assert!(desired_cwds(&sessions).is_empty());
+    }
+
+    use rcode_config_contract::{
+        WorkspaceLeaseFuture, WorkspaceProjectionSource, WorkspaceProjectionSubscription,
+        WorkspaceRevisionFuture,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::watch;
+
+    struct StubProjection {
+        pair: Arc<Mutex<(u64, Option<Arc<SourcedConfigRead>>)>>,
+        wakes: watch::Sender<u64>,
+        releases: AtomicUsize,
+    }
+
+    impl StubProjection {
+        fn new(rev: u64, read: Option<Arc<SourcedConfigRead>>) -> Self {
+            let (wakes, _) = watch::channel(rev);
+            Self {
+                pair: Arc::new(Mutex::new((rev, read))),
+                wakes,
+                releases: AtomicUsize::new(0),
+            }
+        }
+
+        fn releases(&self) -> usize {
+            self.releases.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WorkspaceProjectionSource for StubProjection {
+        fn read(&self) -> Option<Arc<SourcedConfigRead>> {
+            lock(&self.pair).1.clone()
+        }
+
+        fn snapshot_read(&self) -> (u64, Option<Arc<SourcedConfigRead>>) {
+            lock(&self.pair).clone()
+        }
+
+        fn current_revision(&self) -> u64 {
+            lock(&self.pair).0
+        }
+
+        fn changed(&self) -> WorkspaceRevisionFuture<'_> {
+            let mut rx = self.wakes.subscribe();
+            let pair = Arc::clone(&self.pair);
+            Box::pin(async move {
+                let _ = rx.changed().await;
+                lock(&pair).0
+            })
+        }
+
+        fn release_lease(&self) {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct StubReader {
+        projection: Mutex<Option<Arc<StubProjection>>>,
+        acquires: Mutex<Vec<PathBuf>>,
+    }
+
+    impl SourcedConfigReader for StubReader {
+        fn read(&self, _scope: &rcode_config_contract::ConfigScope) -> Option<Arc<SourcedConfigRead>> {
+            lock(&self.projection).as_ref().and_then(|p| p.read())
+        }
+
+        fn acquire_workspace<'a>(&'a self, canonical_cwd: &'a Path) -> WorkspaceLeaseFuture<'a> {
+            lock(&self.acquires).push(canonical_cwd.to_path_buf());
+            let projection = lock(&self.projection).clone();
+            Box::pin(async move {
+                projection.map(|source| {
+                    WorkspaceProjectionLease::from_source(canonical_cwd.to_path_buf(), source)
+                })
+            })
+        }
+
+        fn subscribe_workspace(
+            &self,
+            _canonical_cwd: &Path,
+        ) -> Option<WorkspaceProjectionSubscription> {
+            lock(&self.projection)
+                .clone()
+                .map(|source| WorkspaceProjectionSubscription::from_source(source))
+        }
+    }
+
+    struct LiveSessions {
+        live: Mutex<Vec<rcode_protocol::SessionMeta>>,
+    }
+
+    fn unsupported() -> rcode_core::CoreError {
+        rcode_core::CoreError::External {
+            extension: "test".to_string(),
+            message: "unsupported".to_string(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionController for LiveSessions {
+        async fn create_session(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _title: Option<String>,
+            _tags: Vec<String>,
+            _metadata: BTreeMap<String, String>,
+            _directory: Option<PathBuf>,
+            _role: Option<String>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCreateResult>> {
+            Err(unsupported())
+        }
+
+        async fn list_active_sessions(&self) -> CoreResult<Vec<rcode_protocol::SessionMeta>> {
+            Ok(lock(&self.live).clone())
+        }
+
+        async fn attach_session(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionMeta>> {
+            Err(unsupported())
+        }
+
+        async fn close_session(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _reason: String,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCloseOutcome>>
+        {
+            Err(unsupported())
+        }
+
+        async fn delete_session_confirmed(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionDeleteOutcome>>
+        {
+            Err(unsupported())
+        }
+
+        async fn update_session_metadata(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _metadata: BTreeMap<String, Option<String>>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionMeta>> {
+            Err(unsupported())
+        }
+
+        async fn patch_session_model(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _patch: rcode_protocol::SessionModelPatch,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::StoreModelPatchOutcome>>
+        {
+            Err(unsupported())
+        }
+
+        async fn cancel_turn(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _turn_id: Option<&rcode_protocol::TurnId>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnCancelOutcome>> {
+            Err(unsupported())
+        }
+
+        async fn submit_turn_and_wait(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _turn_id: rcode_protocol::TurnId,
+            _input: String,
+            _images: Vec<rcode_protocol::ImageInput>,
+            _source_frontend: String,
+            _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnSubmitResult>> {
+            Err(unsupported())
+        }
+    }
+
+    async fn publish_live_count_invalidated(root: &Scope) {
+        root.event_bus()
+            .publish(
+                &protocol_topics::STATUS_BAR_UPDATED,
+                root,
+                "test",
+                None,
+                rcode_protocol::StatusBarUpdatedEvent {
+                    session_id: None,
+                    key: Some("live_session_count".to_string()),
+                },
+            )
+            .await
+            .expect("publish live_session_count invalidation");
+    }
+
+    async fn eventually<F: Fn() -> bool>(condition: F) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+        panic!("condition did not hold within bounded yields");
+    }
+
+    #[tokio::test]
+    async fn w10_gate_cold_attach_and_membership_invalidation() {
+        let cwd = PathBuf::from("/tmp/w10-mcp-cold-attach");
+        let shared_layer = layer(json!({
+            "srv": {"transport": "stdio", "command": "srv-bin"}
+        }));
+        let proj = Arc::new(StubProjection::new(
+            1,
+            Some(sourced_read(&cwd, Some(shared_layer), None, 7, false)),
+        ));
+        let reader = Arc::new(StubReader {
+            projection: Mutex::new(Some(proj.clone())),
+            acquires: Mutex::new(Vec::new()),
+        });
+
+        let root = Scope::new_root(doc(json!({"mcp": {"servers": {}}})));
+        root.register_service::<dyn SourcedConfigReader>(reader.clone())
+            .expect("register reader");
+        root.register_service::<dyn WorkspaceTrustGate>(Arc::new(StubGate {
+            generation: 7,
+            shared_mcp: true,
+            local_mcp: false,
+        }))
+        .expect("register trust gate");
+        let sessions = Arc::new(LiveSessions { live: Mutex::new(Vec::new()) });
+        root.register_service::<dyn SessionController>(sessions.clone())
+            .expect("register session controller");
+
+        let shared = Arc::new(McpShared::new(McpConfig::default(), 1));
+        let runtime = Arc::new(WorkspaceRuntime::new());
+        let run_handle = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let scope = root.clone();
+            let runtime = Arc::clone(&runtime);
+            async move {
+                run_supervised(
+                    shared,
+                    ConfigResolutionContext::new(None),
+                    scope,
+                    runtime,
+                )
+                .await
+            }
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(shared.workspace_server_ids(&cwd).is_empty());
+        assert!(lock(&reader.acquires).is_empty());
+
+        // Cold attach: live set gains session with no `session.created`, only root live-count hint.
+        lock(&sessions.live).push(rcode_protocol::SessionMeta {
+            session_id: SessionId::new("s1"),
+            title: None,
+            directory: Some(cwd.clone()),
+            created_at_ms: 1,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        });
+        publish_live_count_invalidated(&root).await;
+
+        eventually(|| shared.workspace_server_ids(&cwd) == vec!["ws-srv".to_string()]).await;
+
+        // Membership removal: no `session.closed`; invalidation drops admission and lease.
+        lock(&sessions.live).clear();
+        publish_live_count_invalidated(&root).await;
+        eventually(|| shared.workspace_server_ids(&cwd).is_empty() && proj.releases() == 1).await;
+
+        root.cancel();
+        assert!(run_handle.await.expect("run task joined").is_ok());
     }
 }

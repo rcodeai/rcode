@@ -1554,6 +1554,56 @@ fn session_store_metadata_update_is_unsupported_by_default() {
     ));
 }
 
+#[test]
+fn ws01_session_store_move_defaults_are_exact_unsupported_without_effects() {
+    // `MemoryStore` is a legacy implementor that omits `move_session`/`relocate_workspace`.
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
+    let session_id = SessionId::new("session-1");
+    let original = meta(&session_id);
+    poll_ready(store.create_session(original.clone())).expect("create session");
+    let before = poll_ready(store.list_sessions()).expect("list before move");
+
+    let move_error = poll_ready(store.move_session(
+        &session_id,
+        std::path::Path::new("/canonical/destination"),
+    ))
+    .expect_err("default session move is unsupported");
+    assert!(matches!(
+        move_error,
+        CoreError::External { extension, message }
+            if extension == "rcode-protocol"
+                && message == "move_session is not supported by this session store"
+    ));
+
+    let relocate_error = poll_ready(store.relocate_workspace(
+        std::path::Path::new("/canonical/source"),
+        std::path::Path::new("/canonical/destination"),
+    ))
+    .expect_err("default workspace relocation is unsupported");
+    assert!(matches!(
+        relocate_error,
+        CoreError::External { extension, message }
+            if extension == "rcode-protocol"
+                && message == "relocate_workspace is not supported by this session store"
+    ));
+
+    assert_eq!(
+        poll_ready(store.list_sessions()).expect("list after move"),
+        before,
+        "unsupported defaults must not change stored metadata"
+    );
+    assert_eq!(
+        poll_ready(store.load_session(&session_id)).expect("load after move"),
+        original,
+        "unsupported defaults must not change session metadata"
+    );
+    let lease = poll_ready(store.lease_session(&session_id)).expect("lease still available");
+    assert!(poll_ready(lease.load_messages(&AgentId::new("agent-root")))
+        .expect("load messages")
+        .is_empty());
+    poll_ready(lease.release()).expect("release lease");
+}
+
 struct TestSettingsInitializer {
     calls: AtomicUsize,
 }

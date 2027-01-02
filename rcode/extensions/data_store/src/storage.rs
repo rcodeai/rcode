@@ -33,17 +33,29 @@ struct StoredEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NamespaceSnapshot {
+pub(crate) struct NamespaceSnapshot {
     version: u32,
     entries: BTreeMap<String, StoredEntry>,
 }
 
 impl NamespaceSnapshot {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             version: SNAPSHOT_VERSION,
             entries: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn get_entry(&self, key: &str) -> Option<DataEntry> {
+        self.entries.get(key).map(stored_to_entry)
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(crate) fn sorted_keys(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
     }
 }
 
@@ -86,13 +98,27 @@ impl StoreLayout {
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveDataStore {
     root_path: PathBuf,
+    canonical_root: PathBuf,
     shared: StoreLayout,
     local: StoreLayout,
+    workspace_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ActiveDataStore {
     pub(crate) fn data_root(&self) -> CoreResult<DataRoot> {
         DataRoot::new(self.root_path.clone())
+    }
+
+    pub(crate) fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    pub(crate) fn workspaces_root(&self) -> PathBuf {
+        self.canonical_root.join("workspaces")
+    }
+
+    pub(crate) fn workspace_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.workspace_gate)
     }
 
     fn layout(&self, scope: DataScope) -> &StoreLayout {
@@ -243,9 +269,7 @@ impl ActiveDataStore {
         let gate = namespace_gate(data_path);
         let gate_guard = gate.lock_owned().await;
         let handoff = CommitHandoff::new();
-        let cancel_guard = CancelOnDrop {
-            handoff: Arc::clone(&handoff),
-        };
+        let cancel_guard = CancelOnDrop::new(Arc::clone(&handoff));
         let result = tokio::task::spawn_blocking(move || {
             let _gate_guard = gate_guard;
             layout.validate()?;
@@ -267,12 +291,12 @@ impl ActiveDataStore {
 }
 
 #[derive(Debug)]
-struct CommitHandoff {
+pub(crate) struct CommitHandoff {
     state: AtomicU8,
 }
 
 impl CommitHandoff {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(HANDOFF_OPEN),
         })
@@ -305,8 +329,14 @@ impl CommitHandoff {
     }
 }
 
-struct CancelOnDrop {
+pub(crate) struct CancelOnDrop {
     handoff: Arc<CommitHandoff>,
+}
+
+impl CancelOnDrop {
+    pub(crate) fn new(handoff: Arc<CommitHandoff>) -> Self {
+        Self { handoff }
+    }
 }
 
 impl Drop for CancelOnDrop {
@@ -315,7 +345,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-enum NamespaceOp {
+pub(crate) enum NamespaceOp {
     Set {
         key: String,
         expectation: DataExpectation,
@@ -441,6 +471,80 @@ fn mutate_and_commit_sync(
     }
 }
 
+fn existing_workspace_namespaces_dir_sync(
+    workspace_root: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    validate_real_directory(workspace_root)?;
+    let Some(data_store) = validate_existing_child_directory(workspace_root, "data_store")? else {
+        return Ok(None);
+    };
+    let Some(namespaces) = validate_existing_child_directory(&data_store, "namespaces")? else {
+        return Ok(None);
+    };
+    Ok(Some(namespaces))
+}
+
+fn ensure_workspace_namespaces_dir_sync(workspace_root: &Path) -> CoreResult<PathBuf> {
+    validate_real_directory(workspace_root)?;
+    let data_store = ensure_real_child_directory(workspace_root, "data_store")?;
+    ensure_real_child_directory(&data_store, "namespaces")
+}
+
+/// Reads a workspace-scoped namespace snapshot without creating any directory
+/// (`DST-API-06`, `DST-INV-03`). A missing `data_store`/`namespaces` directory or namespace file
+/// yields an empty snapshot.
+pub(crate) fn read_workspace_namespace_sync(
+    workspace_root: &Path,
+    namespace: &str,
+) -> CoreResult<NamespaceSnapshot> {
+    match existing_workspace_namespaces_dir_sync(workspace_root)? {
+        Some(namespaces_dir) => read_namespace_sync(&namespaces_dir, namespace),
+        None => Ok(NamespaceSnapshot::empty()),
+    }
+}
+
+/// Applies one conditional mutation under `<workspace_root>/data_store/namespaces`, lazily
+/// creating `data_store`/`namespaces` only when the operation actually mutates state
+/// (`DST-API-06`, `DST-INV-03`). Never recreates a missing workspace root.
+pub(crate) fn mutate_workspace_namespace_sync(
+    workspace_root: &Path,
+    namespace: &str,
+    operation: NamespaceOp,
+    handoff: &CommitHandoff,
+    hooks: &CommitHooks,
+) -> CoreResult<DataMutationOutcome> {
+    if handoff.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let existing_dir = existing_workspace_namespaces_dir_sync(workspace_root)?;
+    let mut snapshot = match &existing_dir {
+        Some(namespaces_dir) => read_namespace_sync(namespaces_dir, namespace)?,
+        None => NamespaceSnapshot::empty(),
+    };
+    let applied = match apply_operation(&mut snapshot, operation)? {
+        ApplyResult::Unchanged => return Ok(DataMutationOutcome::Unchanged),
+        ApplyResult::Conflict(current) => {
+            return Ok(DataMutationOutcome::Conflict { current })
+        }
+        ApplyResult::Mutated(applied) => applied,
+    };
+    if handoff.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let namespaces_dir = match existing_dir {
+        Some(namespaces_dir) => namespaces_dir,
+        None => ensure_workspace_namespaces_dir_sync(workspace_root)?,
+    };
+    let encoded = encode_snapshot(&snapshot)?;
+    let commit = DataCommit { applied };
+    match commit_snapshot_sync(&namespaces_dir, namespace, &encoded, handoff, hooks)? {
+        CommitResult::Committed => Ok(DataMutationOutcome::Applied(commit)),
+        CommitResult::DurabilityFailed(source) => {
+            Ok(DataMutationOutcome::CommittedDurabilityFailure { commit, source })
+        }
+    }
+}
+
 fn stored_to_entry(entry: &StoredEntry) -> DataEntry {
     DataEntry {
         value: entry.value.clone(),
@@ -536,7 +640,7 @@ fn compact_value_len(value: &Value) -> CoreResult<usize> {
         .map_err(|_| data_error("failed to encode data value"))
 }
 
-fn validate_key(key: &str) -> CoreResult<()> {
+pub(crate) fn validate_key(key: &str) -> CoreResult<()> {
     if key.is_empty() || key.as_bytes().contains(&0) {
         return Err(data_error("data key is invalid"));
     }
@@ -549,7 +653,7 @@ fn validate_key(key: &str) -> CoreResult<()> {
     Ok(())
 }
 
-fn validate_value_bytes(value: &Value) -> CoreResult<()> {
+pub(crate) fn validate_value_bytes(value: &Value) -> CoreResult<()> {
     if compact_value_len(value)? > DATA_VALUE_MAX_BYTES {
         return Err(CoreError::LimitExceeded {
             resource: "data_value_bytes".to_string(),
@@ -579,7 +683,7 @@ fn validate_extension_id(extension: &str) -> CoreResult<()> {
 /// Injective portable leaf-name encoding (`DST-API-02`). Valid identifiers begin with
 /// `[a-z0-9]`, so prefixing `_` to a Windows reserved device name cannot collide with any
 /// other validated identifier.
-fn encode_component(identifier: &str) -> String {
+pub(crate) fn encode_component(identifier: &str) -> String {
     let first = identifier.split('.').next().unwrap_or("");
     if is_windows_reserved_device(first) {
         let mut encoded = String::with_capacity(identifier.len() + 1);
@@ -626,7 +730,7 @@ fn namespace_size_limit() -> CoreError {
     }
 }
 
-fn data_error(message: &'static str) -> CoreError {
+pub(crate) fn data_error(message: &'static str) -> CoreError {
     CoreError::External {
         extension: "data_store".to_string(),
         message: message.to_string(),
@@ -646,11 +750,36 @@ pub(crate) fn activate_sync(root_path: PathBuf) -> CoreResult<ActiveDataStore> {
     let shared_layout = create_store_layout(shared_root)?;
     let local_layout = create_store_layout(local_root)?;
     validate_layout_pair(&shared_layout, &local_layout, &canonical_root)?;
+    validate_existing_workspaces_root(&canonical_root)?;
     Ok(ActiveDataStore {
         root_path,
+        canonical_root,
         shared: shared_layout,
         local: local_layout,
+        workspace_gate: Arc::new(tokio::sync::Mutex::new(())),
     })
+}
+
+fn validate_existing_workspaces_root(canonical_root: &Path) -> CoreResult<()> {
+    let path = canonical_root.join("workspaces");
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if is_link_like(&metadata) || !metadata.is_dir() {
+                return Err(data_error("workspaces path is not a real directory"));
+            }
+            let canonical = std::fs::canonicalize(&path)
+                .map_err(|_| data_error("failed to resolve workspaces directory"))?;
+            if !canonical.is_absolute()
+                || canonical != path
+                || canonical.parent() != Some(canonical_root)
+            {
+                return Err(data_error("workspaces directory escapes the activated root"));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(data_error("failed to inspect workspaces directory")),
+    }
 }
 
 fn create_store_layout(root: PathBuf) -> CoreResult<StoreLayout> {
@@ -760,6 +889,32 @@ fn validate_child_component(component: &str) -> CoreResult<()> {
     Ok(())
 }
 
+fn validate_existing_child_directory(
+    parent: &Path,
+    component: &str,
+) -> CoreResult<Option<PathBuf>> {
+    validate_child_component(component)?;
+    let path = parent.join(component);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if is_link_like(&metadata) || !metadata.is_dir() {
+                return Err(data_error("data store path is not a real directory"));
+            }
+            let canonical = std::fs::canonicalize(&path)
+                .map_err(|_| data_error("failed to resolve data store directory"))?;
+            if !canonical.is_absolute()
+                || canonical != path
+                || canonical.parent() != Some(parent)
+            {
+                return Err(data_error("data store directory escapes its parent"));
+            }
+            Ok(Some(canonical))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(data_error("failed to inspect data store directory")),
+    }
+}
+
 fn ensure_real_child_directory(parent: &Path, component: &str) -> CoreResult<PathBuf> {
     validate_child_component(component)?;
     validate_real_directory(parent)?;
@@ -808,7 +963,7 @@ fn ensure_regular_or_missing(path: &Path) -> CoreResult<()> {
     }
 }
 
-fn namespace_gate(data_path: PathBuf) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn namespace_gate(data_path: PathBuf) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let mut gates = lock_or_recover(&GATES);

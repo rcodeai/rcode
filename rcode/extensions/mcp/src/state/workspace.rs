@@ -1,7 +1,7 @@
 //! Per-canonical-cwd project MCP registries, enable/fence state, connections and pin guards.
 
 use super::{
-    feed, lock, push_hex, read, write, DataStoreRecordState, LiveConnectionSlot, McpShared,
+    lock, read, write, DataStoreRecordState, LiveConnectionSlot, McpShared,
     ServerEnableState, WorkspaceToolPin,
 };
 use crate::config::{McpAuthConfig, McpServerConfig, McpServerTransport, ToolPolicy};
@@ -10,23 +10,15 @@ use rcode_config_contract::{ConfigSourceLayer, WorkspaceProjectionSubscription};
 use rcode_core::Scope;
 use rcode_protocol::{DeferredToolMode, SessionController, SessionId};
 use rcode_workspace_trust_contract::{
-    WorkspaceTrustGate, PERMISSION_CONFIG_LOCAL_MCP, PERMISSION_CONFIG_SHARED_MCP,
+    WorkspaceTrustGate, WorkspaceTrustSnapshot, PERMISSION_CONFIG_LOCAL_MCP,
+    PERMISSION_CONFIG_SHARED_MCP,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub type WorkspaceProjectionPin = WorkspaceToolPin;
 
-/// Disjoint project enable key `"ws." + <64 hex>` (`MCP-API-01`).
-pub fn project_enable_key(canonical_cwd: &Path, local_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    feed(&mut hasher, b"mcp.ws.enable.v1");
-    feed(&mut hasher, canonical_cwd.as_os_str().as_encoded_bytes());
-    feed(&mut hasher, local_id.as_bytes());
-    format!("ws.{}", push_hex(hasher))
-}
 
 /// Target-workspace selector resolution from currently live sessions only (never trust proof).
 pub async fn live_session_cwd(scope: &Scope, session_id: Option<&SessionId>) -> Option<PathBuf> {
@@ -47,6 +39,28 @@ fn project_permission(layer: ConfigSourceLayer) -> Option<&'static str> {
     }
 }
 
+fn layer_admission_stamp(trust: &WorkspaceTrustSnapshot, layer: ConfigSourceLayer) -> u64 {
+    project_permission(layer)
+        .map(|permission| trust.revocation_generations.get(permission).copied().unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// Positive revoke or intervening revoke+regrant for this layer since `admission_stamp`.
+/// Ordinary projection updates (permission still granted, stamp unchanged) never match.
+fn layer_revoked_since(
+    trust: &WorkspaceTrustSnapshot,
+    layer: ConfigSourceLayer,
+    admission_stamp: u64,
+) -> bool {
+    let Some(permission) = project_permission(layer) else {
+        return true;
+    };
+    if !trust.is_granted(permission) {
+        return true;
+    }
+    trust.revocations_known && layer_admission_stamp(trust, layer) > admission_stamp
+}
+
 #[derive(Clone)]
 pub struct WorkspaceServerEntry {
     pub local_id: String,
@@ -56,8 +70,8 @@ pub struct WorkspaceServerEntry {
 }
 
 impl WorkspaceServerEntry {
-    pub fn enable_key(&self, canonical_cwd: &Path) -> String {
-        project_enable_key(canonical_cwd, &self.local_id)
+    pub fn enable_key(&self, _canonical_cwd: &Path) -> String {
+        self.local_id.clone()
     }
 }
 
@@ -69,6 +83,7 @@ struct StoredProjectServer {
     pin: WorkspaceToolPin,
     config_generation: u64,
     connection_epoch: u64,
+    revocation_stamp: u64,
 }
 
 pub(super) struct WorkspaceSlot {
@@ -113,7 +128,7 @@ pub struct ProjectServerBinding {
 
 impl ProjectServerBinding {
     pub fn datastore_key(&self) -> String {
-        project_enable_key(&self.canonical_cwd, &self.local_id)
+        self.local_id.clone()
     }
 
     pub fn effective_server_id(&self) -> &str {
@@ -259,6 +274,7 @@ impl McpShared {
 
         let mut unpublish: BTreeSet<(PathBuf, String)> = BTreeSet::new();
         let mut cancelled: Vec<LiveConnectionSlot> = Vec::new();
+        let trust_now = self.trust_gate().map(|gate| gate.snapshot(cwd));
         let mut changed = false;
         {
             let _fence = self.mutation_fence();
@@ -272,11 +288,10 @@ impl McpShared {
                 let old = slot.servers.get(&id).cloned();
                 let new = filtered.get(&id);
                 match (old, new) {
-                    (Some(_), None) => {
+                    (Some(_old), None) => {
                         next_servers.remove(&id);
                         let state = slot.enable.entry(id.clone()).or_default();
                         state.verified_digest = None;
-                        state.local_disabled = false;
                         state.fence_epoch = state.fence_epoch.wrapping_add(1);
                         if let Some(conn) = conns.remove(&(cwd.to_path_buf(), id.clone())) {
                             cancelled.push(conn);
@@ -289,6 +304,10 @@ impl McpShared {
                         slot.next_generation = slot.next_generation.wrapping_add(1);
                         let connection_epoch = slot.next_connection_epoch;
                         slot.next_connection_epoch = slot.next_connection_epoch.wrapping_add(1);
+                        let revocation_stamp = trust_now
+                            .as_ref()
+                            .map(|t| layer_admission_stamp(t, new.pin.layer))
+                            .unwrap_or(0);
                         next_servers.insert(
                             id.clone(),
                             StoredProjectServer {
@@ -298,6 +317,7 @@ impl McpShared {
                                 pin: new.pin.clone(),
                                 config_generation: generation,
                                 connection_epoch,
+                                revocation_stamp,
                             },
                         );
                         slot.enable.entry(id.clone()).or_default();
@@ -313,9 +333,17 @@ impl McpShared {
                             || old.pin.pinned_trust_generation != new.pin.pinned_trust_generation
                             || old.pin.layer != new.pin.layer
                             || !Arc::ptr_eq(&old.pin.pinned_layer, &new.pin.pinned_layer);
+                        let revoked_now = trust_now
+                            .as_ref()
+                            .is_some_and(|t| layer_revoked_since(t, old.pin.layer, old.revocation_stamp));
+                        let next_revocation_stamp = trust_now
+                            .as_ref()
+                            .map(|t| layer_admission_stamp(t, new.pin.layer))
+                            .unwrap_or(old.revocation_stamp);
                         let config_generation = if identity_changed
                             || reconnect_changed
                             || pin_changed
+                            || revoked_now
                             || old.config != new.config
                         {
                             let generation = slot.next_generation;
@@ -325,7 +353,7 @@ impl McpShared {
                         } else {
                             old.config_generation
                         };
-                        let connection_epoch = if reconnect_changed {
+                        let mut connection_epoch = if reconnect_changed {
                             let epoch = slot.next_connection_epoch;
                             slot.next_connection_epoch = slot.next_connection_epoch.wrapping_add(1);
                             epoch
@@ -335,8 +363,21 @@ impl McpShared {
                         if identity_changed {
                             let state = slot.enable.entry(id.clone()).or_default();
                             state.verified_digest = None;
-                            state.local_disabled = false;
                             state.fence_epoch = state.fence_epoch.wrapping_add(1);
+                        }
+                        if revoked_now {
+                            let state = slot.enable.entry(id.clone()).or_default();
+                            state.verified_digest = None;
+                            state.fence_epoch = state.fence_epoch.wrapping_add(1);
+                            if let Some(conn) = conns.remove(&(cwd.to_path_buf(), id.clone())) {
+                                cancelled.push(conn);
+                            }
+                            unpublish.insert((cwd.to_path_buf(), id.clone()));
+                            if !reconnect_changed {
+                                let epoch = slot.next_connection_epoch;
+                                slot.next_connection_epoch = slot.next_connection_epoch.wrapping_add(1);
+                                connection_epoch = epoch;
+                            }
                         }
                         if reconnect_changed {
                             if let Some(conn) = conns.remove(&(cwd.to_path_buf(), id.clone())) {
@@ -357,6 +398,7 @@ impl McpShared {
                                 pin: new.pin.clone(),
                                 config_generation,
                                 connection_epoch,
+                                revocation_stamp: next_revocation_stamp,
                             },
                         );
                     }
@@ -511,7 +553,7 @@ impl McpShared {
         if self.is_stop_ingress() || self.global_has_server(server_id) {
             return false;
         }
-        let (pin, digest) = {
+        let (pin, revocation_stamp) = {
             let slots = lock(&self.workspace_slots);
             let Some(slot) = slots.get(cwd) else {
                 return false;
@@ -522,13 +564,21 @@ impl McpShared {
             let enabled = slot
                 .enable
                 .get(server_id)
-                .is_some_and(|state| !state.local_disabled && state.verified_digest.as_deref() == Some(stored.identity_digest.as_str()));
+                .is_some_and(|state| {
+                    !state.local_disabled
+                        && state.verified_digest.as_deref() == Some(stored.identity_digest.as_str())
+                });
             if !enabled {
                 return false;
             }
-            (stored.pin.clone(), stored.identity_digest.clone())
+            (stored.pin.clone(), stored.revocation_stamp)
         };
-        let _ = digest;
+        if let Some(gate) = self.trust_gate() {
+            let trust = gate.snapshot(cwd);
+            if !trust.revocations_known || layer_revoked_since(&trust, pin.layer, revocation_stamp) {
+                return false;
+            }
+        }
         self.workspace_pin_live(cwd, pin.layer, &pin)
     }
 
@@ -567,8 +617,9 @@ impl McpShared {
                 .map(|stored| stored.local_id.clone())
         }
         .unwrap_or_else(|| local_id_from_ws_id(server_id_or_local_id).to_string());
-        project_enable_key(cwd, &local)
+        local
     }
+
 
     pub fn apply_workspace_verified_datastore_state(
         &self,
@@ -577,6 +628,7 @@ impl McpShared {
         record_state: DataStoreRecordState<'_>,
         expected_epoch: u64,
     ) -> bool {
+        let trust_now = self.trust_gate().map(|gate| gate.snapshot(cwd));
         let outcome = {
             let _fence = self.mutation_fence();
             if !self.is_workspace_server_admitted_inner(cwd, server_id) {
@@ -584,11 +636,11 @@ impl McpShared {
             } else {
                 let current = {
                     let slots = lock(&self.workspace_slots);
-                    slots.get(cwd).and_then(|slot| slot.servers.get(server_id)).map(|stored| (stored.identity_digest.clone(), stored.pin.clone()))
+                    slots.get(cwd).and_then(|slot| slot.servers.get(server_id)).map(|stored| (stored.identity_digest.clone(), stored.pin.clone(), stored.revocation_stamp))
                 };
                 match current {
                     None => None,
-                    Some((_, pin)) if !self.workspace_pin_live(cwd, pin.layer, &pin) => {
+                    Some((_, pin, _)) if !self.workspace_pin_live(cwd, pin.layer, &pin) => {
                         let mut slots = lock(&self.workspace_slots);
                         let slot = slots.get_mut(cwd).expect("workspace checked above");
                         let state = slot.enable.entry(server_id.to_string()).or_default();
@@ -599,7 +651,10 @@ impl McpShared {
                             Some((false, false))
                         }
                     }
-                    Some((digest, _)) => {
+                    Some((digest, pin, revocation_stamp)) => {
+                        let revoked_now = trust_now
+                            .as_ref()
+                            .is_none_or(|t| !t.revocations_known || layer_revoked_since(t, pin.layer, revocation_stamp));
                         let mut slots = lock(&self.workspace_slots);
                         let slot = slots.get_mut(cwd).expect("workspace checked above");
                         let state = slot.enable.entry(server_id.to_string()).or_default();
@@ -608,7 +663,9 @@ impl McpShared {
                         } else {
                             let before = (state.verified_digest.clone(), state.local_disabled);
                             match record_state {
-                                DataStoreRecordState::Enabled(record_digest) if record_digest == digest => {
+                                DataStoreRecordState::Enabled(record_digest)
+                                    if record_digest == digest && !revoked_now && !state.local_disabled =>
+                                {
                                     state.verified_digest = Some(digest);
                                 }
                                 _ => state.verified_digest = None,
@@ -644,6 +701,7 @@ impl McpShared {
         digest: &str,
         expected_epoch: u64,
     ) -> bool {
+        let trust_now = self.trust_gate().map(|gate| gate.snapshot(cwd));
         let applied = {
             let _fence = self.mutation_fence();
             if !self.is_workspace_server_admitted_inner(cwd, server_id) {
@@ -655,6 +713,10 @@ impl McpShared {
                 };
                 match current {
                     Some((current_digest, pin)) if current_digest == digest && self.workspace_pin_live(cwd, pin.layer, &pin) => {
+                        let stamp_now = trust_now
+                            .as_ref()
+                            .map(|t| layer_admission_stamp(t, pin.layer))
+                            .unwrap_or(0);
                         let mut slots = lock(&self.workspace_slots);
                         let slot = slots.get_mut(cwd).expect("workspace checked above");
                         let state = slot.enable.entry(server_id.to_string()).or_default();
@@ -663,6 +725,9 @@ impl McpShared {
                         } else {
                             state.local_disabled = false;
                             state.verified_digest = Some(digest.to_string());
+                            if let Some(stored) = slot.servers.get_mut(server_id) {
+                                stored.revocation_stamp = stamp_now;
+                            }
                             true
                         }
                     }
@@ -1082,7 +1147,7 @@ impl McpShared {
         let local_id = effective_server_id.strip_prefix("ws-")?;
         crate::config::McpServerId::parse(local_id).ok()?;
         Some(McpCommandTarget {
-            data_key: project_enable_key(canonical_cwd, local_id),
+            data_key: local_id.to_string(),
             server_id: effective_server_id.to_string(),
             canonical_cwd: Some(canonical_cwd.to_path_buf()),
         })

@@ -1,9 +1,7 @@
 //! Narrow W08 state-slice proofs: key namespace, isolated enable/fence, lost-hint and revoke
 //! withdrawal, and both-order global literal precedence (`MCP-API-01`, `MCP-ACC-12..13`).
 
-use super::{
-    project_enable_key, DataStoreRecordState, McpShared, WorkspaceServerEntry, WorkspaceToolPin,
-};
+use super::{DataStoreRecordState, McpShared, WorkspaceServerEntry, WorkspaceToolPin};
 use crate::config::{McpConfig, McpProtocolVersion, McpServerConfig, McpServerId, McpServerTransport, ToolPolicy};
 use rcode_config_contract::{
     ConfigScope, ConfigSourceLayer, Disclosure, SourcedConfigRead, SourcedConfigReadInput,
@@ -151,9 +149,9 @@ fn setup_fixture(
 fn install_project(shared: &McpShared, fx: &WorkspaceFixture, local_id: &str, effective_id: &str) -> String {
     let config = project_config(4321);
     let digest = crate::bindings::project_identity_digest(
-        &fx.cwd,
-        &McpServerId::parse(effective_id).unwrap(),
+        &McpServerId::parse(local_id).unwrap(),
         &config,
+        None,
     );
     let entry = WorkspaceServerEntry {
         local_id: local_id.to_string(),
@@ -210,16 +208,21 @@ fn scope_for(cwd: Option<&Path>) -> Scope {
 }
 
 #[test]
-fn w08_enable_key_namespace_disjoint_and_cwd_bound() {
-    let key = project_enable_key(Path::new("/ws/a"), "srv");
-    assert_eq!(key.len(), 67);
-    assert!(key.starts_with("ws."));
-    assert!(key[3..].bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-    assert!(McpServerId::parse(&key).is_err());
-    assert_ne!(key, project_enable_key(Path::new("/ws/b"), "srv"));
-    assert_ne!(key, project_enable_key(Path::new("/ws/a"), "other"));
-    assert_ne!(key, "a".repeat(64));
+fn ws02_project_identity_is_bound_to_local_id_and_raw_cwd() {
+    let config = project_config(4321);
+    let id = McpServerId::parse("srv").unwrap();
+    let other = McpServerId::parse("other").unwrap();
+    let a = crate::bindings::project_identity_digest(&id, &config, None);
+    assert_eq!(a, crate::bindings::project_identity_digest(&id, &config, None));
+    assert_ne!(a, crate::bindings::project_identity_digest(&other, &config, None));
+    let layer = ConfigSnapshot::detached(serde_json::from_value(serde_json::json!({"mcp":{"servers":{"srv":{"transport":"stdio","command":"x","cwd":"rel/../bin"}}}})).unwrap(), 1, 0);
+    let raw = crate::config::project_server_raw_cwd(&layer.document(), "srv");
+    assert_eq!(raw, Some("rel/../bin"));
+    let (_, stdio_cfg) = crate::config::parse_project_servers(&layer.document(), &rcode_core::ConfigResolutionContext::new(None), &McpConfig::default(), Path::new("/ws/a")).into_iter().next().unwrap();
+    assert_ne!(crate::bindings::project_identity_digest(&id, &stdio_cfg, raw), crate::bindings::project_identity_digest(&id, &stdio_cfg, Some("bin")));
+    assert_ne!(crate::bindings::project_identity_digest(&id, &stdio_cfg, raw), crate::bindings::project_identity_digest(&id, &stdio_cfg, None));
 }
+
 
 #[test]
 fn w08_manual_enable_and_local_disable_isolated_per_workspace() {

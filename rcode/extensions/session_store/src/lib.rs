@@ -47,8 +47,9 @@ use rcode_core::{
     HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
-    DataRoot, SessionId, SessionLease, SessionMeta, SessionModelPatch,
+    MoveOutcome, SessionId, SessionLease, SessionMeta, SessionModelPatch,
     SessionSettingsInitializer, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
+    WorkspaceStorage, WorkspaceStorageEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -74,7 +75,7 @@ pub enum StoreBackend {
     /// Zero filesystem I/O; histories are retained in process memory.
     Memory,
     /// Durable append-only JSONL files under `<data_dir>/sessions/` or the
-    /// `<data_root>/local/sessions/` default (`STR-DEC-02`).
+    /// workspace-backed default (`STR-API-07`).
     Jsonl,
 }
 
@@ -90,8 +91,8 @@ pub enum StoreBackend {
 pub struct SessionStoreConfig {
     /// Required field (no serde default): selected persistence backend.
     pub backend: StoreBackend,
-    /// Optional base directory for JSONL files. When omitted for JSONL, each session resolves
-    /// to `<data_root>/local/sessions/{id}/data/` (`STR-API-02`); ignored by `Memory`.
+    /// Optional base directory for JSONL files. When omitted for JSONL, sessions use
+    /// workspace-backed storage (`STR-API-07`); ignored by `Memory`.
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
     /// Required field (no serde default): flush the file descriptor on every append for crash
@@ -138,8 +139,7 @@ impl SessionStoreExtension {
         }
     }
 
-    /// Test-only constructor injecting the home lookup used by the JSONL default layout
-    /// (`STR-API-02`, `STR-ACC-04`).
+    /// Test-only constructor injecting the home lookup for explicit paths.
     #[cfg(test)]
     pub(crate) fn with_home_reader(home: HomeReader) -> Self {
         Self::with_home(home)
@@ -177,7 +177,7 @@ impl Extension for SessionStoreExtension {
     }
 
     fn after(&self) -> &[&str] {
-        &["config_loader"]
+        &["config_loader", "data_store"]
     }
 
 
@@ -261,8 +261,8 @@ impl Extension for SessionStoreExtension {
         let config = bindings
             .config_for_snapshot(scope.config())?
             .ok_or_else(missing_section_error)?;
-        let registered_data_root = scope.service::<DataRoot>();
-        let runtime = Arc::new(StoreRuntime::new(&config, context, registered_data_root)?);
+        let workspace_storage = scope.service::<dyn WorkspaceStorage>();
+        let runtime = Arc::new(StoreRuntime::new(&config, context, workspace_storage)?);
         let backend = Arc::new(BackendStore::open(Arc::clone(&runtime)).await?);
         let activation = {
             let mut active = lock_or_recover(&self.inner.active);
@@ -694,6 +694,22 @@ impl SessionStore for SessionStoreFacade {
         self.backend()?.delete_session(session_id).await
     }
 
+    async fn move_session(
+        &self,
+        session_id: &SessionId,
+        to: &Path,
+    ) -> CoreResult<MoveOutcome<SessionMeta>> {
+        self.backend()?.move_session(session_id, to).await
+    }
+
+    async fn relocate_workspace(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>> {
+        self.backend()?.relocate_workspace(from, to).await
+    }
+
     async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
         self.backend()?.lease_session(session_id).await
     }
@@ -800,6 +816,34 @@ impl SessionStore for BackendStore {
         match self {
             Self::Memory(store) => store.delete_session(session_id).await,
             Self::Jsonl(store) => store.delete_session(session_id).await,
+        }
+    }
+
+    async fn move_session(
+        &self,
+        session_id: &SessionId,
+        to: &Path,
+    ) -> CoreResult<MoveOutcome<SessionMeta>> {
+        match self {
+            Self::Jsonl(store) => store.move_session_workspace(session_id, to).await,
+            Self::Memory(_) => Err(CoreError::External {
+                extension: "rcode-protocol".to_string(),
+                message: "move_session is not supported by this session store".to_string(),
+            }),
+        }
+    }
+
+    async fn relocate_workspace(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>> {
+        match self {
+            Self::Jsonl(store) => store.relocate_workspace_storage(from, to).await,
+            Self::Memory(_) => Err(CoreError::External {
+                extension: "rcode-protocol".to_string(),
+                message: "relocate_workspace is not supported by this session store".to_string(),
+            }),
         }
     }
 

@@ -11,6 +11,7 @@ use crate::{ContextMode, InjectionTarget, ToolCallRequest, ToolCallResult, ToolP
 use crate::{ActivityCompletedEvent, OperationId, OperationMessage, OperationSource};
 use rcode_core::{DeliveryMode, EventOwner, EventTopic, HookErrorPolicy, HookKey, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Immutable process-local identity captured from the nearest inherited `agent.context` at
@@ -78,6 +79,34 @@ pub struct SessionMetadataUpdatedEvent {
     pub meta: SessionMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+}
+
+/// Root-scoped post-commit notification for one real workspace relocation.
+///
+/// `workspace_id` is the preserved storage UUID; never emitted for no-op, failed or cancelled
+/// moves.
+///
+/// Spec: PROTO-API-03, PROTO-API-15
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMovedEvent {
+    pub operation_id: OperationId,
+    pub source_directory: PathBuf,
+    pub destination_directory: PathBuf,
+    pub workspace_id: String,
+}
+
+/// Root-scoped post-commit notification for one real cross-workspace session move.
+///
+/// Directories are canonical workspace directories; never emitted for no-op, failed or cancelled
+/// moves.
+///
+/// Spec: PROTO-API-03, PROTO-API-15
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMovedEvent {
+    pub operation_id: OperationId,
+    pub source_directory: PathBuf,
+    pub destination_directory: PathBuf,
+    pub session_id: SessionId,
 }
 
 /// Published when any frontend submits user input to a session.
@@ -570,6 +599,10 @@ pub mod topics {
         EventTopic::new("session.deleted", DeliveryMode::Reliable);
     pub const SESSION_METADATA_UPDATED: EventTopic<SessionMetadataUpdatedEvent> =
         EventTopic::new("session.metadata_updated", DeliveryMode::Reliable);
+    pub const WORKSPACE_MOVED: EventTopic<WorkspaceMovedEvent> =
+        EventTopic::new("workspace.moved", DeliveryMode::Broadcast);
+    pub const SESSION_MOVED: EventTopic<SessionMovedEvent> =
+        EventTopic::new("session.moved", DeliveryMode::Broadcast);
     pub const SESSION_TURN_SUBMITTED: EventTopic<TurnSubmittedEvent> =
         EventTopic::new("session.turn.submitted", DeliveryMode::Reliable);
     pub const SESSION_TURN_STARTED: EventTopic<TurnStartedEvent> =

@@ -40,7 +40,7 @@ const FSYNC_PRESENTATION: PresentationKey = PresentationKey::new("session_store.
 const BACKEND_GUIDE: &str = r#"Selects the session store backend. The `session_store` section is required whenever this extension is composed and must supply both `backend` and `fsync_on_append`; neither has a built-in default. A preset default may provide the required section as a lower layer, but TOML and higher configuration layers override it.
 
 - `memory` keeps all session metadata, histories, journals, and session-scoped data in process memory only. Nothing is written to disk and all sessions are lost on restart.
-- `jsonl` persists sessions as append-only JSONL files in a shared multiwriter namespace, using the explicit `data_dir` when configured or the root-derived default layout when omitted; sessions survive restart. `fsync_on_append` controls append syncing.
+- `jsonl` persists sessions as append-only JSONL files, using the explicit `data_dir` when configured or workspace-backed storage when omitted; sessions survive restart. `fsync_on_append` controls append syncing.
 
 `backend` is restart-required: a valid change is validated and reported as pending, while the active backend and existing paths stay unchanged until restart. Switching backends never migrates stored sessions, and a rejected or pending reload never replaces the active backend. `backend` and `data_dir` are the only restart-required session-store fields; `fsync_on_append` is live.
 
@@ -54,7 +54,7 @@ fsync_on_append = true
 "#;
 const DATA_DIR_GUIDE: &str = r#"Sets the optional base directory for JSONL session files inside the required `session_store` section. The field is accepted for both backends but ignored by `memory`.
 
-When omitted or set to `null`, JSONL uses the default root-derived layout `<DataRoot>/local/sessions/<session>/data/` for each session. The root is the immutable process `DataRoot` service or its injected-home fallback; no configuration field selects or overrides that root. When a directory is set, it replaces the default layout and sessions are stored under `<resolved data_dir>/sessions/<session>/`. A leading `~` expands through the injected home directory; validation is lexical and does not probe the filesystem. Use a directory path, not a file path.
+When omitted or set to `null`, JSONL uses workspace-backed storage at `<data_root>/workspaces/<uuid>/sessions/<session>/` through the root `WorkspaceStorage` service. When a directory is set, it replaces the default layout and sessions are stored under `<resolved data_dir>/sessions/<session>/`. A leading `~` expands through the injected home directory; validation is lexical and does not probe the filesystem. Use a directory path, not a file path.
 
 `data_dir` is restart-required: a valid change is validated and reported as pending, while the active directory, open handles, and stored files stay unchanged until restart. Omitted and explicit `null` are equivalent. Explicit path values compare lexically as platform paths without filesystem access: a trailing separator is equivalent, while changing between a `~/...` spelling and its expanded form is a pending change. A pending change never switches paths, moves files, reads the pending directory, or deletes data.
 

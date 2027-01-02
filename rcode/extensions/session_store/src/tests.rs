@@ -1,8 +1,8 @@
 //! Deterministic, isolated tests for both storage backends (`STR-ACC-01..22`, `CTR-INV-07`).
 //!
 //! Every test builds its own `Scope::new_root(...)` (never a `std::env` / CWD mutation) and the
-//! JSONL tests own a unique `tempfile::TempDir`. The default-layout tests inject a temporary
-//! home reader or a `DataRoot` service and never consult the real home directory. Concurrency
+//! JSONL tests own a unique `tempfile::TempDir`. The default-layout tests inject a workspace
+//! storage service and never consult the real home directory. Concurrency
 //! is synchronized with a `Barrier` or a per-instance transaction/listing gate, and hot-reload
 //! tests observe the
 //! store's settings watch channel, never sleeps. Lease tests use poll-once futures plus
@@ -12,6 +12,11 @@
 //! Spec: STR-ACC-01..22
 
 use super::*;
+#[path = "ws02_fixture.rs"]
+mod ws02_fixture;
+
+use ws02_fixture::WorkspaceFixture;
+use rcode_protocol::WorkspaceStorage;
 use rcode_config_contract::{
     ApplyTiming, AuxiliaryInput, AuxiliaryRole, BindingGraph, BindingRegistry, Disclosure,
     EvidenceSet, FieldSourceEvidence, InputSyntax, PendingObservation, PersistenceSensitivity,
@@ -85,7 +90,7 @@ fn jsonl_config(data_dir: &Path) -> SessionStoreConfig {
     }
 }
 
-/// JSONL configuration with the omitted `data_dir` (default `DataRoot`/home layout).
+/// JSONL configuration with the omitted `data_dir` (workspace-backed default layout).
 fn home_jsonl_config() -> SessionStoreConfig {
     SessionStoreConfig {
         backend: StoreBackend::Jsonl,
@@ -188,6 +193,15 @@ async fn setup_with_home(config: SessionStoreConfig, home: HomeReader) -> Harnes
         .expect("SessionStore service registered");
     Harness { scope, authority, extension, store }
 }
+async fn ws02_setup(workspace: Arc<dyn WorkspaceStorage>, home: HomeReader) -> Harness {
+    let (scope, authority) = Scope::new_root_with_config_source(document(&home_jsonl_config()));
+    scope.register_service::<dyn WorkspaceStorage>(workspace).expect("workspace service");
+    let extension = Arc::new(SessionStoreExtension::with_home_reader(home));
+    start_extension(&extension, &scope).await.expect("extension startup");
+    let store = scope.require_service::<dyn SessionStore>().expect("session store");
+    Harness { scope, authority, extension, store }
+}
+
 
 async fn setup_with_data_root_inputs(
     config: SessionStoreConfig,
@@ -2741,7 +2755,7 @@ async fn extension_identity_and_required_section() {
     let extension = create_extension().expect("factory");
     assert_eq!(extension.name(), "session_store");
     assert!(extension.depends_on().is_empty());
-    assert_eq!(extension.after(), &["config_loader"][..]);
+    assert_eq!(extension.after(), &["config_loader", "data_store"][..]);
 
     // The facade is registered during init but stays safe and inactive until validated startup.
     let scope = Scope::new_root(ConfigDocument::new());
@@ -2837,31 +2851,29 @@ async fn required_fields_and_optional_defaults() {
         .expect("append");
     assert_eq!(store.load_messages(&session, &agent).await.expect("load").len(), 1);
 
-    // The same omission for JSONL resolves through the injected home default.
+    // The same omission for JSONL uses the registered workspace storage service.
     let home = tempfile::tempdir().expect("home temp dir");
     let scope = Scope::new_root(raw_document(
         json!({"backend": "jsonl", "fsync_on_append": false}),
     ));
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(home.path().join("root")));
+    scope.register_service::<dyn WorkspaceStorage>(workspace.clone()).expect("workspace service");
     let extension = SessionStoreExtension::with_home_reader(home_reader(home.path()));
-    start_extension(&extension, &scope).await.expect("jsonl home default");
+    start_extension(&extension, &scope).await.expect("jsonl workspace default");
     let store = scope.require_service::<dyn SessionStore>().expect("service");
     let session = SessionId::new("home-required-fields");
     let agent = AgentId::new("main");
-    store.create_session(rich_meta(&session, 1)).await.expect("create");
+    let directory = std::fs::canonicalize(home.path()).expect("canonical workspace");
+    let mut meta = rich_meta(&session, 1);
+    meta.directory = Some(directory.clone());
+    store.create_session(meta).await.expect("create");
     store
         .append_message(&session, &agent, DialogMessage::user("hi", 2))
         .await
         .expect("append");
-    let agent_path = home
-        .path()
-        .join(".rcode")
-        .join("local")
-        .join("sessions")
-        .join(session.0.as_str())
-        .join("data")
-        .join("agents")
-        .join("main.jsonl");
-    assert!(tokio::fs::metadata(&agent_path).await.is_ok(), "home default layout not used");
+    let entry = workspace.lookup(&directory).await.expect("lookup").expect("workspace");
+    let agent_path = entry.root.join("sessions").join(&session.0).join("agents").join("main.jsonl");
+    assert!(tokio::fs::metadata(&agent_path).await.is_ok(), "workspace default layout not used");
 }
 
 #[tokio::test]
@@ -3153,8 +3165,8 @@ async fn jsonl_missing_home_is_config_error() {
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
     let error = start_extension(&extension, &scope)
         .await
-        .expect_err("missing home must fail activation");
-    assert!(matches!(error, CoreError::Config(_)));
+        .expect_err("missing workspace service must fail activation");
+    assert!(matches!(error, CoreError::ServiceMissing(_)));
     assert!(scope.service::<dyn SessionStore>().is_some());
     assert!(extension.runtime_handle().is_none());
 
@@ -4496,85 +4508,222 @@ async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
 
 #[tokio::test]
 async fn jsonl_home_default_layout_round_trips() {
-    let home = tempfile::tempdir().expect("home temp dir");
-    let config = home_jsonl_config();
-    let harness = setup_with_home(config.clone(), home_reader(home.path())).await;
-    let snapshot = exercise_contract(&*harness.store).await;
-
-    let session_dir =
-        home.path().join(".rcode").join("local").join("sessions").join("s1-main").join("data");
-    assert!(tokio::fs::metadata(session_dir.join("meta.json")).await.is_ok());
-    assert!(tokio::fs::metadata(session_dir.join("agents").join("main.jsonl")).await.is_ok());
-    assert!(!home.path().join("sessions").exists(), "explicit root layout must not be used");
-
-    harness.extension.shutdown(&harness.scope).await.expect("flush");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let directory = std::fs::canonicalize(temp.path()).expect("canonical workspace");
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(temp.path().join("root")));
+    let harness = ws02_setup(workspace.clone(), missing_home_reader()).await;
+    assert!(workspace.list().await.expect("list").is_empty());
+    let session = SessionId::new("workspace-session");
+    let agent = AgentId::new("main");
+    assert!(harness.store.create_session(rich_meta(&session, 1)).await.is_err());
+    let mut meta = rich_meta(&session, 1);
+    meta.directory = Some(directory.clone());
+    harness.store.create_session(meta.clone()).await.expect("create");
+    harness.store.append_message(&session, &agent, DialogMessage::user("hi", 2)).await.expect("append");
+    let entry = workspace.lookup(&directory).await.expect("lookup").expect("workspace");
+    let session_dir = entry.root.join("sessions").join(&session.0);
+    assert!(session_dir.join("meta.json").exists());
+    assert!(session_dir.join("agents").join("main.jsonl").exists());
+    assert!(!temp.path().join("root/local/sessions").exists());
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(session_dir.join("meta.json")).expect("metadata bytes")).expect("metadata json");
+    stored["directory"] = json!("/not-the-workspace");
+    std::fs::write(session_dir.join("meta.json"), serde_json::to_vec(&stored).expect("metadata encoding")).expect("write stale directory");
+    assert_eq!(harness.store.load_session(&session).await.expect("load"), meta);
+    harness.extension.shutdown(&harness.scope).await.expect("shutdown");
     drop(harness);
-
-    let reopened = setup_with_home(config, home_reader(home.path())).await;
-    assert_eq!(reopened.store.list_sessions().await.expect("relist"), snapshot.sessions);
-    for (session, agent, history) in snapshot.histories {
-        assert_eq!(
-            reopened.store.load_messages(&session, &agent).await.expect("reload history"),
-            history
-        );
-    }
+    let reopened = ws02_setup(workspace, missing_home_reader()).await;
+    assert_eq!(reopened.store.load_session(&session).await.expect("reopen"), meta);
+    assert_eq!(reopened.store.load_messages(&session, &agent).await.expect("history")[0].content, "hi");
 }
 
 #[tokio::test]
-async fn jsonl_default_layout_uses_registered_data_root_service() {
+async fn ws02_offline_move_projects_directory_and_rejects_duplicate_identity() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let root_path = temp.path().join("service-root");
-    let root = DataRoot::new(root_path.clone()).expect("absolute data root");
-    let unused_home = temp.path().join("unused-home");
-    let config = home_jsonl_config();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    std::fs::create_dir_all(&first).expect("first directory");
+    std::fs::create_dir_all(&second).expect("second directory");
+    let first = std::fs::canonicalize(first).expect("canonical first");
+    let second = std::fs::canonicalize(second).expect("canonical second");
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(temp.path().join("root")));
+    let harness = ws02_setup(workspace.clone(), missing_home_reader()).await;
+    let session = SessionId::new("offline");
+    let mut meta = rich_meta(&session, 1);
+    meta.directory = Some(first.clone());
+    harness.store.create_session(meta).await.expect("create");
+    let source = workspace.lookup(&first).await.expect("lookup").expect("source");
+    let target = workspace.ensure(&second).await.expect("target");
+    std::fs::create_dir_all(target.root.join("sessions")).expect("sessions");
+    let source_session = source.root.join("sessions").join(&session.0);
+    let target_session = target.root.join("sessions").join(&session.0);
+    std::fs::rename(&source_session, &target_session).expect("offline move");
+    assert_eq!(harness.store.load_session(&session).await.expect("load").directory, Some(second.clone()));
+    assert_eq!(harness.store.list_sessions().await.expect("list")[0].directory, Some(second.clone()));
+    let lease = harness.store.lease_session(&session).await.expect("lease after move");
+    lease.release().await.expect("release");
+    std::fs::create_dir_all(&source_session).expect("duplicate");
+    std::fs::copy(target_session.join("meta.json"), source_session.join("meta.json")).expect("copy metadata");
+    assert!(harness.store.load_session(&session).await.is_err());
+    assert!(harness.store.list_sessions().await.is_err());
+}
 
-    let harness = setup_with_data_root_inputs(
-        config.clone(),
-        home_reader(unused_home.as_path()),
-        Some(root),
-    )
-    .await;
-    let session = SessionId::new("service-rooted");
+#[tokio::test]
+async fn ws02_moves_fence_leases_and_preserve_history() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let third = temp.path().join("third");
+    for directory in [&first, &second, &third] {
+        std::fs::create_dir_all(directory).expect("workspace directory");
+    }
+    let first = std::fs::canonicalize(first).expect("canonical first");
+    let second = std::fs::canonicalize(second).expect("canonical second");
+    let third = std::fs::canonicalize(third).expect("canonical third");
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(temp.path().join("root")));
+    let harness = ws02_setup(workspace.clone(), missing_home_reader()).await;
+    let session = SessionId::new("movable");
     let agent = AgentId::new("main");
-    harness
-        .store
-        .create_session(rich_meta(&session, 1))
-        .await
-        .expect("create under registered DataRoot");
-    harness
-        .store
-        .append_message(&session, &agent, DialogMessage::user("hi", 2))
-        .await
-        .expect("append under registered DataRoot");
+    let mut meta = rich_meta(&session, 1);
+    meta.directory = Some(first.clone());
+    harness.store.create_session(meta).await.expect("create");
+    harness.store.append_message(&session, &agent, DialogMessage::user("preserved", 2)).await.expect("append");
+    let lease = harness.store.lease_session(&session).await.expect("lease");
+    let cache = prompt_cache_record(1);
+    assert!(lease.store_prompt_cache(&agent, std::slice::from_ref(&cache)).await.expect("store cache"));
+    let namespace = rcode_protocol::DataNamespace::parse("mcp.servers").expect("namespace");
+    lease.data_set(&rcode_protocol::SessionDataOwner::Session, &namespace, "server", rcode_protocol::DataExpectation::Absent, json!({"command": "srv"})).await.expect("namespace data");
+    assert!(must_complete(harness.store.move_session(&session, &second)).await.is_err());
+    assert!(must_complete(harness.store.relocate_workspace(&first, &third)).await.is_err());
+    assert_eq!(harness.store.list_sessions().await.expect("list")[0].directory, Some(first.clone()));
+    lease.release().await.expect("release");
+    let source_entry = workspace.lookup(&first).await.expect("lookup").expect("source workspace");
+    let cache_path = source_entry.root.join("sessions").join(&session.0).join("prompt-cache.json");
+    let data_path = source_entry.root.join("sessions").join(&session.0).join("session_data.jsonl");
+    let cache_before = std::fs::read(&cache_path).expect("cache bytes");
+    let data_before = std::fs::read(&data_path).expect("data bytes");
+    let same = harness.store.move_session(&session, &first).await.expect("same workspace");
+    assert!(!same.durability_warning);
+    assert_eq!(std::fs::read(&cache_path).expect("cache after no-op"), cache_before);
+    let lease = harness.store.lease_session(&session).await.expect("lease after no-op");
+    assert_eq!(lease.load_prompt_cache(&agent).await.expect("cache after no-op"), vec![cache.clone()]);
+    lease.release().await.expect("release");
+    let relocated = harness.store.relocate_workspace(&first, &third).await.expect("relocate");
+    assert!(!relocated.durability_warning);
+    assert_eq!(relocated.value.id, source_entry.id);
+    assert_eq!(relocated.value.root, source_entry.root);
+    assert_eq!(relocated.value.directory, third.clone());
+    assert_eq!(std::fs::read(&cache_path).expect("cache after relocate"), cache_before);
+    assert_eq!(std::fs::read(&data_path).expect("data after relocate"), data_before);
+    let lease = harness.store.lease_session(&session).await.expect("lease after relocate");
+    assert_eq!(lease.load_prompt_cache(&agent).await.expect("warm cache after relocate"), vec![cache]);
+    assert_eq!(lease.data_get(&rcode_protocol::SessionDataOwner::Session, &namespace, "server").await.expect("namespace after relocate").expect("entry").value, json!({"command": "srv"}));
+    lease.release().await.expect("release");
+    let moved = harness.store.move_session(&session, &second).await.expect("move");
+    assert!(!moved.durability_warning);
+    assert_eq!(moved.value.directory, Some(second.clone()));
+    assert!(!source_entry.root.join("sessions").join(&session.0).exists());
+    let lease = harness.store.lease_session(&session).await.expect("lease after move");
+    assert!(lease.load_prompt_cache(&agent).await.expect("cache after move").is_empty());
+    assert_eq!(lease.data_get(&rcode_protocol::SessionDataOwner::Session, &namespace, "server").await.expect("namespace after move").expect("entry").value, json!({"command": "srv"}));
+    lease.release().await.expect("release");
+    assert_eq!(harness.store.load_messages(&session, &agent).await.expect("history")[0].content, "preserved");
+}
 
-    let sessions_root = root_path.join("local").join("sessions");
-    let session_dir = sessions_root.join(session.0.as_str()).join("data");
-    assert!(tokio::fs::metadata(session_dir.join("meta.json")).await.is_ok());
-    assert!(tokio::fs::metadata(session_dir.join("agents").join("main.jsonl")).await.is_ok());
-    assert!(
-        tokio::fs::metadata(sessions_root.join(format!("{}.lock", session.0)))
-            .await
-            .is_err(),
-        "no lease lock file is created beside the session directory"
-    );
-    assert!(
-        !unused_home.join(".rcode").exists(),
-        "home fallback must not be used when a DataRoot service is registered"
-    );
+#[tokio::test]
+async fn ws02_legacy_layout_is_inert_and_custom_backends_do_not_move() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let legacy = temp.path().join("root/local/sessions/legacy/data");
+    std::fs::create_dir_all(&legacy).expect("legacy directory");
+    std::fs::write(legacy.join("meta.json"), b"legacy bytes").expect("legacy metadata");
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(temp.path().join("root")));
+    let harness = ws02_setup(workspace.clone(), missing_home_reader()).await;
+    assert!(harness.store.list_sessions().await.expect("list").is_empty());
+    assert!(harness.store.load_session(&SessionId::new("legacy")).await.is_err());
+    assert_eq!(std::fs::read(legacy.join("meta.json")).expect("legacy bytes"), b"legacy bytes");
+    let directory = std::fs::canonicalize(temp.path()).expect("canonical workspace");
+    let memory = setup(memory_config()).await;
+    let custom = setup(jsonl_config(&temp.path().join("custom"))).await;
+    for store in [&memory.store, &custom.store] {
+        let session = SessionId::new("independent");
+        let mut meta = rich_meta(&session, 1);
+        meta.directory = Some(directory.clone());
+        store.create_session(meta.clone()).await.expect("create");
+        assert!(store.move_session(&session, &directory).await.is_err());
+        assert!(store.relocate_workspace(&directory, &directory).await.is_err());
+        assert_eq!(store.load_session(&session).await.expect("load"), meta);
+    }
+    assert!(workspace.list().await.expect("list").is_empty());
+}
 
-    harness.extension.shutdown(&harness.scope).await.expect("shutdown");
-    drop(harness);
+#[tokio::test]
+async fn ws02_pending_create_blocks_relocation_and_colliding_transfer() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    std::fs::create_dir_all(&first).expect("first");
+    std::fs::create_dir_all(&second).expect("second");
+    let first = std::fs::canonicalize(first).expect("canonical first");
+    let second = std::fs::canonicalize(second).expect("canonical second");
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(temp.path().join("root")));
+    let harness = ws02_setup(workspace.clone(), missing_home_reader()).await;
+    let session = SessionId::new("pending-create");
+    let mut meta = rich_meta(&session, 1);
+    meta.directory = Some(first.clone());
+    harness.store.create_session(meta).await.expect("create");
+    let registry = crate::locks::pending_creates(&workspace);
+    registry.lock().expect("pending registry").push(crate::locks::PendingCreate { id: session.clone(), directory: first.clone() });
+    assert!(must_complete(harness.store.relocate_workspace(&first, &second)).await.is_err());
+    assert_eq!(workspace.lookup(&first).await.expect("lookup").expect("entry").directory, first);
+    assert!(must_complete(harness.store.move_session(&session, &second)).await.is_err());
+    registry.lock().expect("pending registry").clear();
+    assert_eq!(harness.store.load_session(&session).await.expect("load").directory, Some(first));
+}
 
-    // Reopen with the same registered service and no home fallback available.
-    let reopened = setup_with_data_root_inputs(
-        config,
-        missing_home_reader(),
-        Some(DataRoot::new(root_path).expect("absolute data root")),
-    )
-    .await;
-    let history = reopened.store.load_messages(&session, &agent).await.expect("reload history");
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].content, "hi");
+#[tokio::test]
+async fn ws02_inflight_create_blocks_relocation_and_cancellation_cleans_registry() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    std::fs::create_dir_all(&first).expect("first");
+    std::fs::create_dir_all(&second).expect("second");
+    let first = std::fs::canonicalize(first).expect("canonical first");
+    let second = std::fs::canonicalize(second).expect("canonical second");
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(temp.path().join("root")));
+    workspace.ensure(&first).await.expect("pre-create binding");
+    let store = crate::jsonl::JsonlSessionStore::open_workspace_for_test(workspace.clone()).await.expect("workspace store");
+    let gate = Arc::new(crate::jsonl::CreationPauseGate::new());
+    store.install_creation_pause(Arc::clone(&gate));
+
+
+    let cancelled_id = SessionId::new("cancelled-create");
+    let mut cancelled_meta = rich_meta(&cancelled_id, 1);
+    cancelled_meta.directory = Some(first.clone());
+    let creating_store = Arc::clone(&store);
+    let cancelled_task = tokio::spawn(async move { creating_store.create_session(cancelled_meta).await });
+    gate.wait_entered().await;
+    assert!(crate::locks::lock_or_recover(&crate::locks::pending_creates(&workspace)).iter().any(|entry| entry.id == cancelled_id));
+    assert!(must_complete(store.relocate_workspace_storage(&first, &second)).await.is_err());
+    assert_eq!(workspace.lookup(&first).await.expect("lookup").expect("entry").directory, first);
+    cancelled_task.abort();
+    assert!(cancelled_task.await.is_err());
+    must_complete(store.wait_pending_create_removed(&cancelled_id)).await;
+    assert!(must_complete(store.relocate_workspace_storage(&first, &second)).await.is_ok());
+    assert!(must_complete(store.relocate_workspace_storage(&second, &first)).await.is_ok());
+
+    let committed_id = SessionId::new("committed-create");
+    let second_gate = Arc::new(crate::jsonl::CreationPauseGate::new());
+    store.install_creation_pause(Arc::clone(&second_gate));
+    let mut committed_meta = rich_meta(&committed_id, 1);
+    committed_meta.directory = Some(first.clone());
+    let creating_store = Arc::clone(&store);
+    let committed_task = tokio::spawn(async move { creating_store.create_session(committed_meta).await });
+    second_gate.wait_entered().await;
+    assert!(must_complete(store.relocate_workspace_storage(&first, &second)).await.is_err());
+    assert!(must_complete(store.move_session_workspace(&committed_id, &second)).await.is_err());
+    second_gate.release();
+    committed_task.await.expect("join").expect("committed create");
+    must_complete(store.wait_pending_create_removed(&committed_id)).await;
+    assert_eq!(store.load_session(&committed_id).await.expect("load").directory, Some(first));
 }
 
 #[tokio::test]
@@ -6528,15 +6677,15 @@ async fn home_availability_does_not_block_hot_reload() {
         Arc::new(move || if flag.load(Ordering::SeqCst) { Some(root.clone()) } else { None });
 
     let config = home_jsonl_config();
-    let harness = setup_with_home(config.clone(), reader).await;
+    let workspace: Arc<dyn WorkspaceStorage> = Arc::new(WorkspaceFixture::new(home.path().join("root")));
+    let harness = ws02_setup(workspace.clone(), reader).await;
     let scope = harness.scope.clone();
     let session = SessionId::new("home-reload");
     let agent = AgentId::new("main");
-    harness
-        .store
-        .create_session(rich_meta(&session, 1))
-        .await
-        .expect("create");
+    let directory = std::fs::canonicalize(home.path()).expect("canonical workspace");
+    let mut meta = rich_meta(&session, 1);
+    meta.directory = Some(directory.clone());
+    harness.store.create_session(meta).await.expect("create");
     harness
         .store
         .append_message(&session, &agent, DialogMessage::user("before", 2))
@@ -6566,16 +6715,8 @@ async fn home_availability_does_not_block_hot_reload() {
         harness.store.load_messages(&session, &agent).await.expect("history").len(),
         2
     );
-    let agent_path = home
-        .path()
-        .join(".rcode")
-        .join("local")
-        .join("sessions")
-        .join("home-reload")
-        .join("data")
-        .join("agents")
-        .join("main.jsonl");
-    assert!(tokio::fs::metadata(agent_path).await.is_ok(), "injected home layout must remain in use");
+    let entry = workspace.lookup(&directory).await.expect("lookup").expect("workspace");
+    assert!(entry.root.join("sessions/home-reload/agents/main.jsonl").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

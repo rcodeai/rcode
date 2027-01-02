@@ -850,6 +850,23 @@ pub fn parse_project_servers(
     out
 }
 
+/// Returns the verbatim configured `cwd` string for a project server key, or `None` when omitted.
+/// Never resolves, expands, or defaults the path; execution cwd resolution stays in `parse_project_servers`.
+pub fn project_server_raw_cwd<'a>(
+    document: &'a ConfigDocument,
+    local_id: &str,
+) -> Option<&'a str> {
+    document
+        .get(CONFIG_SECTION)?
+        .as_object()?
+        .get("servers")?
+        .as_object()?
+        .get(local_id)?
+        .as_object()?
+        .get("cwd")?
+        .as_str()
+}
+
 // --- CQC static syntax, member selections, and guides ---
 
 static TIMEOUT_SYNTAX: InputSyntax = InputSyntax::Integer(&IntegerSyntax {

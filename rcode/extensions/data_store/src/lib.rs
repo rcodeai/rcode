@@ -14,6 +14,8 @@ mod home;
 mod ownership;
 mod session;
 mod storage;
+mod workspace;
+pub(crate) mod workspace_namespaces;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +27,7 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope};
 use rcode_protocol::{
     DataExpectation, DataMutationOutcome, DataNamespace, DataScope, DataStore, SessionDataAccess,
-    SessionDataCapability, SessionId, SessionStore,
+    SessionDataCapability, SessionId, SessionStore, WorkspaceStorage,
 };
 pub use rcode_protocol::DataRoot;
 use serde_json::Value;
@@ -117,15 +119,25 @@ impl Extension for DataStoreExtension {
         &["config_loader"]
     }
 
-    /// Registers only the canonical root service facade before startup validation. This
-    /// extension owns no configuration section, validator, typed-fact metadata, or
-    /// restart-required declarations and never registers or replaces a `DataRoot` service
-    /// (`DST-API-01`, `DST-API-02`).
+    /// Registers the canonical root `DataStore` and `WorkspaceStorage` services over one shared
+    /// facade before startup validation. This extension owns no configuration section,
+    /// validator, typed-fact metadata, or restart-required declarations and never registers or
+    /// replaces a `DataRoot` service (`DST-API-01`, `DST-API-02`, `DST-API-06`).
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let service: Arc<dyn DataStore> = Arc::new(DataStoreFacade {
+        if scope.service::<dyn DataStore>().is_some() {
+            return Err(CoreError::DuplicateService(std::any::type_name::<dyn DataStore>()));
+        }
+        if scope.service::<dyn WorkspaceStorage>().is_some() {
+            return Err(CoreError::DuplicateService(std::any::type_name::<dyn WorkspaceStorage>()));
+        }
+        // Both root services share this one canonical facade and activation state.
+        let facade = Arc::new(DataStoreFacade {
             inner: Arc::clone(&self.inner),
         });
-        scope.register_service::<dyn DataStore>(service)?;
+        let data_service: Arc<dyn DataStore> = facade.clone();
+        let workspace_service: Arc<dyn WorkspaceStorage> = facade;
+        scope.register_service::<dyn DataStore>(data_service)?;
+        scope.register_service::<dyn WorkspaceStorage>(workspace_service)?;
         Ok(())
     }
 

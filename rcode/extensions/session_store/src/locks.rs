@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::PathBuf;
+use rcode_protocol::{SessionId, WorkspaceStorage};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -45,11 +46,40 @@ impl<K: Eq + Hash + Clone> KeyedLocks<K> {
     }
 }
 
-/// Process-wide in-process gate for one resolved JSONL session root.
-///
-/// Store instances in the same process serialize through this gate in
-/// `session gate → context locks` order without any OS file lock (`STR-API-05`).
+/// Process-wide gate for one resolved explicit-layout session root.
 pub(crate) fn shared_session_gate(session_root: PathBuf) -> Arc<AsyncMutex<()>> {
     static GATES: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(KeyedLocks::new);
     GATES.lock(&session_root)
 }
+
+/// Process-wide gate for a session identity within one workspace storage service.
+pub(crate) fn shared_workspace_session_gate(
+    storage: &Arc<dyn WorkspaceStorage>,
+    session_id: &SessionId,
+) -> Arc<AsyncMutex<()>> {
+    static GATES: LazyLock<KeyedLocks<(usize, SessionId)>> = LazyLock::new(KeyedLocks::new);
+    let identity = Arc::as_ptr(storage) as *const () as usize;
+    GATES.lock(&(identity, session_id.clone()))
+}
+
+/// Live in-process creation admission shared with workspace moves.
+pub(crate) struct PendingCreate {
+    pub(crate) id: SessionId,
+    pub(crate) directory: PathBuf,
+}
+
+pub(crate) fn pending_creates(
+    storage: &Arc<dyn WorkspaceStorage>,
+) -> Arc<Mutex<Vec<PendingCreate>>> {
+    static REGISTRIES: LazyLock<Mutex<HashMap<usize, Weak<Mutex<Vec<PendingCreate>>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let identity = Arc::as_ptr(storage) as *const () as usize;
+    let mut registries = lock_or_recover(&REGISTRIES);
+    if let Some(registry) = registries.get(&identity).and_then(Weak::upgrade) {
+        return registry;
+    }
+    let registry = Arc::new(Mutex::new(Vec::new()));
+    registries.insert(identity, Arc::downgrade(&registry));
+    registry
+}
+

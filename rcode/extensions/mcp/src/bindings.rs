@@ -1,8 +1,7 @@
 //! Workspace-bound project MCP identity helpers (`MCP-API-01`, `MCP-ACC-12..13`).
 //!
 //! Pin liveness is owned by `McpShared::workspace_projection_live` over
-//! `crate::discovery::WorkspaceToolPin`; the disjoint enable key is owned by
-//! `crate::state::project_enable_key` and re-exported here for callers that prefer bindings.
+//! `crate::discovery::WorkspaceToolPin`.
 
 use crate::config::{McpAuthConfig, McpServerConfig, McpServerId, McpServerTransport};
 use rcode_config_contract::ConfigSourceLayer;
@@ -10,9 +9,7 @@ use rcode_workspace_trust_contract::{
     PERMISSION_CONFIG_LOCAL_MCP, PERMISSION_CONFIG_SHARED_MCP,
 };
 use sha2::{Digest, Sha256};
-use std::path::Path;
 
-pub use crate::state::project_enable_key;
 
 /// Standalone `.mcp` trust permission for a project source layer (`None` for `Global`).
 pub fn layer_permission(layer: ConfigSourceLayer) -> Option<&'static str> {
@@ -39,30 +36,29 @@ fn push_hex(hasher: Sha256) -> String {
     out
 }
 
-/// Project server `identity_digest`: domain-separated SHA-256 over `canonical_cwd`, effective
-/// `ws-` ID, and the same reset-relevant transport/config fields as global identity (no Vault
-/// bytes; non-reset policy/mode/timeout/protocol fields excluded).
+/// Project server `identity_digest`: domain-separated SHA-256 over local server ID, reset-relevant
+/// transport fields, and the raw configured stdio `cwd` literal (`None` when omitted). Never binds
+/// canonical, resolved, home-expanded, or inherited cwd (no Vault bytes).
 pub fn project_identity_digest(
-    canonical_cwd: &Path,
     server_id: &McpServerId,
     config: &McpServerConfig,
+    raw_cwd: Option<&str>,
 ) -> String {
     let mut hasher = Sha256::new();
-    feed(&mut hasher, b"rcode.mcp.identity.ws.v1");
-    feed(&mut hasher, canonical_cwd.as_os_str().as_encoded_bytes());
+    feed(&mut hasher, b"mcp.ws.identity.v1");
     feed(&mut hasher, server_id.as_str().as_bytes());
     match &config.transport {
-        McpServerTransport::Stdio { command, args, cwd, env } => {
+        McpServerTransport::Stdio { command, args, env, .. } => {
             feed(&mut hasher, b"stdio");
             feed(&mut hasher, command.as_bytes());
             feed(&mut hasher, &(args.len() as u64).to_be_bytes());
             for arg in args {
                 feed(&mut hasher, arg.as_bytes());
             }
-            match cwd {
-                Some(path) => {
+            match raw_cwd {
+                Some(value) => {
                     feed(&mut hasher, b"cwd_set");
-                    feed(&mut hasher, path.as_os_str().as_encoded_bytes());
+                    feed(&mut hasher, value.as_bytes());
                 }
                 None => feed(&mut hasher, b"cwd_unset"),
             }

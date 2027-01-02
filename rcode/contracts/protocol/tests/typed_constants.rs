@@ -89,6 +89,16 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Reliable,
     );
     assert_topic(
+        &topics::WORKSPACE_MOVED,
+        "workspace.moved",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
+        &topics::SESSION_MOVED,
+        "session.moved",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
         &topics::SESSION_TURN_SUBMITTED,
         "session.turn.submitted",
         DeliveryMode::Reliable,
@@ -235,6 +245,8 @@ fn event_topics_match_ctr_evt_02() {
         topics::SESSION_CLOSED.name(),
         topics::SESSION_DELETED.name(),
         topics::SESSION_METADATA_UPDATED.name(),
+        topics::WORKSPACE_MOVED.name(),
+        topics::SESSION_MOVED.name(),
         topics::SESSION_TURN_SUBMITTED.name(),
         topics::SESSION_TURN_STARTED.name(),
         topics::SESSION_TURN_COMPLETED.name(),

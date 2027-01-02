@@ -11,13 +11,15 @@ use crate::{
     ToolResultDisplay, TurnCompletionStatus, TurnId, SubagentSummary, SubagentView,
     TurnDisplayAnchor, WorkspacePolicy,
 };
-use crate::{OperationContext, OperationResult, TurnCompletedEvent};
+use crate::{
+    MoveOutcome, OperationContext, OperationResult, TurnCompletedEvent, WorkspaceStorageEntry,
+};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Default number of records returned by a turn-metrics page.
@@ -854,6 +856,59 @@ pub trait SessionStore: Send + Sync {
         Err(CoreError::External {
             extension: "session_store".to_string(),
             message: "nonblocking session lease acquisition is unsupported".to_string(),
+        })
+    }
+    /// Explicitly transfers an unloaded, unleased session in default workspace storage to another
+    /// workspace UUID (target canonical directory) without overwriting an existing target,
+    /// preserving `SessionId` and durable files and projecting the target canonical directory.
+    /// Returns `MoveOutcome<SessionMeta>`: transferring to a different workspace UUID clears only
+    /// that session's disposable `prompt-cache.json`, while a same-workspace move is a no-op with
+    /// `durability_warning == false` that never clears the cache. Before transferring into
+    /// authoritative placement, staging, retiring or deleting source data, it durably syncs the
+    /// target workspace parent entries (including the destination UUID root's parent entry); if
+    /// target-parent durability cannot be established it fails precommit with source preserved.
+    /// `durability_warning` is false on full success and same-workspace no-op and true only after a
+    /// committed target-workspace publication or session-directory rename whose required
+    /// directory-sync failed, with the move remaining committed and successful and never rolled
+    /// back or retried. Uses a `WorkspaceStorage` transaction, checks leases via its own per-ID
+    /// try-locks (never waits on a session lease while holding the transaction), and destination
+    /// trust is rechecked at `to` and never copied. Default returns unsupported `CoreError::External`
+    /// with zero side effects.
+    ///
+    /// Spec: PROTO-API-06, CTR-INV-17
+    async fn move_session(
+        &self,
+        _session_id: &SessionId,
+        _to: &Path,
+    ) -> CoreResult<MoveOutcome<SessionMeta>> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "move_session is not supported by this session store".to_string(),
+        })
+    }
+    /// Rebinds the default workspace storage at canonical absolute `from` to canonical absolute
+    /// `to` under one `WorkspaceStorage` transaction by updating only `metadata.json.directory`,
+    /// preserving workspace UUID/root and leaving all session files, `prompt-cache.json` sidecars,
+    /// workspace namespaces and MCP enable records byte-intact with zero rewriting, removal or
+    /// invalidation (`CTR-INV-17`); checks every affected session via its own per-ID try-locks
+    /// (never waits on a lease while holding the transaction) and fails without mutation if `from`
+    /// is unbound, `to` belongs to another workspace, or any affected session is leased.
+    /// `from == to` is a no-op returning `MoveOutcome` with `durability_warning: false`; a real
+    /// relocation returns `MoveOutcome<WorkspaceStorageEntry>` whose `durability_warning` is true only when the committed metadata rename had a required
+    /// directory-sync failure, remaining committed and successful with no rollback or retry.
+    /// Destination trust is rechecked at `to` and never copied or inferred from retained project
+    /// data, and path rebinding invalidates no project data. The default reports unsupported with
+    /// zero side effects. User-facing moves must dispatch through `WorkspaceMoves`.
+    ///
+    /// Spec: PROTO-API-06, CTR-INV-17
+    async fn relocate_workspace(
+        &self,
+        _from: &Path,
+        _to: &Path,
+    ) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "relocate_workspace is not supported by this session store".to_string(),
         })
     }
 }

@@ -6,7 +6,7 @@ use rcode_core::{
     ConfigDiagnostic, ConfigResolutionContext, ConfigValueErrorKind, CoreError, CoreResult,
     PathExpansion, PathResolver,
 };
-use rcode_protocol::{AgentId, DataRoot, SessionId};
+use rcode_protocol::{AgentId, SessionId, WorkspaceStorage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -29,19 +29,19 @@ impl HotSettings {
 }
 
 /// JSONL storage layout frozen at `post_init` (`STR-API-02`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum JsonlLayout {
     /// `<data_dir>/sessions/<session_id>/` for an explicitly configured `data_dir`.
     Explicit { data_dir: PathBuf },
-    /// `<data_root>/local/sessions/<session_id>/data/` when `data_dir` is omitted.
-    DataRoot { root: PathBuf },
+    /// Workspace-backed session storage when `data_dir` is omitted.
+    Workspace { storage: Arc<dyn WorkspaceStorage> },
 }
 
 impl JsonlLayout {
     pub(crate) fn sessions_root(&self) -> PathBuf {
         match self {
             Self::Explicit { data_dir } => data_dir.join("sessions"),
-            Self::DataRoot { root } => root.join("local").join("sessions"),
+            Self::Workspace { .. } => unreachable!("workspace layout requires a resolved path"),
         }
     }
 
@@ -52,10 +52,7 @@ impl JsonlLayout {
 
     /// Directory holding `meta.json` and `agents/`.
     pub(crate) fn session_dir(&self, session_id: &SessionId) -> PathBuf {
-        match self {
-            Self::Explicit { .. } => self.session_root(session_id),
-            Self::DataRoot { .. } => self.session_root(session_id).join("data"),
-        }
+        self.session_root(session_id)
     }
 
     pub(crate) fn meta_path(&self, session_id: &SessionId) -> PathBuf {
@@ -72,10 +69,7 @@ impl JsonlLayout {
 
     /// `meta.json` path for one session-root entry found while listing `sessions_root`.
     pub(crate) fn entry_meta_path(&self, entry: &Path) -> PathBuf {
-        match self {
-            Self::Explicit { .. } => entry.join("meta.json"),
-            Self::DataRoot { .. } => entry.join("data").join("meta.json"),
-        }
+        entry.join("meta.json")
     }
 }
 
@@ -94,7 +88,7 @@ impl StoreRuntime {
     pub(crate) fn new(
         config: &SessionStoreConfig,
         context: Arc<ConfigResolutionContext>,
-        registered_data_root: Option<Arc<DataRoot>>,
+        workspace_storage: Option<Arc<dyn WorkspaceStorage>>,
     ) -> CoreResult<Self> {
         validate_config(config, &context)?;
         let jsonl_layout = if config.backend == StoreBackend::Jsonl {
@@ -102,13 +96,11 @@ impl StoreRuntime {
                 Some(data_dir) => JsonlLayout::Explicit {
                     data_dir: resolve_data_dir(data_dir, &context)?,
                 },
-                None => {
-                    let root = match registered_data_root {
-                        Some(root) => root.path().to_path_buf(),
-                        None => crate::home::resolve_default_data_root(context.home_dir())?,
-                    };
-                    JsonlLayout::DataRoot { root }
-                }
+                None => JsonlLayout::Workspace {
+                    storage: workspace_storage.ok_or(CoreError::ServiceMissing(
+                        std::any::type_name::<dyn WorkspaceStorage>(),
+                    ))?,
+                },
             })
         } else {
             None

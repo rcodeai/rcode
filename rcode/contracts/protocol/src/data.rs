@@ -4,11 +4,49 @@
 //! This module is deliberately zero-I/O: storage, in-process namespace serialization gates, and
 //! durability are implemented by `rcode-data-store` and `rcode-session-store`; stores never acquire
 //! cross-process namespace locks (`PROTO-INV-06`).
+//!
+//! Workspace storage layout (`PROTO-API-15`, `PROTO-DEC-20`): default root-backed JSONL stores
+//! live under `<DataRoot>/workspaces/<uuid-v4>/{metadata.json, data_store/namespaces/,
+//! sessions/<session_id>/meta.json}`. Storage keys are UUIDs only, with no persisted
+//! directory-to-UUID or session-to-workspace index. Persisted session `meta.json` holds no
+//! authoritative directory: loaded `SessionMeta.directory` projects from the containing
+//! workspace's `metadata.json.directory`. Default stores never read, migrate or delete legacy
+//! `local/sessions` JSONL (legacy files and path-hash records stay inert and never revive
+//! sessions or opt-in). Custom `session_store.data_dir` and memory stores remain independent and
+//! keep the default unsupported `move_session`/`relocate_workspace`; only the direct default
+//! store rejects `SessionMeta.directory == None` on `create_session` (controller creation with a
+//! missing cwd resolves the process cwd).
+//!
+//! Durable project-data identity and relocation stability (`CTR-INV-17`): durable project data
+//! (session metadata/history/journals/sidecars/recovery state, workspace `data_store/namespaces`,
+//! project MCP manual-enable records and other persistent workspace/session-owned data) uses the
+//! stable workspace UUID and/or `SessionId` for durable placement; project paths, path-derived
+//! hashes/digests and path-resolved defaults never serve as durable placement, identity-digest
+//! inputs or invalidation triggers. Canonical paths remain metadata values, user-configured
+//! values, live lookup/scopes (`WorkspaceScopes`, projections, deferred-tool partitions),
+//! runtime containment and exact-path security trust; trust and layer grants are rechecked at the
+//! new exact path and never copied or inferred from retained project data. Whole-workspace
+//! `relocate` updates only `metadata.json.directory` under the gate, keeps the workspace UUID
+//! and root unchanged, and performs zero rewriting, removal or invalidation of session files,
+//! `prompt-cache.json` sidecars, namespaces or MCP enable records. Only an explicit
+//! `move_session` transfer to another workspace UUID clears that session's disposable
+//! `prompt-cache.json` (same-workspace no-op never clears), and it must establish durable target
+//! workspace parent entries (including the synced parent entry linking the destination UUID
+//! root) before source transfer, retirement or deletion. Transaction `ensure`/`relocate` report
+//! a post-commit required directory-sync failure through `MoveOutcome.durability_warning`
+//! without rollback, retry or error; public `WorkspaceStorage::ensure` retains its entry result
+//! and logs a value-free warning instead. `WorkspaceStorage` owns serialization through one
+//! held-gate `transaction()`, and `SessionStore` move primitives check affected sessions through
+//! their own per-`SessionId` try-locks (never waiting on a lease while holding the transaction),
+//! with no composition-injected mutex, sibling-crate dependency, `DataStore`/
+//! `SessionController`/Core change.
 
-use crate::{AgentId, SessionId, SessionLease};
+use crate::{
+    AgentId, OperationContext, OperationResult, SessionId, SessionLease, SessionMeta,
+};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::marker::PhantomData;
@@ -323,6 +361,166 @@ pub trait DataStore: Send + Sync {
         scope: &Scope,
         session_id: &SessionId,
     ) -> CoreResult<Box<dyn SessionDataAccess>>;
+}
+
+/// Public committed-move result (`PROTO-API-15`).
+///
+/// `value` is the existing committed result (workspace entry, session metadata, or
+/// daemon-projected DTO). `durability_warning` is `true` only when a real move committed its
+/// authoritative rename/publication and a subsequent required directory sync failed; the
+/// committed result remains authoritative and must not be rolled back, retried, or reported as an
+/// error. It is `false` for full success and no-op moves; a pre-commit failure remains an error
+/// with no mutation. No-op moves retain the current committed value with `false`.
+///
+/// Spec: PROTO-API-15
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveOutcome<T> {
+    pub value: T,
+    pub durability_warning: bool,
+}
+
+/// Closed metadata record persisted at
+/// `<DataRoot>/workspaces/<uuid-v4>/metadata.json`.
+///
+/// `directory` is the bound canonical absolute workspace directory and the sole durable source of
+/// loaded `SessionMeta.directory` for sessions under that workspace.
+///
+/// Spec: PROTO-API-15
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceStorageMetadata {
+    pub directory: PathBuf,
+}
+
+/// Resolved workspace storage identity.
+///
+/// `id` is the lowercase hyphenated UUIDv4 directory name, `directory` is the canonical absolute
+/// bound path from `metadata.json`, and `root` is the absolute
+/// `<DataRoot>/workspaces/<id>` directory containing `metadata.json`,
+/// `data_store/namespaces/` and direct session directories `sessions/<session_id>/` (with
+/// `meta.json` directly inside). Plain Rust DTO, not wire; Protocol gains no `uuid` dependency.
+///
+/// Spec: PROTO-API-15
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceStorageEntry {
+    pub id: String,
+    pub directory: PathBuf,
+    pub root: PathBuf,
+}
+
+/// Root service contract for UUID workspace storage (`PROTO-API-15`).
+///
+/// Implemented by the concrete `rcode-data-store` `DataStore` and registered on root `Services`
+/// alongside `Arc<dyn DataStore>` during `init`, never shadowed on a child `Scope`. The store
+/// owns all workspace-storage serialization; public `lookup`, `list` and `ensure` acquire the
+/// workspace gate, and `relocate` is reachable only through a [`WorkspaceStorageTransaction`].
+///
+/// Spec: PROTO-API-15
+#[async_trait::async_trait]
+pub trait WorkspaceStorage: Send + Sync {
+    /// Resolves the workspace bound to a nonempty canonical absolute directory, creating nothing.
+    async fn lookup(&self, directory: &Path) -> CoreResult<Option<WorkspaceStorageEntry>>;
+
+    /// Lists bound workspaces sorted ascending by `(directory, id)`.
+    async fn list(&self) -> CoreResult<Vec<WorkspaceStorageEntry>>;
+
+    /// Returns the workspace bound to a canonical absolute directory, lazily creating one. A
+    /// committed publication whose required directory sync failed still returns the entry and
+    /// logs one value-free warning; this public return type is unchanged.
+    async fn ensure(&self, directory: &Path) -> CoreResult<WorkspaceStorageEntry>;
+
+    /// Acquires and holds the workspace gate once, returning a single-owner transaction object.
+    async fn transaction(&self) -> CoreResult<Box<dyn WorkspaceStorageTransaction>>;
+
+    /// Returns a namespace handle bound to stable UUID `entry.root`
+    /// (`<entry.root>/data_store/namespaces`); rejects foreign/mismatched entries and stays valid
+    /// across path-only relocation. Project paths never select or invalidate namespace data; for
+    /// MCP project records the UUID selects namespace placement only and `identity_digest` binds
+    /// only `local_id` plus configured service fields (`CTR-INV-17`).
+    fn workspace_namespaces(
+        &self,
+        entry: &WorkspaceStorageEntry,
+    ) -> CoreResult<Arc<dyn WorkspaceNamespaces>>;
+}
+
+/// Workspace storage transaction holding one acquisition of the root store's workspace gate.
+///
+/// Every method operates under that single held gate and commits before returning; dropping the
+/// transaction releases the gate. `relocate` exists only on the transaction; both `ensure` and
+/// `relocate` return `MoveOutcome<WorkspaceStorageEntry>` while public `WorkspaceStorage::ensure`
+/// retains its entry return and logs a value-free warning.
+///
+/// Spec: PROTO-API-15
+#[async_trait::async_trait]
+pub trait WorkspaceStorageTransaction: Send {
+    async fn list(&mut self) -> CoreResult<Vec<WorkspaceStorageEntry>>;
+    async fn ensure(
+        &mut self,
+        directory: &Path,
+    ) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>>;
+    /// Atomically rewrites only `metadata.json.directory` under the single held gate, preserving
+    /// workspace UUID/root and leaving session files, `prompt-cache.json`, namespaces and MCP
+    /// enable records byte-intact (`CTR-INV-17`). `from == to` returns the current entry with
+    /// `durability_warning == false`; destination trust is rechecked at `to` and never copied.
+    async fn relocate(
+        &mut self,
+        from: &Path,
+        to: &Path,
+    ) -> CoreResult<MoveOutcome<WorkspaceStorageEntry>>;
+}
+
+/// Workspace-bound namespaced small-data surface over `<entry.root>/data_store/namespaces`.
+///
+/// Applies exact `DataStore` CAS/revision/size-limit/fail-closed semantics (`PROTO-INV-06`) minus
+/// `DataScope`; each operation revalidates the workspace binding under the workspace gate.
+///
+/// Spec: PROTO-API-15
+#[async_trait::async_trait]
+pub trait WorkspaceNamespaces: Send + Sync {
+    async fn get(&self, namespace: &DataNamespace, key: &str) -> CoreResult<Option<DataEntry>>;
+    async fn contains(&self, namespace: &DataNamespace, key: &str) -> CoreResult<bool>;
+    async fn keys(&self, namespace: &DataNamespace) -> CoreResult<Vec<String>>;
+    async fn set(
+        &self,
+        namespace: &DataNamespace,
+        key: &str,
+        expectation: DataExpectation,
+        value: Value,
+    ) -> CoreResult<DataMutationOutcome>;
+    async fn remove(
+        &self,
+        namespace: &DataNamespace,
+        key: &str,
+        expectation: DataExpectation,
+    ) -> CoreResult<DataMutationOutcome>;
+    async fn clear(&self, namespace: &DataNamespace) -> CoreResult<DataMutationOutcome>;
+}
+
+/// Root move-ownership service for workspace and session moves (`PROTO-API-15`).
+///
+/// Owned and registered by `agent_runtime`, never shadowed on a child `Scope`. It is the single
+/// owner operation for user-facing workspace and session moves: admission excludes every
+/// live/loaded session in the affected workspace or target session, and it publishes at most one
+/// root-scoped notification only after a committed real change (unchanged even when
+/// `MoveOutcome.durability_warning` is true). User moves delegate to
+/// `SessionStore::relocate_workspace` / `SessionStore::move_session`.
+///
+/// Spec: PROTO-API-15
+#[async_trait::async_trait]
+pub trait WorkspaceMoves: Send + Sync {
+    async fn move_workspace(
+        &self,
+        operation: OperationContext,
+        from: &Path,
+        to: &Path,
+    ) -> CoreResult<OperationResult<MoveOutcome<WorkspaceStorageEntry>>>;
+
+    async fn move_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        to: &Path,
+    ) -> CoreResult<OperationResult<MoveOutcome<SessionMeta>>>;
 }
 
 /// Revocable, data-only session capability bound into active runtime participant scopes.
