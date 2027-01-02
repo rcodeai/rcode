@@ -8253,12 +8253,13 @@ impl Ui {
         match invocation.command_name.as_str() {
             "/help" => CommandKind::Query,
             "/session" => match command_argument(invocation, "action") {
-                Some("sw") => CommandKind::Action,
+                Some("sw") | Some("mv") => CommandKind::Action,
                 Some("rm") if command_argument(invocation, "confirm").is_some() => {
                     CommandKind::Action
                 }
                 _ => CommandKind::Query,
             },
+            "/workspace" => CommandKind::Action,
             "/model" => match command_argument(invocation, "action") {
                 Some("ls") => CommandKind::Query,
                 Some(_) => CommandKind::Action,
@@ -9011,6 +9012,10 @@ impl Ui {
                 result?;
                 self.refresh_command_view()?;
             }
+            Some("mv") => {
+                debug_assert_eq!(kind, CommandKind::Action);
+                return self.dispatch_session_move(&invocation).await;
+            }
             Some("rm") if command_argument(&invocation, "confirm").is_none() => {
                 self.write_session_message(
                     "warning: /session rm [<session_id>] confirm deletes session data; use /session rm confirm for the focused session",
@@ -9492,6 +9497,9 @@ impl Ui {
             }
         }
 
+        if invocation.command_name == "/workspace" {
+            return self.dispatch_workspace_move(&invocation).await;
+        }
         if invocation.command_name == "/session" {
             return self.dispatch_session_command(invocation, kind).await;
         }
@@ -18008,6 +18016,13 @@ mod ws_notice_tests {
         assert!(plain_no_svc.subscribed_workspaces().is_empty());
     }
 }
+
+#[path = "workspace_move.rs"]
+mod workspace_move;
+
+#[cfg(test)]
+#[path = "move_tests.rs"]
+mod move_tests;
 
 #[cfg(all(test, feature = "tui"))]
 #[path = "focus_tests.rs"]

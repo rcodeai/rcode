@@ -12453,6 +12453,7 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
     let scope = Scope::new_root(document(&config));
     let mut stored = session_meta("stored-1");
     stored.title = Some("safe stored title".to_string());
+    stored.directory = Some(PathBuf::from("/workspaces/alpha"));
     stored.tags = vec!["private-tag".to_string()];
     stored.metadata.insert("private-key".to_string(), "private-value".to_string());
     stored
@@ -12460,7 +12461,9 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
         .insert("private-extra".to_string(), json!("private-extra-value"));
     let mut untitled = session_meta("stored-2");
     untitled.title = None;
-    let unsafe_title = session_meta("unsafe-title-id");
+    untitled.directory = None;
+    let mut unsafe_title = session_meta("unsafe-title-id");
+    unsafe_title.directory = Some(PathBuf::from("/workspaces/beta"));
     let controller = Arc::new(ApiTestController::new(
         scope.id(),
         vec![stored, untitled, unsafe_title],
@@ -12479,11 +12482,31 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
     assert_eq!(
         listed["result"],
         json!([
-            { "session_id": "stored-1", "title": "safe stored title" },
-            { "session_id": "stored-2", "title": null },
-            { "session_id": "unsafe-title-id", "title": "session" }
+            {
+                "session_id": "stored-1",
+                "title": "safe stored title",
+                "directory": "/workspaces/alpha"
+            },
+            { "session_id": "stored-2", "title": null, "directory": null },
+            {
+                "session_id": "unsafe-title-id",
+                "title": "session",
+                "directory": "/workspaces/beta"
+            }
         ])
     );
+    let listed_text = serde_json::to_string(&listed).expect("serialize stored list response");
+    for private in [
+        "private-tag",
+        "private-value",
+        "private-extra-value",
+        "workspace_id",
+        "metadata",
+        "tags",
+        "extra",
+    ] {
+        assert!(!listed_text.contains(private), "stored rows leaked {private}: {listed_text}");
+    }
     assert!(notifications.is_empty());
     assert_eq!(controller.calls().stored_list_calls, 1);
     assert!(controller.calls().attach_calls.is_empty());
@@ -27560,3 +27583,1014 @@ async fn w10_frontend_presentation_display_requires_explicit_session_subscriptio
     finish_run(subscriber_task).await.expect("subscriber shutdown");
     finish_run(other_task).await.expect("other subscriber shutdown");
 }
+
+mod ws03_move_wire {
+    use super::*;
+    use rcode_protocol::{
+        MoveOutcome, SessionMovedEvent, WorkspaceMovedEvent, WorkspaceMoves, WorkspaceNamespaces,
+        WorkspaceStorage, WorkspaceStorageEntry,
+    };
+    use std::collections::VecDeque;
+    use std::path::Path;
+
+    fn ws03_error(message: &str) -> CoreError {
+        CoreError::Config(message.to_string())
+    }
+
+    fn ws03_entry(id: &str, directory: &str, private_root: &str) -> WorkspaceStorageEntry {
+        WorkspaceStorageEntry {
+            id: id.to_string(),
+            directory: PathBuf::from(directory),
+            root: PathBuf::from(private_root),
+        }
+    }
+
+    struct MockMoveStorage {
+        entries: Vec<WorkspaceStorageEntry>,
+        fail_list: AtomicBool,
+        list_calls: AtomicU64,
+        non_list_calls: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceStorage for MockMoveStorage {
+        async fn lookup(&self, _directory: &Path) -> CoreResult<Option<WorkspaceStorageEntry>> {
+            self.non_list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ws03_error("lookup must not be called by daemon RPCs"))
+        }
+
+        async fn list(&self) -> CoreResult<Vec<WorkspaceStorageEntry>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_list.load(Ordering::SeqCst) {
+                return Err(ws03_error("injected workspace list failure"));
+            }
+            Ok(self.entries.clone())
+        }
+
+        async fn ensure(&self, _directory: &Path) -> CoreResult<WorkspaceStorageEntry> {
+            self.non_list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ws03_error("ensure must not be called by daemon RPCs"))
+        }
+
+        async fn transaction(
+            &self,
+        ) -> CoreResult<Box<dyn rcode_protocol::WorkspaceStorageTransaction>> {
+            self.non_list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ws03_error("transaction must not be called by daemon RPCs"))
+        }
+
+        fn workspace_namespaces(
+            &self,
+            _entry: &WorkspaceStorageEntry,
+        ) -> CoreResult<Arc<dyn WorkspaceNamespaces>> {
+            self.non_list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ws03_error("namespaces must not be called by daemon RPCs"))
+        }
+    }
+
+    struct MockWorkspaceMoves {
+        root: Scope,
+        ws_calls: Mutex<Vec<(String, PathBuf, PathBuf)>>,
+        session_calls: Mutex<Vec<(String, SessionId, PathBuf)>>,
+        ws_replies: Mutex<VecDeque<CoreResult<(WorkspaceStorageEntry, bool, bool)>>>,
+        session_replies: Mutex<VecDeque<CoreResult<(SessionMeta, bool, bool, PathBuf)>>>,
+    }
+
+    impl MockWorkspaceMoves {
+        fn new(root: &Scope) -> Self {
+            Self {
+                root: root.clone(),
+                ws_calls: Mutex::new(Vec::new()),
+                session_calls: Mutex::new(Vec::new()),
+                ws_replies: Mutex::new(VecDeque::new()),
+                session_replies: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn push_ws(&self, reply: CoreResult<(WorkspaceStorageEntry, bool, bool)>) {
+            lock_or_recover(&self.ws_replies).push_back(reply);
+        }
+
+        fn push_session(&self, reply: CoreResult<(SessionMeta, bool, bool, PathBuf)>) {
+            lock_or_recover(&self.session_replies).push_back(reply);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceMoves for MockWorkspaceMoves {
+        async fn move_workspace(
+            &self,
+            operation: OperationContext,
+            from: &Path,
+            to: &Path,
+        ) -> CoreResult<OperationResult<MoveOutcome<WorkspaceStorageEntry>>> {
+            let operation_id = operation.operation_id().clone();
+            lock_or_recover(&self.ws_calls).push((
+                operation_id.as_str().to_string(),
+                from.to_path_buf(),
+                to.to_path_buf(),
+            ));
+            let (entry, durability_warning, emit) = lock_or_recover(&self.ws_replies)
+                .pop_front()
+                .expect("scripted workspace move reply")?;
+            if emit {
+                self.root
+                    .event_bus()
+                    .publish(
+                        &topics::WORKSPACE_MOVED,
+                        &self.root,
+                        "ws03_owner",
+                        None,
+                        WorkspaceMovedEvent {
+                            operation_id: operation_id.clone(),
+                            source_directory: from.to_path_buf(),
+                            destination_directory: to.to_path_buf(),
+                            workspace_id: entry.id.clone(),
+                        },
+                    )
+                    .await
+                    .expect("publish owner workspace.moved");
+            }
+            Ok(operation_result(
+                operation_id,
+                MoveOutcome {
+                    value: entry,
+                    durability_warning,
+                },
+            ))
+        }
+
+        async fn move_session(
+            &self,
+            operation: OperationContext,
+            session_id: &SessionId,
+            to: &Path,
+        ) -> CoreResult<OperationResult<MoveOutcome<SessionMeta>>> {
+            let operation_id = operation.operation_id().clone();
+            lock_or_recover(&self.session_calls).push((
+                operation_id.as_str().to_string(),
+                session_id.clone(),
+                to.to_path_buf(),
+            ));
+            let (meta, durability_warning, emit, from) = lock_or_recover(&self.session_replies)
+                .pop_front()
+                .expect("scripted session move reply")?;
+            if emit {
+                self.root
+                    .event_bus()
+                    .publish(
+                        &topics::SESSION_MOVED,
+                        &self.root,
+                        "ws03_owner",
+                        None,
+                        SessionMovedEvent {
+                            operation_id: operation_id.clone(),
+                            source_directory: from,
+                            destination_directory: to.to_path_buf(),
+                            session_id: session_id.clone(),
+                        },
+                    )
+                    .await
+                    .expect("publish owner session.moved");
+            }
+            Ok(operation_result(
+                operation_id,
+                MoveOutcome {
+                    value: meta,
+                    durability_warning,
+                },
+            ))
+        }
+    }
+
+    fn assert_correlated_operation_failure(response: &Value) -> &str {
+        assert_eq!(response["error"]["code"], json!(-32000));
+        assert_eq!(response["error"]["message"], json!("Operation failed"));
+        let data = response["error"]["data"]
+            .as_object()
+            .expect("correlated error data");
+        assert_eq!(data.len(), 1);
+        let operation_id = data["operation_id"]
+            .as_str()
+            .expect("correlated operation id");
+        assert!(!operation_id.is_empty());
+        operation_id
+    }
+
+    async fn drain_into(
+        extension: &FrontendDaemonExtension,
+        scope: &Scope,
+        client: &mut DuplexJsonClient,
+        mut frames: Vec<Value>,
+    ) -> Vec<Value> {
+        extension
+            .quiesce(scope, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain daemon observers");
+        let health_id = client.send_request("health", json!({})).await;
+        let (_, after) = client.read_until_response(health_id).await;
+        frames.extend(after);
+        frames
+    }
+
+    fn move_frames(frames: Vec<Value>) -> Vec<Value> {
+        frames
+            .into_iter()
+            .filter(|frame| {
+                matches!(
+                    frame["method"].as_str(),
+                    Some("workspace.moved") | Some("session.moved")
+                )
+            })
+            .collect()
+    }
+
+    async fn publish_root_workspace_moved(scope: &Scope, operation_id: &str, tag: &str) {
+        scope
+            .event_bus()
+            .publish(
+                &topics::WORKSPACE_MOVED,
+                scope,
+                "ws03_test",
+                None,
+                WorkspaceMovedEvent {
+                    operation_id: ws03_operation_id(operation_id),
+                    source_directory: PathBuf::from(format!("/ws03/{tag}/src")),
+                    destination_directory: PathBuf::from(format!("/ws03/{tag}/dst")),
+                    workspace_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                },
+            )
+            .await
+            .expect("publish root workspace.moved");
+    }
+
+    async fn publish_root_session_moved(scope: &Scope, operation_id: &str, tag: &str) {
+        scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_MOVED,
+                scope,
+                "ws03_test",
+                None,
+                SessionMovedEvent {
+                    operation_id: ws03_operation_id(operation_id),
+                    source_directory: PathBuf::from(format!("/ws03/{tag}/src")),
+                    destination_directory: PathBuf::from(format!("/ws03/{tag}/dst")),
+                    session_id: SessionId::new(format!("sess-{tag}")),
+                },
+            )
+            .await
+            .expect("publish root session.moved");
+    }
+
+    fn ws03_operation_id(raw: &str) -> OperationId {
+        serde_json::from_value(json!(raw)).expect("valid operation id string")
+    }
+
+    // Spec: DMN-ACC-28(a).
+    #[tokio::test]
+    async fn ws03_workspace_list_safe_projection_and_service_failures() {
+        let config = creator_config();
+        let scope = Scope::new_root(document(&config));
+        let id_a = "11111111-1111-4111-8111-111111111111";
+        let id_b = "22222222-2222-4222-8222-222222222222";
+        let storage = Arc::new(MockMoveStorage {
+            entries: vec![
+                ws03_entry(id_a, "/ws03/work/alpha", "/private/data/workspaces/1"),
+                ws03_entry(id_b, "/ws03/work/beta", "/private/data/workspaces/2"),
+            ],
+            fail_list: AtomicBool::new(false),
+            list_calls: AtomicU64::new(0),
+            non_list_calls: AtomicU64::new(0),
+        });
+        scope
+            .register_service::<dyn WorkspaceStorage>(storage.clone())
+            .expect("register workspace storage");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+        for invalid in [json!({"extra": 1}), json!({"cwd": "/tmp"})] {
+            let id = client.send_request("workspace.list", invalid).await;
+            let (response, notifications) = client.read_until_response(id).await;
+            assert_fixed_error(&response, -32602, "Invalid params");
+            assert!(notifications.is_empty());
+        }
+        let array_params_id = client.send_request("workspace.list", json!([])).await;
+        let (array_params_resp, array_notifications) = client.read_until_response(array_params_id).await;
+        assert_fixed_error(&array_params_resp, -32600, "Invalid Request");
+        assert!(array_notifications.is_empty());
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 0);
+
+        let list_id = client.send_request("workspace.list", json!({})).await;
+        let (listed, notifications) = client.read_until_response(list_id).await;
+        assert_eq!(
+            listed["result"],
+            json!([
+                { "workspace_id": id_a, "directory": "/ws03/work/alpha" },
+                { "workspace_id": id_b, "directory": "/ws03/work/beta" }
+            ])
+        );
+        assert!(notifications.is_empty());
+        assert!(!listed.to_string().contains("/private/data/workspaces"));
+        assert!(listed["result"]
+            .as_array()
+            .expect("list array")
+            .iter()
+            .all(|row| row.as_object().is_some_and(|obj| obj.len() == 2)));
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.non_list_calls.load(Ordering::SeqCst), 0);
+
+        // parse_request normalizes null params to an empty object for strict `{}` methods.
+        let null_id = client.send_request("workspace.list", json!(null)).await;
+        let (null_listed, null_notifications) = client.read_until_response(null_id).await;
+        assert_eq!(null_listed["result"], listed["result"]);
+        assert!(null_notifications.is_empty());
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 2);
+
+        storage.fail_list.store(true, Ordering::SeqCst);
+        let failing_id = client.send_request("workspace.list", json!({})).await;
+        let (failing, _) = client.read_until_response(failing_id).await;
+        assert_fixed_error(&failing, -32000, "Operation failed");
+        assert_ne!(failing.get("result"), Some(&json!([])));
+
+        scope.request_shutdown();
+        finish_run(serve_task).await.expect("daemon shutdown");
+
+        let bare_scope = Scope::new_root(document(&config));
+        let bare_ext = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&bare_ext, &bare_scope).await;
+        let (mut bare_client, bare_task) = injected_stdio_client(&bare_ext, &bare_scope).await;
+        let missing_id = bare_client.send_request("workspace.list", json!({})).await;
+        let (missing, missing_notes) = bare_client.read_until_response(missing_id).await;
+        assert_fixed_error(&missing, -32000, "Operation failed");
+        assert!(missing_notes.is_empty());
+        bare_scope.request_shutdown();
+        finish_run(bare_task).await.expect("bare daemon shutdown");
+    }
+
+    // Spec: DMN-ACC-28(b).
+    #[tokio::test]
+    async fn ws03_move_rpcs_strict_params_verbatim_delegation_and_envelopes() {
+        let scope = Scope::new_root(document(&creator_config()));
+        let storage = Arc::new(MockMoveStorage {
+            entries: Vec::new(),
+            fail_list: AtomicBool::new(false),
+            list_calls: AtomicU64::new(0),
+            non_list_calls: AtomicU64::new(0),
+        });
+        let moves = Arc::new(MockWorkspaceMoves::new(&scope));
+        let controller = Arc::new(MockController::new(&scope));
+        scope
+            .register_service::<dyn WorkspaceStorage>(storage.clone())
+            .expect("register workspace storage");
+        scope
+            .register_service::<dyn WorkspaceMoves>(moves.clone())
+            .expect("register workspace moves");
+        scope
+            .register_service::<dyn SessionController>(controller.clone())
+            .expect("register controller");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+        let invalid_cases = [
+            ("workspace.move", json!({})),
+            ("workspace.move", json!({"source_directory": "/ws03/a"})),
+            ("workspace.move", json!({"source_directory": 7, "destination_directory": "/b"})),
+            ("workspace.move", json!({"source_directory": "/a", "destination_directory": null})),
+            ("workspace.move", json!({"source_directory": "/a", "destination_directory": "/b", "extra": 1})),
+            ("session.move", json!({"session_id": "s-1"})),
+            ("session.move", json!({"destination_directory": "/b"})),
+            ("session.move", json!({"session_id": 7, "destination_directory": "/b"})),
+            ("session.move", json!({"session_id": "s-1", "destination_directory": 9})),
+            ("session.move", json!({"session_id": "s-1", "destination_directory": "/b", "from": "/a"})),
+        ];
+        for (method, params) in invalid_cases {
+            let id = client.send_request(method, params).await;
+            let (response, notifications) = client.read_until_response(id).await;
+            assert_fixed_error(&response, -32602, "Invalid params");
+            assert!(notifications.is_empty());
+        }
+        let array_params_id = client.send_request("workspace.move", json!([])).await;
+        let (array_resp, array_notes) = client.read_until_response(array_params_id).await;
+        assert_fixed_error(&array_resp, -32600, "Invalid Request");
+        assert!(array_notes.is_empty());
+        // parse_request normalizes null params to `{}`, which then fails strict move fields (-32602).
+        for (method, null_params) in [
+            ("workspace.move", json!(null)),
+            ("session.move", json!(null)),
+        ] {
+            let id = client.send_request(method, null_params).await;
+            let (response, notifications) = client.read_until_response(id).await;
+            assert_fixed_error(&response, -32602, "Invalid params");
+            assert!(notifications.is_empty());
+        }
+        assert!(lock_or_recover(&moves.ws_calls).is_empty());
+        assert!(lock_or_recover(&moves.session_calls).is_empty());
+
+        // Verbatim nonexistent source and canonical destination strings go straight to the owner.
+        let from_ws = "/ws03/already-gone-source";
+        let to_ws = "/ws03/committed-workspace-target";
+        moves.push_ws(Ok((
+            ws03_entry(
+                "33333333-3333-4333-8333-333333333333",
+                to_ws,
+                "/private/move-roots/ws",
+            ),
+            false,
+            false,
+        )));
+        let id = client
+            .send_request(
+                "workspace.move",
+                json!({"source_directory": from_ws, "destination_directory": to_ws}),
+            )
+            .await;
+        let (response, _) = client.read_until_response(id).await;
+        let ws_op = assert_operation_envelope(&response).to_string();
+        assert_eq!(
+            response["result"]["outcome"],
+            json!({
+                "value": {
+                    "workspace_id": "33333333-3333-4333-8333-333333333333",
+                    "directory": to_ws
+                },
+                "durability_warning": false
+            })
+        );
+        assert!(!response.to_string().contains("/private/move-roots"));
+        {
+            let calls = lock_or_recover(&moves.ws_calls);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, ws_op);
+            assert_eq!(calls[0].1, PathBuf::from(from_ws));
+            assert_eq!(calls[0].2, PathBuf::from(to_ws));
+        }
+
+        // Committed workspace move with a durability warning stays a successful MoveOutcome.
+        moves.push_ws(Ok((
+            ws03_entry(
+                "33333333-3333-4333-8333-333333333333",
+                "/ws03/warned-workspace-target",
+                "/private/move-roots/ws",
+            ),
+            true,
+            false,
+        )));
+        let id = client
+            .send_request(
+                "workspace.move",
+                json!({
+                    "source_directory": to_ws,
+                    "destination_directory": "/ws03/warned-workspace-target"
+                }),
+            )
+            .await;
+        let (warned_ws, _) = client.read_until_response(id).await;
+        assert_operation_envelope(&warned_ws);
+        assert_eq!(warned_ws["result"]["outcome"]["durability_warning"], json!(true));
+        assert_eq!(
+            warned_ws["result"]["outcome"]["value"],
+            json!({
+                "workspace_id": "33333333-3333-4333-8333-333333333333",
+                "directory": "/ws03/warned-workspace-target"
+            })
+        );
+
+        let exact_session = "session-0123456789abcdef-exact-not-abbreviated";
+        let mut moved_meta = session_meta(exact_session);
+        moved_meta.directory = Some(PathBuf::from("/ws03/session-dest"));
+        moves.push_session(Ok((
+            moved_meta.clone(),
+            true,
+            false,
+            PathBuf::from("/ws03/session-src"),
+        )));
+        let id = client
+            .send_request(
+                "session.move",
+                json!({"session_id": exact_session, "destination_directory": "/ws03/session-dest"}),
+            )
+            .await;
+        let (session_resp, _) = client.read_until_response(id).await;
+        assert_operation_envelope(&session_resp);
+        assert_eq!(session_resp["result"]["outcome"]["durability_warning"], json!(true));
+        assert_eq!(
+            session_resp["result"]["outcome"]["value"],
+            serde_json::to_value(&moved_meta).expect("serialize moved meta")
+        );
+        assert_eq!(
+            lock_or_recover(&moves.session_calls)[0].2,
+            PathBuf::from("/ws03/session-dest")
+        );
+
+        // No-op reports durability_warning=false with the current committed value.
+        moves.push_session(Ok((
+            moved_meta.clone(),
+            false,
+            false,
+            PathBuf::from("/ws03/session-dest"),
+        )));
+        let id = client
+            .send_request(
+                "session.move",
+                json!({"session_id": exact_session, "destination_directory": "/ws03/session-dest"}),
+            )
+            .await;
+        let (noop, _) = client.read_until_response(id).await;
+        assert_operation_envelope(&noop);
+        assert_eq!(noop["result"]["outcome"]["durability_warning"], json!(false));
+
+        // Live/leased/missing-binding/conflict/invalid-path/cancel outcomes come only from owner Err.
+        let labels = [
+            "live session present",
+            "session leased",
+            "missing workspace binding",
+            "target conflict",
+            "invalid destination path",
+            "cancelled before commit",
+        ];
+        let mut all_op_ids = BTreeSet::new();
+        for label in labels {
+            moves.push_ws(Err(ws03_error(label)));
+            let id = client
+                .send_request(
+                    "workspace.move",
+                    json!({"source_directory": from_ws, "destination_directory": to_ws}),
+                )
+                .await;
+            let (failed, notes) = client.read_until_response(id).await;
+            let failed_op = assert_correlated_operation_failure(&failed).to_string();
+            assert!(all_op_ids.insert(failed_op.clone()), "fresh operation id per RPC");
+            assert!(notes.is_empty());
+            assert!(!failed.to_string().contains(label));
+
+            moves.push_session(Err(ws03_error(label)));
+            let id = client
+                .send_request(
+                    "session.move",
+                    json!({"session_id": exact_session, "destination_directory": to_ws}),
+                )
+                .await;
+            let (failed, _) = client.read_until_response(id).await;
+            let failed_session_op = assert_correlated_operation_failure(&failed).to_string();
+            assert!(all_op_ids.insert(failed_session_op), "fresh operation id per RPC");
+        }
+        assert_eq!(lock_or_recover(&moves.ws_calls).len(), 2 + labels.len());
+        assert_eq!(
+            lock_or_recover(&moves.session_calls).len(),
+            2 + labels.len()
+        );
+        assert!(controller.closed_sessions().is_empty(), "daemon never closes live sessions");
+        assert_eq!(storage.non_list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 0);
+
+        scope.request_shutdown();
+        finish_run(serve_task).await.expect("daemon shutdown");
+    }
+
+    // Spec: DMN-ACC-28(b). Missing WorkspaceMoves rejects pre-admission with no data/op-id and no store fallback.
+    #[tokio::test]
+    async fn ws03_move_rpcs_missing_moves_service_no_fallback() {
+        let scope = Scope::new_root(document(&creator_config()));
+        let storage = Arc::new(MockMoveStorage {
+            entries: Vec::new(),
+            fail_list: AtomicBool::new(false),
+            list_calls: AtomicU64::new(0),
+            non_list_calls: AtomicU64::new(0),
+        });
+        scope
+            .register_service::<dyn WorkspaceStorage>(storage.clone())
+            .expect("register workspace storage");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+        for (method, params) in [
+            ("workspace.move", json!({"source_directory": "/a", "destination_directory": "/b"})),
+            ("session.move", json!({"session_id": "s-exact", "destination_directory": "/b"})),
+        ] {
+            let id = client.send_request(method, params).await;
+            let (response, notifications) = client.read_until_response(id).await;
+            assert_fixed_error(&response, -32000, "Operation failed");
+            assert!(notifications.is_empty());
+        }
+        let bad_params = client
+            .send_request("workspace.move", json!({"source_directory": "/a"}))
+            .await;
+        let (bad, _) = client.read_until_response(bad_params).await;
+        assert_fixed_error(&bad, -32602, "Invalid params");
+        assert_eq!(storage.non_list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 0);
+
+        scope.request_shutdown();
+        finish_run(serve_task).await.expect("daemon shutdown");
+    }
+
+    // Spec: DMN-ACC-28(c).
+    #[tokio::test]
+    async fn ws03_move_events_global_only_selectors_cutoff_dedup_and_unsubscribe() {
+        let scope = Scope::new_root(document(&creator_config()));
+        let controller = Arc::new(MockController::new(&scope));
+        scope
+            .register_service::<dyn SessionController>(controller)
+            .expect("register controller");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let (mut sub, sub_task) = injected_stdio_client(&extension, &scope).await;
+        let (mut session_sub, session_sub_task) = injected_stdio_client(&extension, &scope).await;
+        let (live_id, _, _) = sub.create_session_with_response("move-events-live").await;
+
+        // Before subscription: events exist before F and must never be replayed.
+        publish_root_workspace_moved(&scope, "pre-ws", "pre").await;
+        publish_root_session_moved(&scope, "pre-sess", "pre").await;
+        extension
+            .quiesce(&scope, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain pre-subscription events");
+
+        let (subscription, replayed) = sub
+            .subscribe_global_events(&["workspace.moved", "session.moved"])
+            .await;
+        assert!(subscription.get("error").is_none(), "{subscription}");
+        assert_eq!(subscription["result"]["scope"], json!({"global": true}));
+        assert!(replayed.is_empty(), "global move subscriptions have no history replay");
+
+        let invalid_selectors = [
+            json!({"session_id": live_id, "events": ["workspace.moved"]}),
+            json!({"session_id": live_id, "events": ["session.moved"]}),
+            json!({"workspace_session_id": live_id, "events": ["workspace.moved"]}),
+            json!({"workspace_session_id": live_id, "events": ["session.moved"]}),
+            json!({"global": false, "events": ["workspace.moved"]}),
+            json!({"global": true, "session_id": live_id, "events": ["workspace.moved"]}),
+            json!({"global": true, "events": ["workspace.moved", "workspace.moved"]}),
+            json!({"global": true, "events": ["session.moved", "session.moved"]}),
+            json!({"global": true, "events": ["workspace.moved"], "cwd": "/tmp"}),
+            json!({"global": true, "events": []}),
+            json!({"global": true, "events": ["Workspace.Moved"]}),
+        ];
+        for params in invalid_selectors {
+            let id = sub.send_request("events.subscribe", params).await;
+            let (response, _) = sub.read_until_response(id).await;
+            assert_fixed_error(&response, -32602, "Invalid params");
+        }
+
+        // A session-scoped subscription to other events is not a route for move facts.
+        let (session_sel, _) = session_sub
+            .subscribe_session_events(&live_id, &["session.metadata_updated", "activity.completed"])
+            .await;
+        assert!(session_sel.get("error").is_none(), "{session_sel}");
+
+        let ws_expected = json!({
+            "operation_id": "post-ws",
+            "source_directory": "/ws03/post/src",
+            "destination_directory": "/ws03/post/dst",
+            "workspace_id": "11111111-1111-4111-8111-111111111111"
+        });
+        let sess_expected = json!({
+            "operation_id": "post-sess",
+            "source_directory": "/ws03/post/src",
+            "destination_directory": "/ws03/post/dst",
+            "session_id": "sess-post"
+        });
+        publish_root_workspace_moved(&scope, "post-ws", "post").await;
+        publish_root_session_moved(&scope, "post-sess", "post").await;
+        extension
+            .quiesce(&scope, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain root move events");
+
+        let first = sub.read_next_frame().await;
+        let second = sub.read_next_frame().await;
+        for frame in [&first, &second] {
+            assert_notification_header(frame, frame["method"].as_str().expect("method"));
+            assert_eq!(frame["params"].as_object().expect("params object").len(), 4);
+            assert!(frame["params"].get("durability_warning").is_none());
+        }
+        assert!(
+            (first["method"] == "workspace.moved" && first["params"] == ws_expected
+                && second["method"] == "session.moved" && second["params"] == sess_expected)
+                || (first["method"] == "session.moved" && first["params"] == sess_expected
+                    && second["method"] == "workspace.moved" && second["params"] == ws_expected),
+            "unexpected move frames: {first:?}, {second:?}"
+        );
+
+        // Idempotent repeat subscribe preserves cutoff and adds no duplicates.
+        let (_, repeat_notes) = sub
+            .subscribe_global_events(&["workspace.moved", "session.moved"])
+            .await;
+        assert!(repeat_notes.is_empty());
+        let after_repeat = drain_into(&extension, &scope, &mut sub, Vec::new()).await;
+        assert!(move_frames(after_repeat).is_empty(), "no duplicate per envelope");
+
+        // Child-scope publications are not root-scoped move facts.
+        let child_scope = scope.fork();
+        child_scope
+            .event_bus()
+            .publish(
+                &topics::WORKSPACE_MOVED,
+                &child_scope,
+                "ws03_test",
+                None,
+                WorkspaceMovedEvent {
+                    operation_id: ws03_operation_id("child-ws"),
+                    source_directory: PathBuf::from("/ws03/child/src"),
+                    destination_directory: PathBuf::from("/ws03/child/dst"),
+                    workspace_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                },
+            )
+            .await
+            .expect("publish child workspace.moved");
+        let child_notes = drain_into(&extension, &scope, &mut sub, Vec::new()).await;
+        assert!(move_frames(child_notes).is_empty(), "child-scoped event must not forward");
+        let session_notes = drain_into(&extension, &scope, &mut session_sub, Vec::new()).await;
+        assert!(move_frames(session_notes).is_empty(), "session route must not receive move facts");
+
+        // Selective unsubscribe removes workspace.moved only.
+        let unsub_id = sub
+            .send_request(
+                "events.unsubscribe",
+                json!({"global": true, "events": ["workspace.moved"]}),
+            )
+            .await;
+        let (unsub, _) = sub.read_until_response(unsub_id).await;
+        assert!(unsub.get("error").is_none(), "{unsub}");
+        assert_eq!(unsub["result"]["scope"], json!({"global": true}));
+        publish_root_workspace_moved(&scope, "unsub-ws", "unsub").await;
+        publish_root_session_moved(&scope, "unsub-sess", "unsub").await;
+        extension
+            .quiesce(&scope, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain post-unsubscribe events");
+        let remaining = sub.read_next_frame().await;
+        assert_eq!(remaining["method"], json!("session.moved"));
+        assert_eq!(remaining["params"]["operation_id"], json!("unsub-sess"));
+        let trailing = drain_into(&extension, &scope, &mut sub, Vec::new()).await;
+        assert!(move_frames(trailing).is_empty(), "unsubscribed name must not arrive");
+
+        // Full unsubscribe opts out of both move names.
+        let unsub_all = sub
+            .send_request(
+                "events.unsubscribe",
+                json!({"global": true, "events": ["session.moved"]}),
+            )
+            .await;
+        let (unsub_all_resp, _) = sub.read_until_response(unsub_all).await;
+        assert!(unsub_all_resp.get("error").is_none(), "{unsub_all_resp}");
+        publish_root_workspace_moved(&scope, "off-ws", "off").await;
+        publish_root_session_moved(&scope, "off-sess", "off").await;
+        let after_off = drain_into(&extension, &scope, &mut sub, Vec::new()).await;
+        assert!(move_frames(after_off).is_empty(), "full opt-out receives no move events");
+
+        scope.request_shutdown();
+        finish_run(sub_task).await.expect("sub shutdown");
+        finish_run(session_sub_task).await.expect("session sub shutdown");
+    }
+
+    // Spec: DMN-ACC-28(b)(c). RPCs neither enroll nor synthesize events; only owner bus publications forward.
+    #[tokio::test]
+    async fn ws03_move_rpc_results_never_enroll_or_fabricate_events() {
+        let scope = Scope::new_root(document(&creator_config()));
+        let moves = Arc::new(MockWorkspaceMoves::new(&scope));
+        scope
+            .register_service::<dyn WorkspaceMoves>(moves.clone())
+            .expect("register moves");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let (mut caller, caller_task) = injected_stdio_client(&extension, &scope).await;
+        let (mut global, global_task) = injected_stdio_client(&extension, &scope).await;
+        let (mut opted_out, opted_out_task) = injected_stdio_client(&extension, &scope).await;
+
+        let (gsub, _) = global
+            .subscribe_global_events(&["workspace.moved", "session.moved"])
+            .await;
+        assert!(gsub.get("error").is_none(), "{gsub}");
+        let (osub, _) = opted_out
+            .subscribe_global_events(&["workspace.moved", "session.moved"])
+            .await;
+        assert!(osub.get("error").is_none(), "{osub}");
+        let out_id = opted_out
+            .send_request(
+                "events.unsubscribe",
+                json!({"global": true, "events": ["workspace.moved", "session.moved"]}),
+            )
+            .await;
+        let (unsub, _) = opted_out.read_until_response(out_id).await;
+        assert!(unsub.get("error").is_none(), "{unsub}");
+
+        // 1. Workspace move commits with warning=true and owner publishes once on root bus.
+        moves.push_ws(Ok((
+            ws03_entry(
+                "44444444-4444-4444-8444-444444444444",
+                "/ws03/new-ws-dir",
+                "/private/root/ws",
+            ),
+            true,
+            true,
+        )));
+        let id = caller
+            .send_request(
+                "workspace.move",
+                json!({"source_directory": "/ws03/old-ws-dir", "destination_directory": "/ws03/new-ws-dir"}),
+            )
+            .await;
+        let (ws_res, ws_notes) = caller.read_until_response(id).await;
+        let ws_op = assert_operation_envelope(&ws_res).to_string();
+        assert_eq!(ws_res["result"]["outcome"]["durability_warning"], json!(true));
+        let caller_after = drain_into(&extension, &scope, &mut caller, ws_notes).await;
+        assert!(move_frames(caller_after).is_empty(), "RPC caller is never auto-enrolled");
+
+        let global_ws = drain_into(&extension, &scope, &mut global, Vec::new()).await;
+        let global_ws = move_frames(global_ws);
+        assert_eq!(global_ws.len(), 1, "exactly one workspace.moved: {global_ws:?}");
+        assert_eq!(global_ws[0]["method"], json!("workspace.moved"));
+        assert_eq!(
+            global_ws[0]["params"],
+            json!({
+                "operation_id": ws_op,
+                "source_directory": "/ws03/old-ws-dir",
+                "destination_directory": "/ws03/new-ws-dir",
+                "workspace_id": "44444444-4444-4444-8444-444444444444"
+            }),
+            "warning-bearing commit emits unchanged payload without durability_warning"
+        );
+        assert!(move_frames(drain_into(&extension, &scope, &mut opted_out, Vec::new()).await).is_empty());
+
+        // 2. Cross-workspace session move commits with warning=true: one session.moved, zero workspace.moved.
+        let mut meta = session_meta("cross-ws-session");
+        meta.directory = Some(PathBuf::from("/ws03/new-session-dir"));
+        moves.push_session(Ok((
+            meta,
+            true,
+            true,
+            PathBuf::from("/ws03/src-session-dir"),
+        )));
+        let id = caller
+            .send_request(
+                "session.move",
+                json!({"session_id": "cross-ws-session", "destination_directory": "/ws03/new-session-dir"}),
+            )
+            .await;
+        let (sess_res, sess_notes) = caller.read_until_response(id).await;
+        let sess_op = assert_operation_envelope(&sess_res).to_string();
+        assert_eq!(sess_res["result"]["outcome"]["durability_warning"], json!(true));
+        assert!(move_frames(drain_into(&extension, &scope, &mut caller, sess_notes).await).is_empty());
+
+        let global_sess = move_frames(drain_into(&extension, &scope, &mut global, Vec::new()).await);
+        assert_eq!(global_sess.len(), 1, "exactly one session.moved: {global_sess:?}");
+        assert_eq!(global_sess[0]["method"], json!("session.moved"));
+        assert_eq!(
+            global_sess[0]["params"],
+            json!({
+                "operation_id": sess_op,
+                "source_directory": "/ws03/src-session-dir",
+                "destination_directory": "/ws03/new-session-dir",
+                "session_id": "cross-ws-session"
+            })
+        );
+
+        // 3. No-op (warning=false, no owner publish), non-publishing result, and owner failure emit nothing.
+        moves.push_ws(Ok((
+            ws03_entry(
+                "44444444-4444-4444-8444-444444444444",
+                "/ws03/new-ws-dir",
+                "/private/root/ws",
+            ),
+            false,
+            false,
+        )));
+        let id = caller
+            .send_request(
+                "workspace.move",
+                json!({"source_directory": "/ws03/new-ws-dir", "destination_directory": "/ws03/new-ws-dir"}),
+            )
+            .await;
+        let (noop_res, _) = caller.read_until_response(id).await;
+        assert_eq!(noop_res["result"]["outcome"]["durability_warning"], json!(false));
+
+        // Committed-shaped result whose owner did NOT publish must not be synthesized by daemon.
+        moves.push_ws(Ok((
+            ws03_entry(
+                "55555555-5555-4555-8555-555555555555",
+                "/ws03/unpublished-dir",
+                "/private/root/ws",
+            ),
+            false,
+            false,
+        )));
+        let id = caller
+            .send_request(
+                "workspace.move",
+                json!({"source_directory": "/ws03/old2", "destination_directory": "/ws03/unpublished-dir"}),
+            )
+            .await;
+        let (unpublished_res, _) = caller.read_until_response(id).await;
+        assert_operation_envelope(&unpublished_res);
+
+        moves.push_session(Err(ws03_error("rejected conflict")));
+        let id = caller
+            .send_request(
+                "session.move",
+                json!({"session_id": "cross-ws-session", "destination_directory": "/ws03/x"}),
+            )
+            .await;
+        let (err_res, _) = caller.read_until_response(id).await;
+        assert_correlated_operation_failure(&err_res);
+
+        assert!(move_frames(drain_into(&extension, &scope, &mut global, Vec::new()).await).is_empty());
+        assert!(move_frames(drain_into(&extension, &scope, &mut opted_out, Vec::new()).await).is_empty());
+
+        scope.request_shutdown();
+        finish_run(caller_task).await.expect("caller shutdown");
+        finish_run(global_task).await.expect("global shutdown");
+        finish_run(opted_out_task).await.expect("opted out shutdown");
+    }
+
+    // Spec: DMN-ACC-28(c). A non-daemon caller (e.g. CLI) invoking root owner publishes once to root bus.
+    #[tokio::test]
+    async fn ws03_cli_originated_owner_event_reaches_only_global_subscribers() {
+        let scope = Scope::new_root(document(&creator_config()));
+        let moves = Arc::new(MockWorkspaceMoves::new(&scope));
+        scope
+            .register_service::<dyn WorkspaceMoves>(moves.clone())
+            .expect("register moves");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        initialize_daemon(&extension, &scope).await;
+        let (mut sub, sub_task) = injected_stdio_client(&extension, &scope).await;
+        let (mut bystander, bystander_task) = injected_stdio_client(&extension, &scope).await;
+        let (sub_res, _) = sub
+            .subscribe_global_events(&["workspace.moved", "session.moved"])
+            .await;
+        assert!(sub_res.get("error").is_none(), "{sub_res}");
+
+        moves.push_ws(Ok((
+            ws03_entry(
+                "66666666-6666-4666-8666-666666666666",
+                "/cli/dest-ws",
+                "/private/cli-root/ws",
+            ),
+            true,
+            true,
+        )));
+        let owner = scope.service::<dyn WorkspaceMoves>().expect("root moves service");
+        let cli_ws_result = owner
+            .move_workspace(
+                OperationContext::new(ws03_operation_id("cli-plain-move-ws"))
+                    .with_source(rcode_protocol::OperationSource::cli(false)),
+                Path::new("/cli/src-ws"),
+                Path::new("/cli/dest-ws"),
+            )
+            .await
+            .expect("cli workspace move owner success");
+        assert_eq!(cli_ws_result.operation_id.as_str(), "cli-plain-move-ws");
+
+        let ws_notes = move_frames(drain_into(&extension, &scope, &mut sub, Vec::new()).await);
+        assert_eq!(ws_notes.len(), 1);
+        assert_eq!(ws_notes[0]["method"], json!("workspace.moved"));
+        assert_eq!(
+            ws_notes[0]["params"],
+            json!({
+                "operation_id": "cli-plain-move-ws",
+                "source_directory": "/cli/src-ws",
+                "destination_directory": "/cli/dest-ws",
+                "workspace_id": "66666666-6666-4666-8666-666666666666"
+            })
+        );
+        assert!(move_frames(drain_into(&extension, &scope, &mut bystander, Vec::new()).await).is_empty());
+
+        moves.push_session(Ok((
+            session_meta("cli-moved-sess"),
+            false,
+            true,
+            PathBuf::from("/cli/src-ws"),
+        )));
+        let cli_sess_result = owner
+            .move_session(
+                OperationContext::new(ws03_operation_id("cli-plain-move-sess"))
+                    .with_source(rcode_protocol::OperationSource::cli(false)),
+                &SessionId::new("cli-moved-sess".to_string()),
+                Path::new("/cli/dest-sess"),
+            )
+            .await
+            .expect("cli session move owner success");
+        assert_eq!(cli_sess_result.operation_id.as_str(), "cli-plain-move-sess");
+        let sess_notes = move_frames(drain_into(&extension, &scope, &mut sub, Vec::new()).await);
+        assert_eq!(sess_notes.len(), 1);
+        assert_eq!(sess_notes[0]["method"], json!("session.moved"));
+        assert_eq!(
+            sess_notes[0]["params"],
+            json!({
+                "operation_id": "cli-plain-move-sess",
+                "source_directory": "/cli/src-ws",
+                "destination_directory": "/cli/dest-sess",
+                "session_id": "cli-moved-sess"
+            })
+        );
+
+        scope.request_shutdown();
+        finish_run(sub_task).await.expect("sub shutdown");
+        finish_run(bystander_task).await.expect("bystander shutdown");
+    }
+}
+

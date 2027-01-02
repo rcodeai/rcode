@@ -325,6 +325,7 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     });
     let mut specs = vec![
         session_command_spec(),
+        workspace_command_spec(),
         subagent_command_spec(),
         tools_command_spec(),
         attach,
@@ -463,7 +464,25 @@ fn session_command_spec() -> CommandSpec {
                 confirmation_argument(),
             ],
             vec![session_action("rm", "delete a session with confirmation")],
+            vec![
+                session_action("mv", "move a session to another directory"),
+                session_id_argument(),
+                argument("to", CommandArgKind::Token, CommandArgCardinality::Required),
+            ],
         ],
+    )
+}
+
+fn workspace_command_spec() -> CommandSpec {
+    command_spec(
+        "/workspace",
+        &[],
+        "manage workspaces",
+        vec![vec![
+            session_action("mv", "move a workspace to another directory"),
+            argument("from", CommandArgKind::Token, CommandArgCardinality::Required),
+            argument("to", CommandArgKind::Token, CommandArgCardinality::Required),
+        ]],
     )
 }
 
@@ -839,6 +858,10 @@ mod tests {
         assert!(fallback.contains(&format!("{new_usage} — create a new session")));
         assert!(fallback.contains(
             "  /session — switch, list, or delete sessions\n    /session sw <session_id>\n    /session ls\n"
+        ));
+        assert!(fallback.contains("/session mv <session_id> <to>"));
+        assert!(fallback.contains(
+            "  /workspace mv <from> <to> — manage workspaces"
         ));
         assert!(fallback.contains("/retry — retry the focused session's latest interrupted request"));
         assert!(fallback.contains("/model"));
@@ -1291,7 +1314,7 @@ mod tests {
             .flat_map(|alternative| &alternative.arguments)
             .filter(|argument| argument.name == "session_id")
             .collect::<Vec<_>>();
-        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.len(), 3);
         assert!(ids.iter().all(|argument| {
             argument.candidate_source == Some(CommandCandidateSource::Sessions)
         }));
@@ -1493,6 +1516,11 @@ mod tests {
                     "rm".to_string(),
                     "delete a session with confirmation".to_string(),
                 ),
+                (
+                    "mv <session_id> <to>".to_string(),
+                    "mv".to_string(),
+                    "move a session to another directory".to_string(),
+                ),
             ],
         );
         assert_eq!(
@@ -1533,6 +1561,125 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn ws03_move_descriptors_are_local_strict_and_parse_quoted_paths() {
+        for tui in [false, true] {
+            let registry = CommandRegistry::new();
+            let view = command_view(Some(&registry), tui);
+            assert!(view.is_local_spelling("/workspace"));
+            assert!(view.is_local_spelling("/session"));
+            assert!(!view.is_registered_spelling("/workspace"));
+            assert!(!registry.specs().iter().any(|spec| {
+                spec.name == "/workspace" || spec.name == "/session"
+            }));
+            let specs = view.specs();
+            assert!(specs.iter().any(|spec| spec.name == "/workspace"));
+
+            let ws = invocation(
+                parse(
+                    "/workspace mv \"../old dir\" \"/tmp/new dir\"",
+                    specs,
+                )
+                .unwrap(),
+            );
+            assert_eq!(ws.command_name, "/workspace");
+            assert_eq!(
+                ws.arguments
+                    .iter()
+                    .map(|arg| (arg.name.as_str(), arg.value.as_str()))
+                    .collect::<Vec<_>>(),
+                [("action", "mv"), ("from", "../old dir"), ("to", "/tmp/new dir")]
+            );
+
+            let session = invocation(
+                parse(
+                    "/session mv session-2 \"relative/new dir\"",
+                    specs,
+                )
+                .unwrap(),
+            );
+            assert_eq!(session.command_name, "/session");
+            assert_eq!(
+                session
+                    .arguments
+                    .iter()
+                    .map(|arg| (arg.name.as_str(), arg.value.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("action", "mv"),
+                    ("session_id", "session-2"),
+                    ("to", "relative/new dir"),
+                ]
+            );
+
+            for invalid in [
+                "/workspace",
+                "/workspace mv",
+                "/workspace mv from",
+                "/workspace ls a b",
+                "/workspace mv a b extra",
+                "/workspace mv \"unclosed b",
+                "/session mv",
+                "/session mv session-2",
+                "/session mv session-2 dest extra",
+                "/session mv \"unclosed dest",
+            ] {
+                assert!(parse(invalid, specs).is_err(), "{invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn ws03_move_completion_offers_sessions_and_syntax_without_path_candidates() {
+        let specs = local_command_specs(false);
+        let context = rcode_protocol::CommandCompletionContext {
+            sessions: vec![rcode_protocol::CompletionSession {
+                id: rcode_protocol::SessionId("session-2".to_string()),
+                title: None,
+                directory: None,
+                focused: false,
+                busy: false,
+            }],
+            ..Default::default()
+        };
+        let session_slot = rcode_protocol::complete_input(
+            "/session mv ",
+            "/session mv ".len(),
+            &specs,
+            &context,
+        )
+        .expect("session slot completes");
+        assert!(session_slot
+            .candidates
+            .iter()
+            .any(|candidate| candidate.insert_text == "session-2"));
+
+        for input in ["/workspace mv ", "/workspace mv src ", "/session mv session-2 "] {
+            let count = rcode_protocol::complete_input(
+                input,
+                input.len(),
+                &specs,
+                &context,
+            )
+            .map(|completion| completion.candidates.len())
+            .unwrap_or(0);
+            assert_eq!(
+                count, 0,
+                "path slots must offer zero filesystem candidates for {input}"
+            );
+        }
+
+        let ws_actions = rcode_protocol::complete_input(
+            "/workspace ",
+            "/workspace ".len(),
+            &specs,
+            &context,
+        )
+        .expect("workspace action completes");
+        assert_eq!(ws_actions.candidates.len(), 1);
+        assert_eq!(ws_actions.candidates[0].insert_text, "mv");
     }
 
 }

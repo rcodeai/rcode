@@ -278,7 +278,11 @@ pub(crate) async fn list_stored(scope: &Scope) -> CoreResult<Value> {
         .collect();
     let result = sessions
         .iter()
-        .map(|session| session_projection(session, known_ids.iter().copied()))
+        .map(|session| {
+            let mut row = session_projection(session, known_ids.iter().copied());
+            row["directory"] = json!(session.directory);
+            row
+        })
         .collect::<Vec<_>>();
     Ok(Value::Array(result))
 }

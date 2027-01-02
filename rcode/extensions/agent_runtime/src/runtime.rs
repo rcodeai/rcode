@@ -1601,6 +1601,7 @@ pub(crate) struct RuntimeCore {
     /// Per-session gates serialize attachment, creation, and close/delete operations.
     attach_gates: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
     deleting_sessions: Mutex<HashSet<SessionId>>,
+    pub(crate) move_admission: Arc<crate::workspace_moves::MoveAdmissionRegistry>,
     deletion_wakeup: watch::Sender<u64>,
     /// Graceful ingress/admission fence (`AGT-API-08`).
     pub(crate) admission: Arc<RuntimeAdmission>,
@@ -1663,6 +1664,7 @@ impl RuntimeCore {
             creation: tokio::sync::Mutex::new(()),
             attach_gates: Mutex::new(HashMap::new()),
             deleting_sessions: Mutex::new(HashSet::new()),
+            move_admission: Arc::new(crate::workspace_moves::MoveAdmissionRegistry::default()),
             deletion_wakeup,
             admission: RuntimeAdmission::new(),
             shutdown_admission: RuntimeAdmission::new(),
@@ -1871,6 +1873,10 @@ impl RuntimeCore {
         scope.register_service::<dyn rcode_protocol::RoutePreferenceRuntime>(routes)?;
         let spawner: Arc<dyn SubagentSpawner> = service;
         scope.register_service::<dyn SubagentSpawner>(spawner)?;
+        let moves: Arc<dyn rcode_protocol::WorkspaceMoves> = Arc::new(
+            crate::workspace_moves::WorkspaceMoveBinding::new(&runtime),
+        );
+        scope.register_service::<dyn rcode_protocol::WorkspaceMoves>(moves)?;
         let wake_runtime = Arc::downgrade(&runtime);
         scope.config_store().register_observer(
             "agent_runtime.child_wakes",
@@ -2454,7 +2460,7 @@ impl RuntimeCore {
         inspection_lease.finish(outcome).await
     }
 
-    async fn finish_operation<T: Send>(
+    pub(crate) async fn finish_operation<T: Send>(
         &self,
         operation: OperationContext,
         kind: &'static str,
@@ -3088,6 +3094,11 @@ impl RuntimeCore {
     ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
         let operation_id = operation.operation_id().clone();
         let _admission = self.admit_lifecycle()?;
+        let live_dir = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .and_then(|handle| handle.meta().directory);
+        let _move_lifecycle =
+            self.begin_lifecycle_move_reservation(session_id, live_dir)?;
         let mut owner_scope = lock_or_recover(&self.sessions)
             .get(session_id)
             .map(|handle| handle.scope.clone())
@@ -3218,6 +3229,11 @@ impl RuntimeCore {
     ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
         let operation_id = operation.operation_id().clone();
         let _admission = self.admit_lifecycle()?;
+        let live_dir = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .and_then(|handle| handle.meta().directory);
+        let _move_lifecycle =
+            self.begin_lifecycle_move_reservation(session_id, live_dir)?;
         let mut owner_scope = lock_or_recover(&self.sessions)
             .get(session_id)
             .map(|handle| handle.scope.clone())
@@ -3914,6 +3930,8 @@ impl RuntimeCore {
             }
         }
         let directory = canonical_session_directory(directory)?;
+        let _move_lifecycle =
+            self.begin_lifecycle_move_reservation(&session_id, Some(directory.clone()))?;
         let workspace_lease = self.acquire_workspace_lease(Some(&directory)).await;
         let capture_snapshot =
             Self::workspace_capture_snapshot(workspace_lease.as_ref(), &snapshot);
@@ -4114,14 +4132,23 @@ impl RuntimeCore {
         session_id: &SessionId,
     ) -> CoreResult<(Arc<SessionHandle>, bool)> {
         let _gate = self.lock_available_session(session_id).await?;
-        if let Some(handle) = lock_or_recover(&self.sessions).get(session_id).cloned() {
+        let existing_live = lock_or_recover(&self.sessions).get(session_id).cloned();
+        if let Some(handle) = existing_live {
+            let directory = handle.meta().directory;
+            if !self.session_move_clear(session_id, directory.as_deref()) {
+                return Err(crate::workspace_moves::move_admission_error(
+                    "session workspace has a pending move",
+                ));
+            }
             return Ok((handle, false));
         }
+        let mut move_lifecycle = self.begin_lifecycle_move_reservation(session_id, None)?;
 
         let snapshot = self.root.config();
         let config = self.read_config_snapshot(&snapshot)?;
         let store = self.resolve_store();
         let mut meta = store.load_session(session_id).await?;
+        move_lifecycle.narrow(meta.directory.clone())?;
         // Acquire after load_session yields the persisted canonical directory and before any
         // missing-settings/model initialization (`AGT-API-03`, `CQC-API-05`).
         let workspace_lease = self.acquire_workspace_lease(meta.directory.as_deref()).await;
@@ -4330,6 +4357,18 @@ impl RuntimeCore {
             }
         };
 
+        if !self.move_turn_admitted(&session) {
+            let scope = session.scope.clone();
+            self.fail_turn_job(
+                &scope,
+                job,
+                crate::workspace_moves::move_admission_error(
+                    "session is no longer the live incarnation or has a pending move",
+                ),
+            )
+            .await;
+            return;
+        }
         if let Err(job) = self.enqueue_turn(&session, job).await {
             self.fail_turn_job(
                 &session.scope,
@@ -5989,7 +6028,7 @@ impl std::error::Error for SessionDirectoryError {
     }
 }
 
-fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf> {
+pub(crate) fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf> {
     let path = match directory {
         Some(path) if path.is_absolute() => path,
         Some(path) => std::env::current_dir()?.join(path),
@@ -7363,7 +7402,7 @@ mod quota_tests {
 }
 
 #[cfg(test)]
-fn activated_test_runtime(root: Scope) -> Arc<RuntimeCore> {
+pub(crate) fn activated_test_runtime(root: Scope) -> Arc<RuntimeCore> {
     let bindings =
         crate::config_bindings::register(&root).expect("register runtime test config bindings");
     let runtime = RuntimeCore::new_with_bindings(root.clone(), bindings);

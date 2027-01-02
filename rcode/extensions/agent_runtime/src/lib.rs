@@ -26,6 +26,9 @@ mod tool_presentation;
 mod turn;
 mod util;
 mod volatile;
+mod workspace_moves;
+#[cfg(test)]
+mod workspace_move_tests;
 mod workspace_scopes;
 
 pub use config::{

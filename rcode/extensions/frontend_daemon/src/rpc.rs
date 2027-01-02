@@ -34,7 +34,8 @@ use rcode_protocol::{
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, is_root_tool_presentation, ToolPresentation, TurnCompletedEvent, TurnId,
     SystemInjectionCommittedEvent, TurnInjectionUpdatedEvent, TurnStartedEvent,
-    UserInjectionCommittedEvent,
+    UserInjectionCommittedEvent, WorkspaceMoves, WorkspaceStorage, WorkspaceMovedEvent,
+    SessionMovedEvent,
 };
 use rcode_workspace_trust_contract::{
     permission_suggestions, PermissionCommandAction, WorkspaceTrustGate,
@@ -1320,6 +1321,12 @@ struct TurnStatusParams {
 struct CreateParams { #[serde(default)] title: Option<String>, #[serde(default)] metadata: BTreeMap<String, String>, #[serde(default)] directory: Option<String>, #[serde(default)] role: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkspaceMoveParams { source_directory: String, destination_directory: String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionMoveParams { session_id: SessionId, destination_directory: String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CloseParams { session_id: SessionId, #[serde(default)] reason: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1444,7 +1451,7 @@ enum SelectorScope { Session(SessionId), Global, Workspace(SessionId) }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnInjectionUpdated, TurnInjectionUserCommitted, TurnInjectionSystemCommitted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnInjectionUpdated, TurnInjectionUserCommitted, TurnInjectionSystemCommitted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated, WorkspaceMoved, SessionMoved }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
@@ -1463,6 +1470,7 @@ impl EventName {
         Self::ConfigReloadFailed => "config.reload.failed", Self::ConfigRestartRequired => "config.restart_required",
         Self::StatusUpdated => "status.updated", Self::FrontendPresentation => "frontend.presentation",
         Self::ModelsUpdated => "models.updated",
+        Self::WorkspaceMoved => "workspace.moved", Self::SessionMoved => "session.moved",
     } }
     fn parse(name: &str, global: bool) -> Option<Self> {
         let event = match name {
@@ -1482,10 +1490,11 @@ impl EventName {
             "config.restart_required" => Self::ConfigRestartRequired, "status.updated" => Self::StatusUpdated,
             "frontend.presentation" => Self::FrontendPresentation,
             "models.updated" => Self::ModelsUpdated,
+            "workspace.moved" => Self::WorkspaceMoved, "session.moved" => Self::SessionMoved,
             _ => return None,
         };
-        if global && !matches!(event, Self::Activity | Self::OperationMessage | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated | Self::ModelsUpdated) { return None; }
-        if !global && matches!(event, Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::OperationMessage | Self::ModelsUpdated) { return None; }
+        if global && !matches!(event, Self::Activity | Self::OperationMessage | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated | Self::ModelsUpdated | Self::WorkspaceMoved | Self::SessionMoved) { return None; }
+        if !global && matches!(event, Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::OperationMessage | Self::ModelsUpdated | Self::WorkspaceMoved | Self::SessionMoved) { return None; }
         Some(event)
     }
 }
@@ -1701,6 +1710,51 @@ async fn dispatch(
                 return Err(RpcError::internal());
             };
             serde_json::to_value(sessions).map_err(|_| RpcError::internal())
+        }
+        "workspace.list" => {
+            strict_empty(params)?;
+            let storage = root_scope.service::<dyn WorkspaceStorage>().ok_or_else(fixed_value_error)?;
+            let entries = storage.list().await.map_err(|_| fixed_value_error())?;
+            let rows: Vec<Value> = entries.into_iter().map(|entry| json!({
+                "workspace_id": entry.id,
+                "directory": entry.directory,
+            })).collect();
+            serde_json::to_value(rows).map_err(|_| RpcError::internal())
+        }
+        "workspace.move" => {
+            let WorkspaceMoveParams { source_directory, destination_directory } = fixed_params(params)?;
+            let moves = root_scope.service::<dyn WorkspaceMoves>().ok_or_else(fixed_value_error)?;
+            let (operation_id, operation) = operation_context(root_scope, state.source)?;
+            match moves.move_workspace(
+                operation,
+                std::path::Path::new(&source_directory),
+                std::path::Path::new(&destination_directory),
+            ).await {
+                Ok(result) => operation_result_value(&OperationResult {
+                    operation_id: result.operation_id,
+                    outcome: rcode_protocol::MoveOutcome {
+                        value: json!({
+                            "workspace_id": result.outcome.value.id,
+                            "directory": result.outcome.value.directory,
+                        }),
+                        durability_warning: result.outcome.durability_warning,
+                    },
+                }),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
+        }
+        "session.move" => {
+            let SessionMoveParams { session_id, destination_directory } = fixed_params(params)?;
+            let moves = root_scope.service::<dyn WorkspaceMoves>().ok_or_else(fixed_value_error)?;
+            let (operation_id, operation) = operation_context(root_scope, state.source)?;
+            match moves.move_session(
+                operation,
+                &session_id,
+                std::path::Path::new(&destination_directory),
+            ).await {
+                Ok(result) => operation_result_value(&result),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
         }
         "session.stored.list" => {
             fixed_params::<EmptyParams>(params)?;
@@ -2782,6 +2836,8 @@ struct ConnectionSubscriptions {
     config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
     config_restart_required: EventReceiver<ConfigRestartRequiredEvent>,
     models_updated: EventReceiver<ModelCatalogUpdatedEvent>,
+    workspace_moved: EventReceiver<WorkspaceMovedEvent>,
+    session_moved: EventReceiver<SessionMovedEvent>,
 }
 impl ConnectionSubscriptions {
     fn subscribe(bus: &EventBus) -> CoreResult<Self> {
@@ -2814,6 +2870,8 @@ impl ConnectionSubscriptions {
             config_reload_failed: bus.subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
             config_restart_required: bus.subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)?,
             models_updated: bus.subscribe_observer(&topics::MODELS_UPDATED, ScopeFilter::All)?,
+            workspace_moved: bus.subscribe_observer(&topics::WORKSPACE_MOVED, ScopeFilter::All)?,
+            session_moved: bus.subscribe_observer(&topics::SESSION_MOVED, ScopeFilter::All)?,
         })
     }
 }
@@ -2845,6 +2903,8 @@ enum BusEvent {
     ConfigReloadFailed(EventEnvelope<ConfigReloadFailedEvent>),
     ConfigRestartRequired(EventEnvelope<ConfigRestartRequiredEvent>),
     ModelsUpdated(EventEnvelope<ModelCatalogUpdatedEvent>),
+    WorkspaceMoved(EventEnvelope<WorkspaceMovedEvent>),
+    SessionMoved(EventEnvelope<SessionMovedEvent>),
 }
 enum ForwardAction {
     Event(BusEvent),
@@ -2946,6 +3006,8 @@ async fn forward_events(
             event = subs.frontend_presentation.recv() => event.map(|event| ForwardAction::Event(BusEvent::Presentation(event))),
             event = subs.activity_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::Activity(event))),
             event = subs.models_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::ModelsUpdated(event))),
+            event = subs.workspace_moved.recv() => event.map(|event| ForwardAction::Event(BusEvent::WorkspaceMoved(event))),
+            event = subs.session_moved.recv() => event.map(|event| ForwardAction::Event(BusEvent::SessionMoved(event))),
             event = subs.operation_message.recv() => event.map(|event| ForwardAction::Event(BusEvent::OperationMessage(event))),
             event = subs.config_reloaded.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloaded(event))),
             event = subs.config_reload_failed.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloadFailed(event))),
@@ -3385,6 +3447,27 @@ async fn handle_bus_event(
                 false,
             )
         }
+        // Spec: DMN-API-03 (DMN-ACC-28). Root-scoped committed move facts, global-only.
+        BusEvent::WorkspaceMoved(event) => (
+            event.id,
+            event.scope_id,
+            event.scope_lineage.to_vec(),
+            EventName::WorkspaceMoved,
+            None,
+            serde_json::to_value(event.payload.as_ref()).unwrap_or(Value::Null),
+            true,
+            false,
+        ),
+        BusEvent::SessionMoved(event) => (
+            event.id,
+            event.scope_id,
+            event.scope_lineage.to_vec(),
+            EventName::SessionMoved,
+            None,
+            serde_json::to_value(event.payload.as_ref()).unwrap_or(Value::Null),
+            true,
+            false,
+        ),
         BusEvent::ConfigReloaded(event) => {
             let payload = event.payload.as_ref();
             (
@@ -3742,6 +3825,8 @@ async fn drain_queued(
     drain!(subs.status_updated, Status);
     drain!(subs.activity_completed, Activity);
     drain!(subs.models_updated, ModelsUpdated);
+    drain!(subs.workspace_moved, WorkspaceMoved);
+    drain!(subs.session_moved, SessionMoved);
     drain!(subs.operation_message, OperationMessage);
     drain!(subs.config_reloaded, ConfigReloaded);
     drain!(subs.config_reload_failed, ConfigReloadFailed);
@@ -3927,6 +4012,23 @@ mod tests {
         assert_eq!(EventName::parse("tool.presentation.started", true), None);
         assert_eq!(EventName::parse("tool.presentation.updated", true), None);
         assert_eq!(EventName::parse("tool.presentation.completed", true), None);
+        assert_eq!(EventName::parse("workspace.moved", true), Some(EventName::WorkspaceMoved));
+        assert_eq!(EventName::parse("session.moved", true), Some(EventName::SessionMoved));
+        assert_eq!(EventName::parse("workspace.moved", false), None);
+        assert_eq!(EventName::parse("session.moved", false), None);
+        assert_eq!(
+            EventName::parse("workspace.moved", true).map(EventName::as_str),
+            Some("workspace.moved")
+        );
+        assert_eq!(
+            EventName::parse("session.moved", true).map(EventName::as_str),
+            Some("session.moved")
+        );
+        for name in ["workspace.moved", "session.moved"] {
+            assert!(parse_selector(json!({"global": true, "events": [name]})).is_ok());
+            assert!(parse_selector(json!({"session_id": "s-1", "events": [name]})).is_err());
+            assert!(parse_selector(json!({"workspace_session_id": "s-1", "events": [name]})).is_err());
+        }
     }
 
     #[test]
@@ -4084,6 +4186,257 @@ mod tests {
             seen_order.into_iter().collect::<Vec<_>>(),
             vec![update_id, notice_id]
         );
+    }
+
+    struct Ws03Storage {
+        fail: bool,
+        entries: Vec<rcode_protocol::WorkspaceStorageEntry>,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::WorkspaceStorage for Ws03Storage {
+        async fn lookup(&self, _directory: &std::path::Path) -> CoreResult<Option<rcode_protocol::WorkspaceStorageEntry>> {
+            unimplemented!()
+        }
+        async fn list(&self) -> CoreResult<Vec<rcode_protocol::WorkspaceStorageEntry>> {
+            if self.fail {
+                Err(CoreError::Config("private storage failure".to_string()))
+            } else {
+                Ok(self.entries.clone())
+            }
+        }
+        async fn ensure(&self, _directory: &std::path::Path) -> CoreResult<rcode_protocol::WorkspaceStorageEntry> {
+            unimplemented!()
+        }
+        async fn transaction(&self) -> CoreResult<Box<dyn rcode_protocol::WorkspaceStorageTransaction>> {
+            unimplemented!()
+        }
+        fn workspace_namespaces(
+            &self,
+            _entry: &rcode_protocol::WorkspaceStorageEntry,
+        ) -> CoreResult<Arc<dyn rcode_protocol::WorkspaceNamespaces>> {
+            unimplemented!()
+        }
+    }
+
+    struct Ws03Moves {
+        calls: Mutex<Vec<(String, std::path::PathBuf, Option<std::path::PathBuf>)>>,
+        fail: bool,
+        warning: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::WorkspaceMoves for Ws03Moves {
+        async fn move_workspace(
+            &self,
+            _operation: OperationContext,
+            from: &std::path::Path,
+            to: &std::path::Path,
+        ) -> CoreResult<OperationResult<rcode_protocol::MoveOutcome<rcode_protocol::WorkspaceStorageEntry>>> {
+            self.calls.lock().unwrap().push(("workspace".to_string(), from.to_path_buf(), Some(to.to_path_buf())));
+            if self.fail {
+                return Err(CoreError::Config("private move failure".to_string()));
+            }
+            Ok(OperationResult {
+                operation_id: OperationIdIssuer::new().issue().unwrap(),
+                outcome: rcode_protocol::MoveOutcome {
+                    value: rcode_protocol::WorkspaceStorageEntry {
+                        id: "123e4567-e89b-42d3-a456-426614174000".to_string(),
+                        directory: to.to_path_buf(),
+                        root: std::path::PathBuf::from("/private/store/root"),
+                    },
+                    durability_warning: self.warning,
+                },
+            })
+        }
+
+        async fn move_session(
+            &self,
+            _operation: OperationContext,
+            session_id: &SessionId,
+            to: &std::path::Path,
+        ) -> CoreResult<OperationResult<rcode_protocol::MoveOutcome<rcode_protocol::SessionMeta>>> {
+            self.calls.lock().unwrap().push((session_id.0.clone(), to.to_path_buf(), None));
+            if self.fail {
+                return Err(CoreError::Config("private move failure".to_string()));
+            }
+            Ok(OperationResult {
+                operation_id: OperationIdIssuer::new().issue().unwrap(),
+                outcome: rcode_protocol::MoveOutcome {
+                    value: rcode_protocol::SessionMeta {
+                        session_id: session_id.clone(),
+                        title: Some("kept".to_string()),
+                        directory: Some(to.to_path_buf()),
+                        created_at_ms: 0,
+                        tags: Vec::new(),
+                        metadata: BTreeMap::new(),
+                        extra: serde_json::Map::new(),
+                    },
+                    durability_warning: self.warning,
+                },
+            })
+        }
+    }
+
+    fn ws03_request(method: &str, params: Value) -> RpcRequest {
+        RpcRequest { id: Some(json!(1)), method: method.to_string(), params }
+    }
+
+    #[tokio::test]
+    async fn ws03_workspace_list_projects_safe_rows_and_fails_closed() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let (controls, _rx) = mpsc::channel(1);
+        let state = ConnectionState::new(OutboundQueue::new(), controls, OperationSource::rpc(), IngressGate::new());
+        let delivery = RequestDelivery::default();
+
+        let missing = dispatch(ws03_request("workspace.list", json!({})), &state, &root, &root, &delivery, None).await.unwrap_err();
+        let wire = serde_json::to_value(missing).unwrap();
+        assert_eq!(wire["code"], -32000);
+        assert!(wire.get("data").is_none());
+
+        for params in [json!({"extra": 1}), json!([])] {
+            let err = dispatch(ws03_request("workspace.list", params), &state, &root, &root, &delivery, None).await.unwrap_err();
+            assert_eq!(serde_json::to_value(err).unwrap()["code"], -32602);
+        }
+
+        root.register_service::<dyn WorkspaceStorage>(Arc::new(Ws03Storage {
+            fail: false,
+            entries: vec![
+                rcode_protocol::WorkspaceStorageEntry {
+                    id: "123e4567-e89b-42d3-a456-426614174000".to_string(),
+                    directory: std::path::PathBuf::from("/alpha"),
+                    root: std::path::PathBuf::from("/private/data/workspaces/uuid-1"),
+                },
+            ],
+        })).unwrap();
+        let listed = dispatch(ws03_request("workspace.list", json!({})), &state, &root, &root, &delivery, None).await.unwrap();
+        assert_eq!(listed, json!([{"workspace_id": "123e4567-e89b-42d3-a456-426614174000", "directory": "/alpha"}]));
+        assert!(!listed.to_string().contains("/private/data"));
+
+        let failing = Scope::new_root(rcode_core::ConfigDocument::new());
+        failing.register_service::<dyn WorkspaceStorage>(Arc::new(Ws03Storage { fail: true, entries: Vec::new() })).unwrap();
+        let err = dispatch(ws03_request("workspace.list", json!({})), &state, &failing, &failing, &delivery, None).await.unwrap_err();
+        let wire = serde_json::to_value(err).unwrap();
+        assert_eq!(wire["code"], -32000);
+        assert!(wire.get("data").is_none());
+    }
+
+    #[tokio::test]
+    async fn ws03_move_rpcs_gate_missing_service_and_project_outcomes() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<OperationIdIssuer>(Arc::new(OperationIdIssuer::new())).unwrap();
+        let (controls, _rx) = mpsc::channel(1);
+        let state = ConnectionState::new(OutboundQueue::new(), controls, OperationSource::rpc(), IngressGate::new());
+        let delivery = RequestDelivery::default();
+
+        for (method, params) in [
+            ("workspace.move", json!({"source_directory": "/a", "destination_directory": "/b"})),
+            ("session.move", json!({"session_id": "s-1", "destination_directory": "/b"})),
+        ] {
+            let err = dispatch(ws03_request(method, params), &state, &root, &root, &delivery, None).await.unwrap_err();
+            let wire = serde_json::to_value(err).unwrap();
+            assert_eq!(wire["code"], -32000);
+            assert!(wire.get("data").is_none());
+        }
+
+        let moves = Arc::new(Ws03Moves {
+            calls: Mutex::new(Vec::new()),
+            fail: false,
+            warning: true,
+        });
+        root.register_service::<dyn WorkspaceMoves>(moves.clone()).unwrap();
+        let from = "/gone/../source";
+        let to = "/verbatim/./destination";
+        let result = dispatch(
+            ws03_request("workspace.move", json!({"source_directory": from, "destination_directory": to})),
+            &state, &root, &root, &delivery, None,
+        ).await.unwrap();
+        assert_eq!(result["outcome"]["value"], json!({
+            "workspace_id": "123e4567-e89b-42d3-a456-426614174000",
+            "directory": to,
+        }));
+        assert_eq!(result["outcome"]["durability_warning"], json!(true));
+        assert!(result["operation_id"].is_string());
+
+        let bad = dispatch(
+            ws03_request("workspace.move", json!({"source_directory": from, "destination_directory": to, "extra": 1})),
+            &state, &root, &root, &delivery, None,
+        ).await.unwrap_err();
+        assert_eq!(serde_json::to_value(bad).unwrap()["code"], -32602);
+
+        let moves_ok = Arc::new(Ws03Moves { calls: Mutex::new(Vec::new()), fail: false, warning: false });
+        let other = Scope::new_root(rcode_core::ConfigDocument::new());
+        other.register_service::<OperationIdIssuer>(Arc::new(OperationIdIssuer::new())).unwrap();
+        other.register_service::<dyn WorkspaceMoves>(moves_ok.clone()).unwrap();
+        let session_result = dispatch(
+            ws03_request("session.move", json!({"session_id": "s-exact", "destination_directory": to})),
+            &state, &other, &other, &delivery, None,
+        ).await.unwrap();
+        assert_eq!(session_result["outcome"]["durability_warning"], json!(false));
+        assert_eq!(session_result["outcome"]["value"]["directory"], json!(to));
+        assert_eq!(session_result["outcome"]["value"]["session_id"], json!("s-exact"));
+
+        let failing = Scope::new_root(rcode_core::ConfigDocument::new());
+        failing.register_service::<OperationIdIssuer>(Arc::new(OperationIdIssuer::new())).unwrap();
+        failing.register_service::<dyn WorkspaceMoves>(Arc::new(Ws03Moves { calls: Mutex::new(Vec::new()), fail: true, warning: false })).unwrap();
+        let err = dispatch(
+            ws03_request("session.move", json!({"session_id": "s-exact", "destination_directory": to})),
+            &state, &failing, &failing, &delivery, None,
+        ).await.unwrap_err();
+        let wire = serde_json::to_value(err).unwrap();
+        assert_eq!(wire["code"], -32000);
+        assert!(wire["data"]["operation_id"].is_string());
+        assert!(!wire.to_string().contains("private move failure"));
+
+        assert_eq!(moves.calls.lock().unwrap().len(), 1);
+        let calls = moves.calls.lock().unwrap();
+        assert_eq!(calls[0].1, std::path::PathBuf::from(from));
+        assert_eq!(calls[0].2.as_deref(), Some(std::path::Path::new(to)));
+    }
+
+    #[tokio::test]
+    async fn ws03_move_events_require_global_root_routes_and_dedup() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let child = root.fork();
+        let outbound = OutboundQueue::new();
+        let (controls, _control_rx) = mpsc::channel(1);
+        let state = ConnectionState::new(outbound.clone(), controls, OperationSource::rpc(), IngressGate::new());
+        let mut sessions = HashMap::<SessionId, SessionRoutes>::new();
+        let mut globals = HashMap::<EventName, GlobalRoute>::new();
+        let mut workspaces = HashMap::new();
+        let mut watches = HashMap::<(Bar, SessionId), StatusWatch>::new();
+        let mut seen = HashSet::new();
+        let mut seen_order = VecDeque::new();
+
+        let envelope = |id: u64, scope: &Scope| EventEnvelope {
+            id,
+            correlation_id: None,
+            scope_id: scope.id(),
+            scope_lineage: scope.lineage(),
+            owner: None,
+            topic: topics::WORKSPACE_MOVED.name(),
+            source: "ws03-test".to_string(),
+            timestamp_ms: 0,
+            payload: Arc::new(WorkspaceMovedEvent {
+                operation_id: OperationIdIssuer::new().issue().unwrap(),
+                source_directory: std::path::PathBuf::from("/from"),
+                destination_directory: std::path::PathBuf::from("/to"),
+                workspace_id: "123e4567-e89b-42d3-a456-426614174000".to_string(),
+            }),
+        };
+
+        // Not enrolled: nothing delivered.
+        handle_bus_event(&state, &root, BusEvent::WorkspaceMoved(envelope(10, &root)), &mut sessions, &globals, &mut workspaces, &mut watches, &mut seen, &mut seen_order).await;
+        assert!(outbound.pending_notification_routes().is_empty());
+
+        let route_id = 77;
+        globals.insert(EventName::WorkspaceMoved, GlobalRoute { id: route_id, cutoff: 10 });
+        // Non-root envelope is not eligible.
+        handle_bus_event(&state, &root, BusEvent::WorkspaceMoved(envelope(11, &child)), &mut sessions, &globals, &mut workspaces, &mut watches, &mut seen, &mut seen_order).await;
+        assert!(outbound.pending_notification_routes().is_empty());
+
+        handle_bus_event(&state, &root, BusEvent::WorkspaceMoved(envelope(12, &root)), &mut sessions, &globals, &mut workspaces, &mut watches, &mut seen, &mut seen_order).await;
+        assert_eq!(outbound.pending_notification_routes(), HashSet::from([route_id]));
     }
 
 }

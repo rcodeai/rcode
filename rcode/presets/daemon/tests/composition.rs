@@ -8,7 +8,7 @@ mod unix {
     use rcode_protocol::IMAGE_ATTACHMENTS_KEY;
     use serde_json::{json, Value};
     use std::net::SocketAddr;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -20,6 +20,45 @@ mod unix {
     const TINY_PNG_BASE64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     const PNG_SESSION_ID: &str = "daemon-real-png-session";
+
+    fn ws02_session_paths(home: &Path) -> Vec<PathBuf> {
+        let workspaces = home.join(".rcode").join("workspaces");
+        let entries = match std::fs::read_dir(workspaces) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => panic!("read workspaces: {error}"),
+        };
+        entries
+            .map(|entry| entry.expect("read workspace entry"))
+            .flat_map(|entry| {
+                let name = entry.file_name().into_string().expect("workspace UUID is UTF-8");
+                let bytes = name.as_bytes();
+                assert!(
+                    bytes.len() == 36
+                        && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-')
+                        && bytes[14] == b'4'
+                        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+                        && bytes.iter().enumerate().all(|(i, byte)| {
+                            [8, 13, 18, 23].contains(&i) || byte.is_ascii_hexdigit()
+                        }),
+                    "workspace directory must be a UUID v4: {name}"
+                );
+                match std::fs::read_dir(entry.path().join("sessions")) {
+                    Ok(sessions) => sessions
+                        .map(|session| session.expect("read session entry").path())
+                        .collect::<Vec<_>>(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => panic!("read workspace sessions: {error}"),
+                }
+            })
+            .collect()
+    }
+
+    fn ws02_session_path(home: &Path, session_id: &str) -> Option<PathBuf> {
+        ws02_session_paths(home)
+            .into_iter()
+            .find(|path| path.file_name().is_some_and(|name| name == session_id))
+    }
 
     fn daemon_command(
         home: &Path,
@@ -1189,12 +1228,8 @@ mod unix {
 
         let first_stdout = first.terminate("-TERM").await;
         assert_response_ids(&first_stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        let first_meta = home
-            .join(".rcode")
-            .join("local")
-            .join("sessions")
-            .join(&first_id)
-            .join("data")
+        let first_meta = ws02_session_path(&home, &first_id)
+            .expect("first session workspace")
             .join("meta.json");
         assert!(
             first_meta.is_file(),
@@ -1250,12 +1285,8 @@ mod unix {
 
         let second_stdout = second.terminate("-INT").await;
         assert_response_ids(&second_stdout, &[1, 2, 3, 4, 5, 6]);
-        let second_meta = home
-            .join(".rcode")
-            .join("local")
-            .join("sessions")
-            .join(&second_id)
-            .join("data")
+        let second_meta = ws02_session_path(&home, &second_id)
+            .expect("second session workspace")
             .join("meta.json");
         assert!(
             second_meta.is_file(),
@@ -1320,12 +1351,8 @@ mod unix {
             "default config starter must be comment-only: {starter}"
         );
         let session_id = create_session(&mut first, 2, "default store").await;
-        let meta_path = home
-            .join(".rcode")
-            .join("local")
-            .join("sessions")
-            .join(&session_id)
-            .join("data")
+        let meta_path = ws02_session_path(&home, &session_id)
+            .expect("default session workspace")
             .join("meta.json");
         let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).expect("read JSONL session metadata"))
             .expect("parse JSONL session metadata");
@@ -1369,12 +1396,8 @@ mod unix {
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
         let first_stdout = first.terminate("-TERM").await;
         assert_response_ids(&first_stdout, &[1, 2, 3, 4]);
-        let meta_path = home
-            .join(".rcode")
-            .join("local")
-            .join("sessions")
-            .join(&session_id)
-            .join("data")
+        let meta_path = ws02_session_path(&home, &session_id)
+            .expect("default session workspace")
             .join("meta.json");
         assert!(
             meta_path.is_file(),
@@ -1404,7 +1427,7 @@ mod unix {
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
         create_session(&mut memory, 2, "memory override").await;
         assert!(!data_dir.exists(), "TOML memory backend must not create the JSONL store");
-        assert!(!home.join(".rcode").join("local").join("sessions").exists());
+        assert!(ws02_session_paths(&home).is_empty());
 
         write_memory_store_config(&config, &log_file, &data_dir, true);
         let reload = memory
@@ -1437,7 +1460,7 @@ mod unix {
             data_dir.join("sessions").join(&session_id).join("meta.json").is_file(),
             "environment backend must win while honoring the TOML data_dir"
         );
-        assert!(!other_home.join(".rcode").join("local").join("sessions").exists());
+        assert!(ws02_session_paths(&other_home).is_empty());
 
         write_memory_store_config(&config, &log_file, &data_dir, true);
         let reload = jsonl
@@ -1633,12 +1656,8 @@ mod unix {
             assert_eq!(session["title"].as_str(), Some(title));
             assert_eq!(session["directory"].as_str(), Some(directory.as_str()));
 
-            let meta_path = home
-                .join(".rcode")
-                .join("local")
-                .join("sessions")
-                .join(session_id)
-                .join("data")
+            let meta_path = ws02_session_path(&home, session_id)
+                .expect("created session workspace")
                 .join("meta.json");
             let meta: Value = serde_json::from_slice(
                 &std::fs::read(&meta_path).expect("read persisted session metadata"),
@@ -1647,11 +1666,9 @@ mod unix {
             assert_eq!(meta["directory"].as_str(), Some(directory.as_str()));
         }
 
-        let session_store = home.join(".rcode").join("local").join("sessions");
-        let stored_directories = std::fs::read_dir(&session_store)
-            .expect("read session store")
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        let stored_directories = ws02_session_paths(&home)
+            .into_iter()
+            .filter(|path| path.is_dir())
             .count();
         assert_eq!(stored_directories, 4, "invalid directory creates no store entry");
         assert!(owner_ids.iter().all(|operation_id| !operation_id.is_empty()));
@@ -3421,15 +3438,8 @@ mod unix {
             1
         );
         assert_eq!(limited_provider.request_count(), 0);
-        let limited_meta = limited_home
-            .join(".rcode")
-            .join("local")
-            .join("sessions")
-            .join(PNG_SESSION_ID)
-            .join("data")
-            .join("meta.json");
         assert!(
-            !limited_meta.exists(),
+            ws02_session_path(&limited_home, PNG_SESSION_ID).is_none(),
             "a frame-rejected turn must not commit a session"
         );
 
@@ -3580,12 +3590,8 @@ mod unix {
             .iter()
             .any(|line| parse_jsonrpc_line(line)["id"] == json!(7)));
 
-        let session_data = home
-            .join(".rcode")
-            .join("local")
-            .join("sessions")
-            .join(PNG_SESSION_ID)
-            .join("data");
+        let session_data = ws02_session_path(&home, PNG_SESSION_ID)
+            .expect("PNG session workspace");
         let agent_history = session_data
             .join("agents")
             .join(format!("{PNG_SESSION_ID}.agent-0.jsonl"));

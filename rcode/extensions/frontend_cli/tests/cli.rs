@@ -8293,3 +8293,198 @@ async fn plain_new_shared_creation_trust_summary_renders_once_with_single_operat
         .expect("FRONTEND_PRESENTATION is Broadcast so observer drain returns Some")
         .is_empty());
 }
+
+// --- CLI-ACC-30: CLI-local workspace/session move Plain integration ---
+
+struct CliMoveRecorder {
+    ws_calls: Mutex<Vec<(OperationId, bool, PathBuf, PathBuf)>>,
+    session_calls: Mutex<Vec<(OperationId, bool, SessionId, PathBuf)>>,
+    ws_warning: AtomicBool,
+}
+
+impl CliMoveRecorder {
+    fn new() -> Self {
+        Self {
+            ws_calls: Mutex::new(Vec::new()),
+            session_calls: Mutex::new(Vec::new()),
+            ws_warning: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl rcode_protocol::WorkspaceMoves for CliMoveRecorder {
+    async fn move_workspace(
+        &self,
+        operation: OperationContext,
+        from: &Path,
+        to: &Path,
+    ) -> CoreResult<OperationResult<rcode_protocol::MoveOutcome<rcode_protocol::WorkspaceStorageEntry>>> {
+        let owner = operation.is_completion_owner();
+        let operation_id = operation.operation_id().clone();
+        self.ws_calls.lock().unwrap().push((operation_id.clone(), owner, from.to_path_buf(), to.to_path_buf()));
+        Ok(OperationResult {
+            operation_id,
+            outcome: rcode_protocol::MoveOutcome {
+                value: rcode_protocol::WorkspaceStorageEntry {
+                    id: "6c5f8e2b-1111-4222-8333-444455556666".to_string(),
+                    directory: to.to_path_buf(),
+                    root: to.join("storage-root"),
+                },
+                durability_warning: self.ws_warning.load(Ordering::SeqCst),
+            },
+        })
+    }
+
+    async fn move_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        to: &Path,
+    ) -> CoreResult<OperationResult<rcode_protocol::MoveOutcome<SessionMeta>>> {
+        let owner = operation.is_completion_owner();
+        let operation_id = operation.operation_id().clone();
+        self.session_calls.lock().unwrap().push((operation_id.clone(), owner, session_id.clone(), to.to_path_buf()));
+        Ok(OperationResult {
+            operation_id,
+            outcome: rcode_protocol::MoveOutcome {
+                value: SessionMeta {
+                    session_id: session_id.clone(),
+                    title: None,
+                    created_at_ms: 1,
+                    directory: Some(to.to_path_buf()),
+                    tags: Vec::new(),
+                    metadata: BTreeMap::new(),
+                    extra: serde_json::Map::new(),
+                },
+                durability_warning: false,
+            },
+        })
+    }
+}
+
+fn install_cli_move_recorder(scope: &Scope, recorder: Arc<CliMoveRecorder>) {
+    let service: Arc<dyn rcode_protocol::WorkspaceMoves> = recorder;
+    scope.register_service::<dyn rcode_protocol::WorkspaceMoves>(service).expect("WorkspaceMoves registers");
+}
+
+// Spec: CLI-ACC-30
+#[tokio::test]
+async fn ws03_plain_help_and_registry_keep_move_commands_cli_local() {
+    let scope = scope_with(&CliConfig::default());
+    let registry = Arc::new(CommandRegistry::new());
+    scope.register_service::<CommandRegistry>(registry.clone()).expect("empty registry registers");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    send_line_with_prompt(&mut terminal, "/help").await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert!(output.contains("/workspace mv <from> <to>"), "{output}");
+    assert!(output.contains("/session mv <session_id> <to>"), "{output}");
+    assert!(registry.get("/workspace").is_none());
+    assert!(registry.get("/session").is_none());
+    assert!(registry.specs().iter().all(|spec| spec.name != "/workspace" && spec.name != "/session"));
+}
+
+// Spec: CLI-ACC-30
+#[tokio::test]
+async fn ws03_plain_real_cli_move_dispatch_warning_and_focus_preservation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let from = temp.path().join("ws03 from dir");
+    let to = temp.path().join("ws03 to dir");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::create_dir(&to).unwrap();
+    let from_arg = format!("\"{}\"", from.to_string_lossy());
+    let to_arg = format!("\"{}\"", to.to_string_lossy());
+    let missing_dst = format!("\"{}\"", temp.path().join("absent-dst").to_string_lossy());
+
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    let first = controller.create_session(test_operation(&scope), Some("first".to_string()), Vec::new(), BTreeMap::new(), None, None).await.unwrap().outcome.meta;
+    let second = controller.create_session(test_operation(&scope), Some("second".to_string()), Vec::new(), BTreeMap::new(), None, None).await.unwrap().outcome.meta;
+    let recorder = Arc::new(CliMoveRecorder::new());
+    recorder.ws_warning.store(true, Ordering::SeqCst);
+    install_cli_move_recorder(&scope, recorder.clone());
+
+    let mut submitted = scope.event_bus().subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All).unwrap();
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    send_line_with_prompt(&mut terminal, &format!("/session sw {}", second.session_id.0)).await;
+
+    // Committed durability warning=true: exactly one warning, no retry.
+    send_line_with_prompt(&mut terminal, &format!("/workspace mv {from_arg} {to_arg}")).await;
+    terminal.wait_for("do not retry").await;
+
+    // Malformed/excess/missing destination rejections never reach WorkspaceMoves.
+    send_line_with_prompt(&mut terminal, "/workspace mv only-one").await;
+    send_line_with_prompt(&mut terminal, &format!("/workspace mv {from_arg} {missing_dst}")).await;
+    send_line_with_prompt(&mut terminal, "/session mv only-id").await;
+    send_line_with_prompt(&mut terminal, &format!("/session mv {} {to_arg} extra", first.session_id.0)).await;
+
+    // warning=false session move emits no additional warning and delegates once.
+    send_line_with_prompt(&mut terminal, &format!("/session mv {} {to_arg}", first.session_id.0)).await;
+
+    // Ordinary prompt proves focus is still on `second` and malformed commands were not prompts.
+    terminal.drain_available();
+    terminal.send_line("prompt after local moves").await;
+    let event = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("prompt submitted")
+        .expect("submitted channel open");
+    assert_eq!(event.payload.session_id, second.session_id);
+    assert_eq!(event.payload.input, "prompt after local moves");
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches("do not retry").count(), 1, "{output}");
+    assert_eq!(output.matches("already committed").count(), 1, "{output}");
+    assert!(output.contains("directory sync failed") && output.contains("power loss may lose"), "{output}");
+    assert!(!output.contains("move unavailable"), "{output}");
+
+    let ws_calls = recorder.ws_calls.lock().unwrap();
+    assert_eq!(ws_calls.len(), 1, "only valid workspace move delegates and is never retried");
+    assert_eq!(ws_calls[0].2, from.canonicalize().unwrap());
+    assert_eq!(ws_calls[0].3, to.canonicalize().unwrap());
+    assert!(ws_calls[0].1, "root completion context passed to owner");
+    let ws_op_id = ws_calls[0].0.clone();
+    drop(ws_calls);
+
+    let session_calls = recorder.session_calls.lock().unwrap();
+    assert_eq!(session_calls.len(), 1);
+    assert_eq!(session_calls[0].2, first.session_id);
+    assert_eq!(session_calls[0].3, to.canonicalize().unwrap());
+    assert!(session_calls[0].1);
+    assert_ne!(session_calls[0].0, ws_op_id, "one fresh root operation per move");
+}
+
+// Spec: CLI-ACC-30
+#[tokio::test]
+async fn ws03_plain_move_without_workspace_moves_service_is_private_and_clean() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let to = temp.path().to_path_buf();
+    let scope = scope_with(&CliConfig::default());
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    send_line_with_prompt(&mut terminal, &format!("/workspace mv \"{}\" \"{}\"", to.display(), to.display())).await;
+    send_line_with_prompt(&mut terminal, &format!("/session mv s-1 \"{}\"", to.display())).await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    let notice = "move unavailable: WorkspaceMoves service is not registered";
+    assert_eq!(output.matches(notice).count(), 2, "{output}");
+    assert!(!output.contains("do not retry"), "{output}");
+    assert!(!output.contains("extension 'protocol' error"), "{output}");
+}
