@@ -13,9 +13,10 @@ use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     keys, AgentContextState, AgentId, BgTaskId, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot,
     BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome,
-    BgTaskWaitReceipt, BgTaskWaitRequest, ParamType, Tool, ToolCallRequest, ToolCallResult,
-    ToolDefinition, ToolPresentationHandle, ToolResultDisplay, ToolResultSegment, WorkspacePolicy,
-    register_bgtask_wait_receipt, take_bgtask_wait_receipt,
+    BgTaskWaitReceipt, BgTaskWaitRequest, ContextManager, ImageAttachment, ImageInput, ParamType,
+    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolImageOutput, ToolPresentationHandle,
+    ToolResultDisplay, ToolResultSegment, WorkspacePolicy, register_bgtask_wait_receipt,
+    take_bgtask_wait_receipt,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -128,10 +129,60 @@ fn format_summary_line(summary: &BgTaskSummary) -> String {
 }
 
 fn format_result(result: &rcode_protocol::ToolCallResult) -> String {
-    format!(
-        "result_is_error: {}\nresult_truncated: {}\nresult:\n{}",
-        result.is_error, result.truncated, result.output
-    )
+    if result.images.is_empty() {
+        format!(
+            "result_is_error: {}\nresult_truncated: {}\nresult:\n{}",
+            result.is_error, result.truncated, result.output
+        )
+    } else {
+        format!(
+            "result_is_error: {}\nresult_truncated: {}\nresult_images: {}\nresult:\n{}",
+            result.is_error,
+            result.truncated,
+            result.images.len(),
+            result.output
+        )
+    }
+}
+
+/// Forwards confirmed task result images into the invocation's public [`ToolImageOutput`] channel
+/// (`TOOL-API-04`, `PROTO-API-04`). When `ContextManager` is present, re-normalizes across all
+/// collected snapshots to enforce aggregate message limits.
+fn forward_snapshot_images<'a>(
+    scope: &Scope,
+    snapshots: impl IntoIterator<Item = &'a BgTaskSnapshot>,
+) {
+    let Ok(Some(channel)) = scope.get_inherited::<ToolImageOutput>(&keys::TOOL_IMAGE_OUTPUT) else {
+        return;
+    };
+    if channel.is_sealed() {
+        return;
+    }
+    let collected: Vec<ImageAttachment> = snapshots
+        .into_iter()
+        .filter_map(|snapshot| snapshot.result.as_ref())
+        .flat_map(|result| result.images.iter().cloned())
+        .collect();
+    if collected.is_empty() {
+        return;
+    }
+    if scope.service::<dyn ContextManager>().is_some() {
+        let inputs: Vec<ImageInput> = collected.iter().cloned().map(ImageInput::Inline).collect();
+        if rcode_protocol::attach_tool_images(scope, &inputs).is_ok() {
+            return;
+        }
+        // Fallback: retain as many valid leading images as fit within aggregate bounds.
+        let mut accepted = Vec::new();
+        for input in inputs {
+            let mut candidate = accepted.clone();
+            candidate.push(input);
+            if rcode_protocol::attach_tool_images(scope, &candidate).is_ok() {
+                accepted = candidate;
+            }
+        }
+    } else if collected.len() <= 32 {
+        let _ = channel.set_images(collected);
+    }
 }
 
 fn format_snapshot(snapshot: &BgTaskSnapshot) -> String {
@@ -291,6 +342,7 @@ impl Tool for BgtaskGetTool {
                     task_id.as_str()
                 ))
             })?;
+        forward_snapshot_images(scope, std::iter::once(&snapshot));
         Ok(format_snapshot(&snapshot))
     }
 
@@ -428,6 +480,7 @@ impl BgtaskWaitTool {
         } else {
             None
         };
+        forward_snapshot_images(scope, &outcome.tasks);
         Ok((format_wait_outcome(&outcome), receipt))
     }
 }

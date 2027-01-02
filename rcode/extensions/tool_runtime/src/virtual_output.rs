@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::future::Future;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
-use rcode_protocol::{ImageAttachment, ToolCallResult, VirtualFileFeedback};
-use rcode_core::CoreResult;
+use rcode_protocol::{ToolCallResult, VirtualFileFeedback};
 
 /// Reserved provider display-extra key recording trusted actual virtual-aware file-tool dispatch.
 ///
@@ -187,20 +186,14 @@ struct Envelope {
 
 tokio::task_local! {
     static VIRTUAL_DISPATCH: Arc<AtomicBool>;
-    static IMAGE_OUTPUT: Arc<Mutex<Vec<ImageAttachment>>>;
-}
-
-pub(crate) fn set_images(images: Vec<ImageAttachment>) -> CoreResult<()> {
-    IMAGE_OUTPUT.try_with(|output| *output.lock().unwrap() = images)
-        .map_err(|_| rcode_core::CoreError::Config("image read requires a tool executor".into()))
 }
 
 pub(crate) fn mark_virtual_dispatch() {
     let _ = VIRTUAL_DISPATCH.try_with(|marked| marked.store(true, Ordering::Relaxed));
 }
 
-pub(crate) async fn track<F: Future>(marked: Arc<AtomicBool>, images: Arc<Mutex<Vec<ImageAttachment>>>, future: F) -> F::Output {
-    VIRTUAL_DISPATCH.scope(marked, IMAGE_OUTPUT.scope(images, future)).await
+pub(crate) async fn track<F: Future>(marked: Arc<AtomicBool>, future: F) -> F::Output {
+    VIRTUAL_DISPATCH.scope(marked, future).await
 }
 
 fn status(results: &[TargetResult]) -> &'static str {
@@ -549,12 +542,13 @@ fn settle(original: &str, replacement: &str, max_chars: usize) -> String {
 
 pub(crate) fn settle_result(original: &ToolCallResult, replacement: &ToolCallResult, max_chars: usize) -> (ToolCallResult, bool) {
     let (output, replaced) = settle_with_replacement(&original.output, &replacement.output, max_chars);
+    let err = is_error(&output);
     (ToolCallResult {
         call_id: original.call_id.clone(),
         name: original.name.clone(),
-        is_error: is_error(&output),
+        is_error: err,
         truncated: is_truncated(&output),
-        images: original.images.clone(),
+        images: if replaced || err { Vec::new() } else { replacement.images.clone() },
         output,
     }, replaced)
 }

@@ -92,30 +92,35 @@ pub(crate) fn canonical_system_injection(message: &DialogMessage) -> Option<Turn
 /// messages, assistant messages, and tool results are preserved. Positional providers keep
 /// canonical system messages unchanged while still losing private extras.
 pub(crate) fn project(provider: &dyn LlmProvider, request: &mut LlmRequest) {
-    if !provider.positional_system_injection() {
-        for message in &mut request.messages {
-            let Some(marker) = canonical_system_injection(message) else {
-                continue;
-            };
-            let id = marker.id.to_string();
-            let source_id = marker.source_id.to_string();
-            let notice = labelled_system_notice(&id, &source_id, &message.content);
-            if !message.extra.contains_key(TURN_INJECTION_KEY) {
-                let mut canonical_marker = serde_json::Map::new();
-                canonical_marker.insert("id".to_string(), Value::String(id));
-                canonical_marker.insert("source_id".to_string(), Value::String(source_id));
-                message.extra.insert(
-                    TURN_INJECTION_KEY.to_string(),
-                    Value::Object(canonical_marker),
-                );
-            }
-            message.role = Role::User;
-            message.content = notice;
+    let positional = provider.positional_system_injection();
+    for message in &mut request.messages {
+        let has_images = message
+            .extra
+            .contains_key(rcode_protocol::IMAGE_ATTACHMENTS_KEY);
+        if positional && !has_images {
+            continue;
+        }
+        let Some(marker) = canonical_system_injection(message) else {
+            continue;
+        };
+        let id = marker.id.to_string();
+        let source_id = marker.source_id.to_string();
+        let notice = labelled_system_notice(&id, &source_id, &message.content);
+        if !message.extra.contains_key(TURN_INJECTION_KEY) {
+            let mut canonical_marker = serde_json::Map::new();
+            canonical_marker.insert("id".to_string(), Value::String(id));
+            canonical_marker.insert("source_id".to_string(), Value::String(source_id));
             message.extra.insert(
-                TURN_INJECTION_PROJECTED_KEY.to_string(),
-                Value::String(TURN_INJECTION_PROJECTED_SYSTEM.to_string()),
+                TURN_INJECTION_KEY.to_string(),
+                Value::Object(canonical_marker),
             );
         }
+        message.role = Role::User;
+        message.content = notice;
+        message.extra.insert(
+            TURN_INJECTION_PROJECTED_KEY.to_string(),
+            Value::String(TURN_INJECTION_PROJECTED_SYSTEM.to_string()),
+        );
     }
     strip_bgtask_extra(&mut request.extra);
     for message in &mut request.messages {
@@ -439,5 +444,63 @@ mod tests {
             canonical_prefix, projected_prefix,
             "projected report notice must canonicalize to the marked system report"
         );
+    }
+
+    #[test]
+    fn background_report_with_images_projects_to_user_even_for_positional_providers() {
+        let positional = CapabilityProvider { positional: true };
+        let origin = BgTaskOrigin {
+            session_id: SessionId::new("session-img"),
+            agent_id: AgentId::new("agent-img"),
+            turn_id: TurnId::new("turn-img"),
+            execution_id: "exec-img".to_string(),
+            parent_execution_id: None,
+            is_root: true,
+            call_id: "call-img".to_string(),
+            tool_name: "mcp_screenshot".to_string(),
+        };
+        let report_data = BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("job-img"),
+            description: "capture screenshot".to_string(),
+            target: None,
+            policy: BgTaskPolicy::Always,
+            status: BgTaskStatus::Succeeded,
+            origin,
+            request: ToolCallRequest {
+                id: "call-img".to_string(),
+                name: "mcp_screenshot".to_string(),
+                arguments: Default::default(),
+            },
+            result: Some(ToolCallResult {
+                call_id: "call-img".to_string(),
+                name: "mcp_screenshot".to_string(),
+                output: "[image]".to_string(),
+                is_error: false,
+                truncated: false,
+                images: vec![rcode_protocol::ImageAttachment {
+                    mime_type: "image/png".to_string(),
+                    data_base64: "YWJj".to_string(),
+                }],
+            }),
+            provider_extra: None,
+            display_eligible: false,
+            display_id: None,
+            hook_rewritten: false,
+            duration_ms: Some(12),
+        };
+        let report_msg = crate::background_store::report_message(&report_data)
+            .expect("report_message attaches images");
+        assert!(report_msg
+            .extra
+            .contains_key(rcode_protocol::IMAGE_ATTACHMENTS_KEY));
+
+        let mut req = request(vec![DialogMessage::user("hello", 1), report_msg]);
+        project(&positional, &mut req);
+        assert_eq!(req.messages[1].role, Role::User);
+        assert!(req.messages[1]
+            .extra
+            .contains_key(rcode_protocol::IMAGE_ATTACHMENTS_KEY));
+        assert!(!req.messages[1].extra.contains_key(BGTASK_REPORT_KEY));
     }
 }

@@ -5,8 +5,8 @@
 use crate::{
     AgentContextState, AgentMailbox, ApprovalWaitTracker, ArtifactStore, BgTaskId, ChildDisplaySink,
     DeferredToolSet, ModelSpec, NativeToolSelections, PrivateResultAccess, ProjectedNativeToolSet,
-    SessionDataCapability, SessionMeta, ToolApprovalBatchMonitor, ToolCacheEpoch, ToolHandoffReceipt,
-    ToolOverlay, TurnState, WorkspacePolicy,
+    SessionDataCapability, SessionMeta, ToolApprovalBatchMonitor, ToolCacheEpoch,
+    ToolHandoffReceipt, ToolImageOutput, ToolOverlay, TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -59,6 +59,10 @@ pub const TOOL_PROJECTED_NATIVE: StateKey<ProjectedNativeToolSet> =
 /// Lease-owned once-only tool handoff settlement receipt (`PROTO-API-04`).
 pub const TOOL_HANDOFF_RECEIPT: StateKey<ToolHandoffReceipt> =
     StateKey::new("tool.handoff_receipt");
+
+/// Invocation-local public channel for tools to attach normalized images (`PROTO-API-04`).
+pub const TOOL_IMAGE_OUTPUT: StateKey<ToolImageOutput> =
+    StateKey::new("tool.image_output");
 
 /// Per-invocation approval-wait clock, retained across background transfer (`PROTO-API-04`).
 pub const TOOL_APPROVAL_WAIT: StateKey<ApprovalWaitTracker> =

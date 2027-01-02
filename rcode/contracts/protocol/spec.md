@@ -52,7 +52,7 @@ Ordinary queued input and durable owner-context reports use one injection delive
 | `ToolCallRequest` · Wire | `id: String`; `name: String`; `arguments: serde_json::Map<String, Value>` | `arguments`: Structured JSON object arguments validated against `ToolDefinition::parameters`. |
 | `ToolCallResult` · Wire | `call_id: String`; `name: String`; `output: String`; `is_error: bool`; `truncated: bool`; `images: Vec<ImageAttachment>` (omit) | Images are trusted typed tool output, never parsed from `output`. |
 | `DialogMessage` · Wire | `id: Option<MessageId>` (omit); `role: Role`; `content: String`; `tool_calls: Vec<ToolCallRequest>` (omit); `tool_call_id: Option<String>` (omit); `timestamp_ms: u64`; `extra: serde_json::Map<String, Value>` (omit) | `id`: stable message identity; serde default and omitted when `None`; constructors initialize `id: None` for drafts. Accepted canonical history MUST carry `Some(MessageId)`: Runtime assigns a fresh lowercase hyphenated UUIDv4 `MessageId` when a draft is accepted into canonical history before persistence; retries, loads and exact history copies/forks preserve it verbatim. Legacy missing values remain readable without migration. `id` is internal identity and is never transmitted to models. Mailbox delivery notices receive a fresh canonical UUIDv4 id; their mailbox `MessageId` belongs only to `extra[MAILBOX_MESSAGE_ID_KEY]`. `extra`: Open extension slot for future features (e.g., reasoning traces, attachments, custom tags) without editing `rcode-protocol`. |
-| `ImageAttachment` · Wire | `mime_type: String`; `data_base64: String` | Exact MIME `image/png`, `image/jpeg`, or `image/webp`; standard padded base64 of encoded bytes, never a URL or path. |
+| `ImageAttachment` · Wire | `mime_type: String`; `data_base64: String` | Exact canonical MIME `image/png`, `image/jpeg`, `image/webp`, or `image/gif`; standard padded base64 of encoded bytes, never a URL or path. |
 | `ImageAttachments` · Wire | `version: u32`; `images: Vec<ImageAttachment>` | Version is `1`; ordered nonempty images; reject unknown fields and malformed or unsupported versions at ingress. |
 | `ImageInput` (enum) · Wire | `Bytes { mime_type: Option<String>, bytes: Arc<[u8]> }`; `Inline(ImageAttachment)` | Tagged `bytes` and `inline`; encoded file content, never a path. A present MIME is a claim verified against the actual format. Clones share encoded bytes. |
 | `ThinkingDisplay` · Wire | `turn_id: TurnId`; `text: String` |  |
@@ -69,7 +69,7 @@ Ordinary queued input and durable owner-context reports use one injection delive
 | `PROVIDER_CONTINUATION_KEY` | `provider_continuation` | Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope (`PROTO-API-05`). |
 | `TURN_DISPLAY_ANCHOR_KEY` | `turn_display_anchor` | Reserved `DialogMessage.extra` key for a Runtime-authored input/final-reply display anchor. |
 | `ACCEPTED_REPLY_KEY` | `accepted_reply` | Reserved `DialogMessage.extra` key for Runtime-authored accepted-reply confirmation metadata. |
-| `IMAGE_ATTACHMENTS_KEY` | `image_attachments_v1` | Reserved versioned image envelope on user and tool messages. |
+| `IMAGE_ATTACHMENTS_KEY` | `image_attachments_v1` | Reserved versioned image envelope on user, tool, and background-report messages (projected to user notice before provider dispatch). |
 | `MAILBOX_MESSAGE_ID_KEY` | `mailbox_message_id` | Reserved `DialogMessage.extra` key carrying the stable `MessageId` of a delivered mailbox notice. |
 | `VOLATILE_TAIL_KEY` | `volatile_tail_v1` | Reserved runtime-internal `DialogMessage.extra` marker for non-canonical volatile tail entries projected solely for one outgoing invocation (`PROTO-API-01`, `PROTO-API-05`). |
 
@@ -219,6 +219,7 @@ Matches `CTR-API-03`.
 | `NATIVE_TOOL_SELECTIONS` | `tool.native_selections` | `NativeToolSelections` |
 | `TOOL_PROJECTED_NATIVE` | `tool.projected_native` | `ProjectedNativeToolSet` |
 | `TOOL_HANDOFF_RECEIPT` | `tool.handoff_receipt` | `ToolHandoffReceipt` |
+| `TOOL_IMAGE_OUTPUT` | `tool.image_output` | `ToolImageOutput` |
 | `TOOL_APPROVAL_WAIT` | `tool.approval_wait` | `ApprovalWaitTracker` |
 | `TOOL_APPROVAL_MONITOR` | `tool.approval_monitor` | `ToolApprovalBatchMonitor` |
 
@@ -793,6 +794,19 @@ Reserved names and dynamic overlays (`PROTO-INV-03`, `PROTO-INV-07`) continue to
 | `ToolHandoffReceipt::new() -> Self` | Creates one empty shared handoff receipt. |
 | `try_settle(&self, outcome: ToolCallResult) -> bool` | Synchronous, non-blocking once-only settlement **keyed by `outcome.call_id`**: inserts `outcome` iff no outcome has previously been recorded for that `call_id` in this receipt and returns `true`; if already settled for that `call_id`, returns `false` with **zero mutation**. Racing settlers therefore produce exactly one recorded outcome per `call_id`. Never performs I/O or awaits remote completion. |
 | `outcome(&self, call_id: &str) -> Option<ToolCallResult>` | Synchronous **non-blocking** clone-out read of the recorded outcome for `call_id` (or `None` if not yet settled). Never `.await`s, polls or waits on a remote request, tool future or timeout. |
+
+**Invocation-scoped public tool image channel (`ToolImageOutput`, `PROTO-API-04`)**
+
+`ToolImageOutput` is the sole public channel for built-in and extension `Tool` implementations to attach normalized `ImageAttachment` values to their `ToolCallResult.images` without crate-private side channels. The executor installs a fresh unsealed handle via `set_local(&keys::TOOL_IMAGE_OUTPUT, handle)` on each tool invocation's scope (foreground, managed/background, and `dynamic_tool` bridge target) after `TOOL_BEFORE_EXECUTE`, and calls `seal_and_take()` immediately after execution before `TOOL_AFTER_EXECUTE`.
+
+| Type / signature | Contract |
+| :--- | :--- |
+| `ToolImageOutput` | Opaque `Clone` thread-safe handle (`Send + Sync`, non-wire) over invocation-local `images: Vec<ImageAttachment>` and `sealed: bool`. `Debug` prints count and sealed flag only, never image bytes. |
+| `ToolImageOutput::new() -> Self` | Creates one open empty invocation collector. |
+| `set_images(&self, images: Vec<ImageAttachment>) -> CoreResult<()>` | Replaces stored images while open; returns `CoreError::Config` if sealed. |
+| `seal_and_take(&self) -> Vec<ImageAttachment>` | Seals the handle and drains stored images once; subsequent `set_images` calls fail and subsequent `seal_and_take` calls return empty. |
+| `is_sealed(&self) -> bool` | Reports whether the handle has been sealed. |
+| `attach_tool_images(scope: &Scope, inputs: &[ImageInput]) -> CoreResult<Vec<ImageAttachment>>` | Resolves inherited `keys::TOOL_IMAGE_OUTPUT` (fails with `CoreError::Config` if absent or sealed). Empty `inputs` clears stored images without requiring `ContextManager`; nonempty `inputs` normalizes once through `scope.service::<dyn ContextManager>()` (`CoreError::ServiceMissing("ContextManager")` if absent), stores the validated `Vec<ImageAttachment>`, and returns it. |
 
 **`ToolExecutor`** (trait, `Send + Sync`)
 

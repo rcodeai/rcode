@@ -1398,10 +1398,213 @@ pub trait ToolExecutor: Send + Sync {
     }
 }
 
+/// Invocation-local public channel for built-in and extension tools to attach normalized
+/// image attachments to their [`ToolCallResult`] (`PROTO-API-04`).
+///
+/// The executor installs a fresh unsealed handle at [`crate::keys::TOOL_IMAGE_OUTPUT`] on each
+/// tool invocation scope after `TOOL_BEFORE_EXECUTE`, and calls [`ToolImageOutput::seal_and_take`]
+/// immediately after execution before `TOOL_AFTER_EXECUTE` runs so hooks cannot forge attachments.
+///
+/// Spec: PROTO-API-04
+#[derive(Clone, Default)]
+pub struct ToolImageOutput {
+    inner: Arc<std::sync::Mutex<ToolImageOutputInner>>,
+}
+
+#[derive(Default)]
+struct ToolImageOutputInner {
+    images: Vec<crate::ImageAttachment>,
+    sealed: bool,
+}
+
+impl std::fmt::Debug for ToolImageOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("ToolImageOutput")
+            .field("count", &guard.images.len())
+            .field("sealed", &guard.sealed)
+            .finish()
+    }
+}
+
+impl ToolImageOutput {
+    /// Creates one open, empty invocation collector.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the stored normalized images while the handle is still open.
+    ///
+    /// Fails with [`CoreError::Config`] once [`Self::seal_and_take`] has sealed the handle.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn set_images(&self, images: Vec<crate::ImageAttachment>) -> CoreResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.sealed {
+            return Err(CoreError::Config("tool image output is sealed".into()));
+        }
+        guard.images = images;
+        Ok(())
+    }
+
+    /// Seals the handle and drains all stored images once.
+    ///
+    /// Subsequent calls to [`Self::set_images`] fail and subsequent [`Self::seal_and_take`] calls
+    /// return an empty vector.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn seal_and_take(&self) -> Vec<crate::ImageAttachment> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sealed = true;
+        std::mem::take(&mut guard.images)
+    }
+
+    /// Returns whether the handle has been sealed.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn is_sealed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sealed
+    }
+}
+
+/// Normalizes `inputs` once through the scoped [`crate::ContextManager`] and stores them into the
+/// current tool invocation's public [`ToolImageOutput`] channel (`PROTO-API-04`).
+///
+/// Requires an open [`crate::keys::TOOL_IMAGE_OUTPUT`] handle on `scope`. Empty `inputs` clears
+/// any previously staged images without requiring `ContextManager`; nonempty `inputs` fails with
+/// `CoreError::ServiceMissing("ContextManager")` if the service is absent.
+///
+/// Spec: PROTO-API-04
+pub fn attach_tool_images(
+    scope: &Scope,
+    inputs: &[crate::ImageInput],
+) -> CoreResult<Vec<crate::ImageAttachment>> {
+    let channel = scope
+        .get_inherited::<ToolImageOutput>(&crate::keys::TOOL_IMAGE_OUTPUT)?
+        .ok_or_else(|| CoreError::Config("tool image output requires a tool executor".into()))?;
+    if channel.is_sealed() {
+        return Err(CoreError::Config("tool image output is sealed".into()));
+    }
+    if inputs.is_empty() {
+        channel.set_images(Vec::new())?;
+        return Ok(Vec::new());
+    }
+    let manager = scope
+        .service::<dyn crate::ContextManager>()
+        .ok_or(CoreError::ServiceMissing("ContextManager"))?;
+    let normalized = manager.normalize_images(inputs)?;
+    channel.set_images(normalized.clone())?;
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubImageManager;
+
+    #[async_trait::async_trait]
+    impl crate::ContextManager for StubImageManager {
+        fn normalize_images(
+            &self,
+            images: &[crate::ImageInput],
+        ) -> CoreResult<Vec<crate::ImageAttachment>> {
+            Ok(images
+                .iter()
+                .map(|_| crate::ImageAttachment {
+                    mime_type: "image/png".to_string(),
+                    data_base64: "YWJj".to_string(),
+                })
+                .collect())
+        }
+
+        async fn status(
+            &self,
+            _execution: &dyn crate::ContextExecution,
+        ) -> CoreResult<crate::ContextStatus> {
+            unreachable!()
+        }
+
+        async fn before_dispatch(
+            &self,
+            _execution: &dyn crate::ContextExecution,
+            _request: &crate::LlmRequest,
+            _target: &crate::ModelSpec,
+            _effective_window: Option<u64>,
+        ) -> CoreResult<crate::ContextProjection> {
+            unreachable!()
+        }
+
+        async fn after_response(
+            &self,
+            _execution: &dyn crate::ContextExecution,
+            _target: &crate::ModelSpec,
+            _effective_window: Option<u64>,
+            _response: &crate::LlmResponse,
+        ) -> CoreResult<()> {
+            unreachable!()
+        }
+
+        async fn on_overflow(
+            &self,
+            _execution: &dyn crate::ContextExecution,
+            _request: &crate::LlmRequest,
+            _target: &crate::ModelSpec,
+            _effective_window: Option<u64>,
+        ) -> CoreResult<Option<crate::ContextProjection>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn tool_image_output_normalizes_attaches_and_seals() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let input = crate::ImageInput::Bytes {
+            mime_type: Some("image/png".into()),
+            bytes: vec![1, 2, 3].into(),
+        };
+        assert!(attach_tool_images(&root, std::slice::from_ref(&input)).is_err());
+
+        let invocation = root.fork();
+        let output = ToolImageOutput::new();
+        invocation.set_local(&crate::keys::TOOL_IMAGE_OUTPUT, output.clone());
+        assert!(matches!(
+            attach_tool_images(&invocation, std::slice::from_ref(&input)),
+            Err(CoreError::ServiceMissing("ContextManager"))
+        ));
+        assert!(attach_tool_images(&invocation, &[]).unwrap().is_empty());
+
+        root.register_service::<dyn crate::ContextManager>(Arc::new(StubImageManager))
+            .unwrap();
+        let child = invocation.fork();
+        let attached = attach_tool_images(&child, std::slice::from_ref(&input)).unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].mime_type, "image/png");
+        assert!(!output.is_sealed());
+        assert!(!format!("{output:?}").contains("YWJj"));
+
+        let drained = output.seal_and_take();
+        assert_eq!(drained, attached);
+        assert!(output.is_sealed());
+        assert!(output.seal_and_take().is_empty());
+        assert!(output.set_images(Vec::new()).is_err());
+        assert!(attach_tool_images(&child, std::slice::from_ref(&input)).is_err());
+    }
 
     struct CountingTool {
         name: &'static str,

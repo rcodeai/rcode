@@ -35,7 +35,7 @@ use rcode_protocol::{
     WorkspacePolicy, DeferredToolSet,
     DeferredToolSelectionAuthority, FileOperation, McpInvocationBinding, McpInvocationRoute,
     NativeToolSelections, ProjectedNativeToolSet,
-    ToolHandoffReceipt,
+    ToolHandoffReceipt, ToolImageOutput,
     DYNAMIC_TOOL_BRIDGE_NAME, RESERVED_TOOL_ARGUMENTS, TOOL_DESCRIPTION_ARGUMENT,
     validate_tool_description,
 };
@@ -3273,7 +3273,8 @@ impl ToolRuntimeExecutor {
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
         let virtual_dispatch = Arc::new(AtomicBool::new(false));
-        let image_output = Arc::new(Mutex::new(Vec::new()));
+        let image_output = ToolImageOutput::new();
+        invocation_scope.set_local(&keys::TOOL_IMAGE_OUTPUT, image_output.clone());
         let execution_tool = Arc::clone(&tool);
         let detail_tracking = Arc::new(Mutex::new(
             virtual_output::DetailReadTracking::default(),
@@ -3352,7 +3353,6 @@ impl ToolRuntimeExecutor {
                 Duration::from_millis(workspace_policy.default_timeout_ms),
                 virtual_output::track(
                     Arc::clone(&virtual_dispatch),
-                    Arc::clone(&image_output),
                     virtual_output::track_detail_read(
                         future_detail_tracking,
                         capture.track(invocation),
@@ -3527,7 +3527,7 @@ impl ToolRuntimeExecutor {
             output,
             is_error: raw_is_error,
             truncated: raw_truncated,
-            images: std::mem::take(&mut *image_output.lock().unwrap()),
+            images: image_output.seal_and_take(),
         };
         if virtual_result && tool.preserve_output(&result.output) {
             // Preserve the valid outer envelope for envelope-aware settlement below.
@@ -3553,7 +3553,7 @@ impl ToolRuntimeExecutor {
         if after.result.output == authoritative_result.output {
             after.result.truncated |= authoritative_result.truncated;
         }
-        if after_rewritten || after.result.is_error {
+        if after_rewritten {
             after.result.images.clear();
         } else {
             after.result.images = authoritative_result.images.clone();
@@ -3721,7 +3721,8 @@ impl ToolRuntimeExecutor {
         let execution_presentation = presentation.clone();
         let invocation_scope = scope.clone();
         let virtual_dispatch = Arc::new(AtomicBool::new(false));
-        let image_output = Arc::new(Mutex::new(Vec::new()));
+        let image_output = ToolImageOutput::new();
+        invocation_scope.set_local(&keys::TOOL_IMAGE_OUTPUT, image_output.clone());
         let execution_tool = Arc::clone(&tool);
         let collector_target = visited_paths.clone();
         let executed = {
@@ -3793,7 +3794,6 @@ impl ToolRuntimeExecutor {
                 Duration::from_millis(default_timeout_ms),
                 virtual_output::track(
                     Arc::clone(&virtual_dispatch),
-                    Arc::clone(&image_output),
                     virtual_output::track_detail_read(
                         detail_tracking,
                         capture.track(invocation),
@@ -3890,7 +3890,7 @@ impl ToolRuntimeExecutor {
                     output,
                     is_error: raw_is_error,
                     truncated: raw_truncated,
-                    images: std::mem::take(&mut *image_output.lock().unwrap()),
+                    images: image_output.seal_and_take(),
                 };
                 if virtual_result && tool.preserve_output(&result.output) {
                     // Preserve valid outer envelope for envelope-aware settlement below.
@@ -3916,7 +3916,7 @@ impl ToolRuntimeExecutor {
                 if after.result.output == authoritative_result.output {
                     after.result.truncated |= authoritative_result.truncated;
                 }
-                if after_rewritten || after.result.is_error {
+                if after_rewritten {
                     after.result.images.clear();
                 } else {
                     after.result.images = authoritative_result.images.clone();

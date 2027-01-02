@@ -610,6 +610,17 @@ pub(crate) fn report_message(report: &BgTaskReport) -> CoreResult<DialogMessage>
     report.validate()?;
     let mut message = DialogMessage::system(report_content(report), now_ms());
     report.write_to_message(&mut message)?;
+    if let Some(result) = &report.result {
+        if !result.images.is_empty() {
+            message.extra.insert(
+                rcode_protocol::IMAGE_ATTACHMENTS_KEY.to_string(),
+                serde_json::json!({
+                    "version": 1,
+                    "images": result.images,
+                }),
+            );
+        }
+    }
     let mut marker = serde_json::Map::new();
     marker.insert(
         "id".to_string(),

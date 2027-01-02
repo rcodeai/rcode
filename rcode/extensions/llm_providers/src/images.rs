@@ -14,7 +14,8 @@ pub(crate) fn attachments(message: &DialogMessage) -> CoreResult<Vec<ImageAttach
     let envelope: ImageAttachments = serde_json::from_value(value.clone())
         .map_err(|_| external("malformed image attachments"))?;
     if envelope.version != 1 || envelope.images.is_empty() || envelope.images.iter().any(|image| {
-        !matches!(image.mime_type.as_str(), "image/png" | "image/jpeg" | "image/webp") || !valid_base64(&image.data_base64)
+        !matches!(image.mime_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+            || !valid_base64(&image.data_base64)
     }) {
         return Err(external("malformed or unsupported image attachments"));
     }
@@ -68,12 +69,19 @@ mod tests {
         for envelope in [
             json!({"version": 2, "images": [{"mime_type": "image/png", "data_base64": "YWJj"}]}),
             json!({"version": 1, "images": []}),
-            json!({"version": 1, "images": [{"mime_type": "image/gif", "data_base64": "YWJj"}]}),
+            json!({"version": 1, "images": [{"mime_type": "image/bmp", "data_base64": "YWJj"}]}),
             json!({"version": 1, "images": [{"mime_type": "image/png", "data_base64": "YQ="}]}),
             json!({"version": 1, "images": [{"mime_type": "image/png", "data_base64": "YR=="}]}),
         ] {
             message.extra.insert(IMAGE_ATTACHMENTS_KEY.into(), envelope);
             assert!(attachments(&message).is_err());
         }
+        message.extra.insert(
+            IMAGE_ATTACHMENTS_KEY.into(),
+            json!({"version": 1, "images": [{"mime_type": "image/gif", "data_base64": "YWJj"}]}),
+        );
+        let gif = attachments(&message).expect("canonical static gif attachment is accepted");
+        assert_eq!(gif.len(), 1);
+        assert_eq!(gif[0].mime_type, "image/gif");
     }
 }

@@ -68,7 +68,153 @@ fn reject_animation(bytes: &[u8], format: ImageFormat) -> CoreResult<()> {
                 pos += length;
             }
         }
+        ImageFormat::Gif => reject_animated_gif(bytes)?,
+        ImageFormat::Tiff => reject_multipage_tiff(bytes)?,
+        ImageFormat::Bmp | ImageFormat::Ico | ImageFormat::Pnm | ImageFormat::Qoi => {}
         _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn reject_animated_gif(bytes: &[u8]) -> CoreResult<()> {
+    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return Err(invalid("invalid GIF header"));
+    }
+    let mut pos = 13usize;
+    let packed = bytes[10];
+    if packed & 0x80 != 0 {
+        let gct_len = 3usize << ((packed & 0x07) + 1);
+        pos = pos.checked_add(gct_len).ok_or_else(|| invalid("invalid GIF color table"))?;
+        if pos > bytes.len() {
+            return Err(invalid("invalid GIF color table"));
+        }
+    }
+    let mut frames = 0usize;
+    while let Some(&introducer) = bytes.get(pos) {
+        pos += 1;
+        match introducer {
+            0x3b => break, // Trailer
+            0x21 => {
+                // Extension block: skip label byte + sub-blocks.
+                pos = pos.checked_add(1).ok_or_else(|| invalid("invalid GIF extension"))?;
+                if pos > bytes.len() {
+                    return Err(invalid("invalid GIF extension"));
+                }
+                pos = skip_gif_sub_blocks(bytes, pos)?;
+            }
+            0x2c => {
+                // Image descriptor
+                frames += 1;
+                if frames > 1 {
+                    return Err(invalid("animated GIF images are not supported"));
+                }
+                let descriptor = bytes
+                    .get(pos..pos.saturating_add(9))
+                    .ok_or_else(|| invalid("invalid GIF image descriptor"))?;
+                let local_packed = descriptor[8];
+                pos += 9;
+                if local_packed & 0x80 != 0 {
+                    let lct_len = 3usize << ((local_packed & 0x07) + 1);
+                    pos = pos.checked_add(lct_len).ok_or_else(|| invalid("invalid GIF color table"))?;
+                    if pos > bytes.len() {
+                        return Err(invalid("invalid GIF color table"));
+                    }
+                }
+                // LZW minimum code size + sub-blocks
+                pos = pos.checked_add(1).ok_or_else(|| invalid("invalid GIF image data"))?;
+                if pos > bytes.len() {
+                    return Err(invalid("invalid GIF image data"));
+                }
+                pos = skip_gif_sub_blocks(bytes, pos)?;
+            }
+            0x00 => continue,
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> CoreResult<usize> {
+    loop {
+        let Some(&size) = bytes.get(pos) else {
+            return Err(invalid("truncated GIF sub-block"));
+        };
+        pos += 1;
+        if size == 0 {
+            return Ok(pos);
+        }
+        pos = pos
+            .checked_add(usize::from(size))
+            .ok_or_else(|| invalid("invalid GIF sub-block length"))?;
+        if pos > bytes.len() {
+            return Err(invalid("truncated GIF sub-block"));
+        }
+    }
+}
+
+fn reject_multipage_tiff(bytes: &[u8]) -> CoreResult<()> {
+    if bytes.len() < 8 {
+        return Err(invalid("invalid TIFF header"));
+    }
+    let little_endian = match &bytes[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Err(invalid("invalid TIFF byte order")),
+    };
+    let read_u16 = |slice: &[u8]| -> u16 {
+        let arr: [u8; 2] = slice.try_into().unwrap();
+        if little_endian { u16::from_le_bytes(arr) } else { u16::from_be_bytes(arr) }
+    };
+    let read_u32 = |slice: &[u8]| -> u32 {
+        let arr: [u8; 4] = slice.try_into().unwrap();
+        if little_endian { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) }
+    };
+    let read_u64 = |slice: &[u8]| -> u64 {
+        let arr: [u8; 8] = slice.try_into().unwrap();
+        if little_endian { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+    };
+    let magic = read_u16(&bytes[2..4]);
+    match magic {
+        42 => {
+            let offset = read_u32(&bytes[4..8]) as usize;
+            let count_bytes = bytes
+                .get(offset..offset.saturating_add(2))
+                .ok_or_else(|| invalid("invalid TIFF IFD offset"))?;
+            let entries = usize::from(read_u16(count_bytes));
+            let next_pos = offset
+                .checked_add(2)
+                .and_then(|p| p.checked_add(entries.checked_mul(12)?))
+                .ok_or_else(|| invalid("invalid TIFF IFD size"))?;
+            let next_bytes = bytes
+                .get(next_pos..next_pos.saturating_add(4))
+                .ok_or_else(|| invalid("truncated TIFF IFD"))?;
+            if read_u32(next_bytes) != 0 {
+                return Err(invalid("multi-page TIFF images are not supported"));
+            }
+        }
+        43 => {
+            if bytes.len() < 16 {
+                return Err(invalid("invalid BigTIFF header"));
+            }
+            let offset = usize::try_from(read_u64(&bytes[8..16]))
+                .map_err(|_| invalid("invalid BigTIFF IFD offset"))?;
+            let count_bytes = bytes
+                .get(offset..offset.saturating_add(8))
+                .ok_or_else(|| invalid("invalid BigTIFF IFD offset"))?;
+            let entries = usize::try_from(read_u64(count_bytes))
+                .map_err(|_| invalid("invalid BigTIFF IFD size"))?;
+            let next_pos = offset
+                .checked_add(8)
+                .and_then(|p| p.checked_add(entries.checked_mul(20)?))
+                .ok_or_else(|| invalid("invalid BigTIFF IFD size"))?;
+            let next_bytes = bytes
+                .get(next_pos..next_pos.saturating_add(8))
+                .ok_or_else(|| invalid("truncated BigTIFF IFD"))?;
+            if read_u64(next_bytes) != 0 {
+                return Err(invalid("multi-page TIFF images are not supported"));
+            }
+        }
+        _ => return Err(invalid("invalid TIFF magic number")),
     }
     Ok(())
 }
@@ -92,7 +238,20 @@ fn decode_image(bytes: &[u8], format: ImageFormat) -> CoreResult<DynamicImage> {
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 8);
     reader.limits(limits);
-    reader.decode().map_err(|_| invalid("invalid or unsupported image data"))
+    match reader.decode() {
+        Ok(image) => Ok(image),
+        Err(image::ImageError::Limits(err))
+            if matches!(err.kind(), image::error::LimitErrorKind::Unsupported { .. }) =>
+        {
+            // Dimensions (<= MAX_PIXELS) and input bytes (<= MAX_INPUT) were already enforced above.
+            let mut fallback = ImageReader::with_format(Cursor::new(bytes), format);
+            fallback.no_limits();
+            fallback
+                .decode()
+                .map_err(|_| invalid("invalid or unsupported image data"))
+        }
+        Err(_) => Err(invalid("invalid or unsupported image data")),
+    }
 }
 
 fn scaled_dims(width: u32, height: u32, scale: f64) -> (u32, u32) {
@@ -102,16 +261,55 @@ fn scaled_dims(width: u32, height: u32, scale: f64) -> (u32, u32) {
     )
 }
 
+fn claimed_mime_matches(claimed: &str, format: ImageFormat) -> bool {
+    let base = claimed
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match format {
+        ImageFormat::Png => matches!(base.as_str(), "image/png" | "image/x-png"),
+        ImageFormat::Jpeg => matches!(base.as_str(), "image/jpeg" | "image/jpg"),
+        ImageFormat::WebP => base == "image/webp",
+        ImageFormat::Gif => base == "image/gif",
+        ImageFormat::Bmp => matches!(base.as_str(), "image/bmp" | "image/x-ms-bmp" | "image/x-bmp"),
+        ImageFormat::Tiff => matches!(base.as_str(), "image/tiff" | "image/tif"),
+        ImageFormat::Ico => matches!(
+            base.as_str(),
+            "image/x-icon" | "image/vnd.microsoft.icon" | "image/ico"
+        ),
+        ImageFormat::Pnm => matches!(
+            base.as_str(),
+            "image/x-portable-anymap"
+                | "image/x-portable-bitmap"
+                | "image/x-portable-graymap"
+                | "image/x-portable-pixmap"
+                | "image/x-portable-arbitrarymap"
+        ),
+        ImageFormat::Qoi => base == "image/qoi",
+        _ => false,
+    }
+}
+
 fn normalize_one(bytes: &[u8], claimed: Option<&str>, budget: usize) -> CoreResult<(String, Option<Vec<u8>>)> {
     if bytes.len() > MAX_INPUT { return Err(limit("image input bytes", MAX_INPUT)); }
     let format = image::guess_format(bytes).map_err(|_| invalid("unsupported or unrecognized image format"))?;
-    let mime = match format {
-        ImageFormat::Png => "image/png",
-        ImageFormat::Jpeg => "image/jpeg",
-        ImageFormat::WebP => "image/webp",
-        _ => return Err(invalid("only PNG, JPEG and WebP images are supported")),
+    let (wire_native_mime, encode_format, encode_mime) = match format {
+        ImageFormat::Png => (Some("image/png"), ImageFormat::Png, "image/png"),
+        ImageFormat::Jpeg => (Some("image/jpeg"), ImageFormat::Jpeg, "image/jpeg"),
+        ImageFormat::WebP => (Some("image/webp"), ImageFormat::WebP, "image/webp"),
+        ImageFormat::Gif => (Some("image/gif"), ImageFormat::Png, "image/png"),
+        ImageFormat::Bmp
+        | ImageFormat::Tiff
+        | ImageFormat::Ico
+        | ImageFormat::Pnm
+        | ImageFormat::Qoi => (None, ImageFormat::Png, "image/png"),
+        _ => return Err(invalid("only PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, PNM, and QOI images are supported")),
     };
-    if claimed.is_some_and(|claim| claim != mime) { return Err(invalid("image MIME does not match its format")); }
+    if claimed.is_some_and(|claim| !claimed_mime_matches(claim, format)) {
+        return Err(invalid("image MIME does not match its format"));
+    }
     reject_animation(bytes, format)?;
     let reader = ImageReader::with_format(Cursor::new(bytes), format);
     let (width, height) = reader.into_dimensions().map_err(|_| invalid("invalid image dimensions"))?;
@@ -119,15 +317,19 @@ fn normalize_one(bytes: &[u8], claimed: Option<&str>, budget: usize) -> CoreResu
         return Err(limit("image pixels", MAX_PIXELS as usize));
     }
     let mut image = decode_image(bytes, format)?;
-    if bytes.len() <= budget { return Ok((mime.to_owned(), None)); }
+    if let Some(native_mime) = wire_native_mime {
+        if bytes.len() <= budget {
+            return Ok((native_mime.to_owned(), None));
+        }
+    }
     let original_width = image.width();
     let original_height = image.height();
     let mut scale = 1.0f64;
     let mut dims = (original_width, original_height);
     loop {
         let mut output = BoundedWriter { inner: Cursor::new(Vec::new()), max: budget };
-        if image.write_to(&mut output, format).is_ok() {
-            return Ok((mime.to_owned(), Some(output.inner.into_inner())));
+        if image.write_to(&mut output, encode_format).is_ok() {
+            return Ok((encode_mime.to_owned(), Some(output.inner.into_inner())));
         }
         if dims == (1, 1) { return Err(invalid("image cannot be encoded within output limits")); }
         let previous = dims;
@@ -172,21 +374,25 @@ fn normalize_images_bounded<'a>(
     let mut overflow = false;
     for input in images {
         let (original, claimed) = decode_input(input)?;
-        let (mime, mut normalized) = normalize_one(&original, claimed, max_image)?;
+        let (mut mime, mut normalized) = normalize_one(&original, claimed, max_image)?;
         let single_len = normalized.as_ref().map_or(original.len(), Vec::len);
         if overflow || total + single_len > max_total {
             overflow = true;
             for (retained_index, (retained_mime, retained)) in encoded.iter_mut().enumerate() {
                 if retained.len() <= share { continue; }
                 let (original, _) = decode_input(&images[retained_index])?;
-                if let Some(resized) = normalize_one(&original, Some(retained_mime.as_str()), share)?.1 {
+                let (new_mime, maybe_resized) = normalize_one(&original, None, share)?;
+                if let Some(resized) = maybe_resized {
                     let old_len = retained.len();
+                    *retained_mime = new_mime;
                     *retained = std::borrow::Cow::Owned(resized);
                     total = total - old_len + retained.len();
                 }
             }
             if normalized.as_ref().map_or(original.len(), Vec::len) > share {
-                if let Some(resized) = normalize_one(&original, Some(mime.as_str()), share)?.1 {
+                let (new_mime, maybe_resized) = normalize_one(&original, None, share)?;
+                if let Some(resized) = maybe_resized {
+                    mime = new_mime;
                     normalized = Some(resized);
                 }
             }
@@ -502,5 +708,85 @@ mod tests {
             assert!(cross <= 0.5 * f64::from(width + height), "{width}x{height} drifted to {}x{}", image.width(), image.height());
         }
         assert!(total <= max_total);
+    }
+
+    #[test]
+    fn extended_formats_normalize_and_reject_multiframe_gif_and_tiff() {
+        // Static GIF stays image/gif when within budget.
+        let gif = fixture(ImageFormat::Gif, 4, 3);
+        let gif_out = normalize_images(&[ImageInput::Bytes {
+            mime_type: Some("image/gif".into()),
+            bytes: gif.clone().into(),
+        }])
+        .unwrap();
+        assert_eq!(gif_out[0].mime_type, "image/gif");
+        assert_eq!(STANDARD.decode(&gif_out[0].data_base64).unwrap(), gif);
+
+        // Animated GIF (two image descriptors before trailer) is rejected.
+        let mut animated_gif = gif.clone();
+        let trailer = animated_gif.pop().unwrap();
+        assert_eq!(trailer, 0x3b);
+        animated_gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 0, 0x3b]);
+        let err = normalize_one(&animated_gif, None, MAX_IMAGE).unwrap_err();
+        assert_eq!(err.to_string(), "image normalization: animated GIF images are not supported");
+
+        // BMP, TIFF, ICO, PNM, and QOI transcode cleanly to image/png.
+        for (format, claim) in [
+            (ImageFormat::Bmp, "image/x-ms-bmp"),
+            (ImageFormat::Tiff, "image/tiff"),
+            (ImageFormat::Ico, "image/vnd.microsoft.icon"),
+            (ImageFormat::Pnm, "image/x-portable-pixmap"),
+            (ImageFormat::Qoi, "image/qoi"),
+        ] {
+            let bytes = if format == ImageFormat::Ico {
+                let mut out = Cursor::new(Vec::new());
+                let rgba = image::RgbaImage::from_fn(4, 3, |x, y| {
+                    image::Rgba([(x * 40) as u8, (y * 60) as u8, 128, 255])
+                });
+                DynamicImage::ImageRgba8(rgba).write_to(&mut out, ImageFormat::Ico).unwrap();
+                out.into_inner()
+            } else {
+                fixture(format, 4, 3)
+            };
+            let result = normalize_images(&[ImageInput::Bytes {
+                mime_type: Some(claim.into()),
+                bytes: bytes.into(),
+            }])
+            .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            assert_eq!(result.len(), 1, "{format:?}");
+            assert_eq!(result[0].mime_type, "image/png", "{format:?}");
+            let decoded_bytes = STANDARD.decode(&result[0].data_base64).unwrap();
+            assert_eq!(image::guess_format(&decoded_bytes).unwrap(), ImageFormat::Png, "{format:?}");
+            let img = image::load_from_memory(&decoded_bytes).unwrap();
+            assert_eq!((img.width(), img.height()), (4, 3), "{format:?}");
+        }
+
+        // JPEG alias image/jpg is accepted.
+        let jpeg = fixture(ImageFormat::Jpeg, 4, 3);
+        let jpeg_out = normalize_images(&[ImageInput::Bytes {
+            mime_type: Some("IMAGE/JPG; charset=binary".into()),
+            bytes: jpeg.into(),
+        }])
+        .unwrap();
+        assert_eq!(jpeg_out[0].mime_type, "image/jpeg");
+
+        // Multi-page TIFF (non-zero next_ifd_offset) is rejected before decoding.
+        let mut tiff = fixture(ImageFormat::Tiff, 4, 3);
+        let le = &tiff[..2] == b"II";
+        let offset = if le {
+            u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize
+        } else {
+            u32::from_be_bytes(tiff[4..8].try_into().unwrap()) as usize
+        };
+        let entries = if le {
+            u16::from_le_bytes(tiff[offset..offset + 2].try_into().unwrap()) as usize
+        } else {
+            u16::from_be_bytes(tiff[offset..offset + 2].try_into().unwrap()) as usize
+        };
+        let next_pos = offset + 2 + entries * 12;
+        let fake_next = if le { 8u32.to_le_bytes() } else { 8u32.to_be_bytes() };
+        tiff[next_pos..next_pos + 4].copy_from_slice(&fake_next);
+        let err = normalize_one(&tiff, None, MAX_IMAGE).unwrap_err();
+        assert_eq!(err.to_string(), "image normalization: multi-page TIFF images are not supported");
     }
 }

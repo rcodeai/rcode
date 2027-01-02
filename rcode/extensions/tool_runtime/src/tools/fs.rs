@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, ContextManager,
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable,
     FileApprovalPreview, FileOperation,
     ImageInput, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
     ToolPresentationHints, ToolResultDisplay, ToolResultSegment, VirtualFileChange, VirtualFileCommit,
@@ -1408,7 +1408,7 @@ impl ReadFileTool {
 
         let mut file = authorized.open_checked().await?;
         let observed_len = file.metadata().await.ok().map(|metadata| metadata.len());
-        let mut prefix = [0u8; 12];
+        let mut prefix = [0u8; 16];
         let mut prefix_len = 0;
         while prefix_len < prefix.len() {
             let count = file
@@ -1425,9 +1425,6 @@ impl ReadFileTool {
             if selection.is_explicit() {
                 return Err(policy::tool_error(READ_RANGE_IMAGE_ERROR));
             }
-            let manager = scope
-                .service::<dyn ContextManager>()
-                .ok_or(CoreError::ServiceMissing("ContextManager"))?;
             let limit = READ_IMAGE_MAX_BYTES.saturating_add(1);
             let mut bytes = head.to_vec();
             if bytes.len() < limit {
@@ -1443,11 +1440,13 @@ impl ReadFileTool {
                     target.display()
                 )));
             }
-            let images = manager.normalize_images(&[ImageInput::Bytes {
-                mime_type: None,
-                bytes: bytes.into(),
-            }])?;
-            virtual_output::set_images(images)?;
+            rcode_protocol::attach_tool_images(
+                scope,
+                &[ImageInput::Bytes {
+                    mime_type: None,
+                    bytes: bytes.into(),
+                }],
+            )?;
             super::record_visited_path(target.clone());
             return Ok(format!("Image: {}", target.display()));
         }
@@ -2493,10 +2492,63 @@ async fn read_virtual_route(
 }
 
 fn is_routed_image(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(12)];
-    head.starts_with(b"\x89PNG\r\n\x1a\n")
-        || head.starts_with(b"\xff\xd8\xff")
-        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+    let head = &bytes[..bytes.len().min(16)];
+    // PNG
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return true;
+    }
+    // JPEG
+    if head.starts_with(b"\xff\xd8\xff") {
+        return true;
+    }
+    // WebP
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        return true;
+    }
+    // GIF87a / GIF89a
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return true;
+    }
+    // BMP (14-byte file header with zero reserved bytes 6..10 and valid pixel offset)
+    if head.len() >= 14
+        && head.starts_with(b"BM")
+        && head[6..10] == [0, 0, 0, 0]
+        && u32::from_le_bytes(head[10..14].try_into().unwrap()) >= 14
+    {
+        return true;
+    }
+    // TIFF (classic little/big endian and BigTIFF)
+    if head.starts_with(b"II\x2a\x00")
+        || head.starts_with(b"MM\x00\x2a")
+        || head.starts_with(b"II\x2b\x00")
+        || head.starts_with(b"MM\x00\x2b")
+    {
+        return true;
+    }
+    // ICO (reserved=0, type=1, count>=1)
+    if head.len() >= 6
+        && head.starts_with(b"\x00\x00\x01\x00")
+        && u16::from_le_bytes([head[4], head[5]]) >= 1
+    {
+        return true;
+    }
+    // QOI (14-byte header: "qoif", non-zero w/h, channels 3|4, colorspace 0|1)
+    if head.len() >= 14
+        && head.starts_with(b"qoif")
+        && matches!(head[12], 3 | 4)
+        && matches!(head[13], 0 | 1)
+    {
+        return true;
+    }
+    // Binary PNM (P4/P5/P6) and PAM (P7\n)
+    if head.len() >= 3
+        && head[0] == b'P'
+        && matches!(head[1], b'4' | b'5' | b'6' | b'7')
+        && matches!(head[2], b' ' | b'\t' | b'\r' | b'\n')
+    {
+        return true;
+    }
+    false
 }
 
 fn routed_image_too_large(chain: &crate::virtual_access::RouteChain) -> CoreError {
@@ -2522,14 +2574,13 @@ fn routed_image_read(
     if bytes.len() > READ_IMAGE_MAX_BYTES {
         return Err(routed_image_too_large(chain));
     }
-    let manager = scope
-        .service::<dyn ContextManager>()
-        .ok_or(CoreError::ServiceMissing("ContextManager"))?;
-    let images = manager.normalize_images(&[ImageInput::Bytes {
-        mime_type: None,
-        bytes: bytes.into(),
-    }])?;
-    virtual_output::set_images(images)?;
+    rcode_protocol::attach_tool_images(
+        scope,
+        &[ImageInput::Bytes {
+            mime_type: None,
+            bytes: bytes.into(),
+        }],
+    )?;
     Ok(RouteReadSuccess {
         output: Some(format!("Image: {}", chain.display_path())),
         omission_hint: None,

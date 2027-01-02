@@ -115,3 +115,77 @@ async fn image_read_rejects_explicit_ranges_before_normalization() {
         "explicit ranges must be rejected before image normalization"
     );
 }
+
+#[tokio::test]
+async fn external_tool_attaches_images_via_public_channel_including_is_error() {
+    struct ExternalScreenshotTool {
+        is_error: bool,
+    }
+
+    #[async_trait]
+    impl rcode_protocol::Tool for ExternalScreenshotTool {
+        fn definition(&self) -> rcode_protocol::ToolDefinition {
+            rcode_protocol::ToolDefinition {
+                name: if self.is_error {
+                    "ext_err_shot".into()
+                } else {
+                    "ext_ok_shot".into()
+                },
+                description: "returns an image via public channel".into(),
+                parameters: Vec::new(),
+                raw_json_schema: None,
+            }
+        }
+
+        fn output_is_error(&self, output: &str) -> bool {
+            output.contains("\"is_error\":true")
+        }
+
+        async fn execute(
+            &self,
+            scope: &Scope,
+            _workspace_policy: &rcode_protocol::WorkspacePolicy,
+            _args: serde_json::Map<String, serde_json::Value>,
+        ) -> CoreResult<String> {
+            rcode_protocol::attach_tool_images(
+                scope,
+                &[ImageInput::Bytes {
+                    mime_type: None,
+                    bytes: b"\x89PNG\r\n\x1a\nvalid".as_slice().into(),
+                }],
+            )?;
+            if self.is_error {
+                Ok("{\"is_error\":true,\"content\":\"[image]\"}".into())
+            } else {
+                Ok("{\"is_error\":false,\"content\":\"[image]\"}".into())
+            }
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let (root, _extension) = common::initialized(common::section(dir.path())).await;
+    root.register_service::<dyn ContextManager>(Arc::new(Images(AtomicUsize::new(0))))
+        .unwrap();
+    let registry = root.service::<rcode_protocol::ToolRegistry>().unwrap();
+    registry
+        .register(Arc::new(ExternalScreenshotTool { is_error: false }))
+        .unwrap();
+    registry
+        .register(Arc::new(ExternalScreenshotTool { is_error: true }))
+        .unwrap();
+
+    let results = common::execute(
+        &common::caller(&root),
+        vec![
+            common::call("ok", "ext_ok_shot", json!({})),
+            common::call("err", "ext_err_shot", json!({})),
+        ],
+    )
+    .await;
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].images.len(), 1);
+    assert_eq!(results[0].images[0].mime_type, "image/png");
+    assert!(results[1].is_error);
+    assert_eq!(results[1].images.len(), 1);
+    assert_eq!(results[1].images[0].mime_type, "image/png");
+}

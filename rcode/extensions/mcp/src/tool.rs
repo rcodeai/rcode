@@ -11,11 +11,11 @@ use rcode_config_contract::ConfigSourceLayer;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation,
-    ApprovalUnavailable, DeferredToolMode, DeferredToolSet, McpInvocationBinding,
-    McpInvocationRoute, NativeToolSelections, ProjectedNativeToolSet, SessionId, Tool,
-    ToolCacheEpoch, ToolCallResult, ToolDefinition, ToolHandoffReceipt, ToolOverlay,
-    ToolPresentationHandle, ToolRegistry, TurnId, TurnState, WorkspacePolicy,
-    DYNAMIC_TOOL_BRIDGE_NAME,
+    ApprovalUnavailable, DeferredToolMode, DeferredToolSet, ImageAttachment, ImageInput,
+    McpInvocationBinding, McpInvocationRoute, NativeToolSelections, ProjectedNativeToolSet,
+    SessionId, Tool, ToolCacheEpoch, ToolCallResult, ToolDefinition, ToolHandoffReceipt,
+    ToolImageOutput, ToolOverlay, ToolPresentationHandle, ToolRegistry, TurnId, TurnState,
+    WorkspacePolicy, DYNAMIC_TOOL_BRIDGE_NAME,
 };
 use rcode_vault_contract::VaultKey;
 use rcode_workspace_trust_contract::{
@@ -75,6 +75,7 @@ impl Drop for HandoffSettlementGuard {
             &mcp_result_json(true, OUTCOME_UNKNOWN_MESSAGE, None),
             true,
             self.max_output_chars,
+            Vec::new(),
         );
         let _ = receipt.try_settle(candidate);
     }
@@ -749,7 +750,7 @@ impl McpTool {
 
         match call_result {
             Ok(value) => {
-                let (is_error, output) = format_remote_result(&value);
+                let (is_error, output, images) = format_remote_result_with_images(scope, &value);
                 Ok(settle_and_read(
                     receipt.as_ref(),
                     &binding,
@@ -757,6 +758,7 @@ impl McpTool {
                     output,
                     is_error,
                     max_output_chars,
+                    images,
                 ))
             }
             Err(err) if err.input_required => {
@@ -768,6 +770,7 @@ impl McpTool {
                     output,
                     true,
                     max_output_chars,
+                    Vec::new(),
                 ))
             }
             Err(err) => match err.phase {
@@ -787,6 +790,7 @@ impl McpTool {
                                     output,
                                     true,
                                     max_output_chars,
+                                    Vec::new(),
                                 ))
                             } else {
                                 Err(fixed_error())
@@ -803,6 +807,7 @@ impl McpTool {
                         output,
                         true,
                         max_output_chars,
+                        Vec::new(),
                     ))
                 }
                 CallPhase::PostHandoffTimeout
@@ -816,6 +821,7 @@ impl McpTool {
                         output,
                         true,
                         max_output_chars,
+                        Vec::new(),
                     ))
                 }
             },
@@ -835,6 +841,7 @@ fn bounded_mcp_candidate(
     output: &str,
     is_error: bool,
     max_output_chars: usize,
+    images: Vec<ImageAttachment>,
 ) -> ToolCallResult {
     let is_error = is_error || mcp_output_is_error(output);
     let (output, truncated) = match output.char_indices().nth(max_output_chars) {
@@ -847,7 +854,7 @@ fn bounded_mcp_candidate(
         output,
         is_error,
         truncated,
-        images: Vec::new(),
+        images,
     }
 }
 
@@ -858,6 +865,7 @@ fn settle_and_read(
     output: String,
     is_error: bool,
     max_output_chars: usize,
+    images: Vec<ImageAttachment>,
 ) -> String {
     let Some(receipt) = receipt else {
         return output;
@@ -868,6 +876,7 @@ fn settle_and_read(
         &output,
         is_error,
         max_output_chars,
+        images,
     );
     if receipt.try_settle(candidate) {
         // First settlement stores the budget-bounded candidate in the shared receipt while
@@ -897,12 +906,118 @@ fn mcp_result_json(is_error: bool, content: &str, structured: Option<&Value>) ->
     .unwrap_or_else(|_| "{\"is_error\":true,\"content\":\"MCP tool result encoding failed.\"}".to_owned())
 }
 
-fn format_remote_result(value: &Value) -> (bool, String) {
-    if value.get("resultType").and_then(Value::as_str) == Some("input_required") {
-        return (true, mcp_result_json(true, INPUT_REQUIRED_MESSAGE, None));
+struct ExtractedMcpImage {
+    part_index: usize,
+    input: ImageInput,
+}
+
+/// Decodes standard RFC 4648 base64 (tolerating ASCII whitespace wrapping and optional padding)
+/// without introducing new dependencies into `rcode-mcp`.
+fn decode_mcp_base64(raw: &str) -> Option<Vec<u8>> {
+    let mut clean: Vec<u8> = Vec::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if !byte.is_ascii_whitespace() {
+            clean.push(byte);
+        }
     }
+    if clean.is_empty() {
+        return None;
+    }
+    // Strip trailing '=' padding so padded and unpadded base64 decode uniformly.
+    let mut pad = 0usize;
+    while clean.last() == Some(&b'=') {
+        clean.pop();
+        pad += 1;
+        if pad > 2 {
+            return None;
+        }
+    }
+    if clean.is_empty() || clean.len() % 4 == 1 {
+        return None;
+    }
+    let decode_digit = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut chunks = clean.chunks_exact(4);
+    for chunk in &mut chunks {
+        let a = decode_digit(chunk[0])?;
+        let b = decode_digit(chunk[1])?;
+        let c = decode_digit(chunk[2])?;
+        let d = decode_digit(chunk[3])?;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [c0, c1] => {
+            let a = decode_digit(*c0)?;
+            let b = decode_digit(*c1)?;
+            out.push((((a << 2) | (b >> 4)) & 0xff) as u8);
+        }
+        [c0, c1, c2] => {
+            let a = decode_digit(*c0)?;
+            let b = decode_digit(*c1)?;
+            let c = decode_digit(*c2)?;
+            let n = (a << 10) | (b << 4) | (c >> 2);
+            out.push(((n >> 8) & 0xff) as u8);
+            out.push((n & 0xff) as u8);
+        }
+        _ => return None,
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_mcp_image_payload(raw_data: &str, declared_mime: Option<&str>) -> Option<ImageInput> {
+    let trimmed = raw_data.trim();
+    let (uri_mime, payload) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (header, data) = rest.split_once(',')?;
+        let mime = header
+            .split(';')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (mime, data)
+    } else {
+        (None, trimmed)
+    };
+    let bytes = decode_mcp_base64(payload)?;
+    let mime_type = declared_mime
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(uri_mime)
+        .map(ToOwned::to_owned);
+    Some(ImageInput::Bytes {
+        mime_type,
+        bytes: bytes.into(),
+    })
+}
+
+fn mcp_image_omission_note(error: &CoreError) -> String {
+    match error {
+        CoreError::ServiceMissing(_) => {
+            "[image omitted: image normalization service unavailable]".to_owned()
+        }
+        CoreError::LimitExceeded { resource, .. } => {
+            format!("[image omitted: {resource} limit exceeded]")
+        }
+        _ => "[image omitted: unsupported or invalid image]".to_owned(),
+    }
+}
+
+fn extract_remote_content(value: &Value) -> (bool, Vec<String>, Vec<ExtractedMcpImage>, Option<&Value>) {
     let is_error = value.get("isError").and_then(Value::as_bool).unwrap_or(false);
     let mut parts: Vec<String> = Vec::new();
+    let mut images: Vec<ExtractedMcpImage> = Vec::new();
     if let Some(blocks) = value.get("content").and_then(Value::as_array) {
         for block in blocks {
             let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
@@ -914,16 +1029,110 @@ fn format_remote_result(value: &Value) -> (bool, String) {
                         parts.push("[text]".to_owned());
                     }
                 }
-                "image" => parts.push("[image]".to_owned()),
+                "image" => {
+                    let part_index = parts.len();
+                    let raw_data = block.get("data").and_then(Value::as_str);
+                    let declared_mime = block.get("mimeType").and_then(Value::as_str);
+                    if let Some(input) = raw_data.and_then(|d| parse_mcp_image_payload(d, declared_mime)) {
+                        parts.push("[image]".to_owned());
+                        images.push(ExtractedMcpImage { part_index, input });
+                    } else {
+                        parts.push("[image]".to_owned());
+                    }
+                }
                 "audio" => parts.push("[audio]".to_owned()),
-                "resource" | "resource_link" => parts.push("[resource]".to_owned()),
+                "resource" => {
+                    let embedded_image = block.get("resource").and_then(|res| {
+                        let mime = res.get("mimeType").and_then(Value::as_str)?;
+                        if !mime.trim().to_ascii_lowercase().starts_with("image/") {
+                            return None;
+                        }
+                        let blob = res.get("blob").and_then(Value::as_str)?;
+                        parse_mcp_image_payload(blob, Some(mime))
+                    });
+                    if let Some(input) = embedded_image {
+                        let part_index = parts.len();
+                        parts.push("[image]".to_owned());
+                        images.push(ExtractedMcpImage { part_index, input });
+                    } else {
+                        parts.push("[resource]".to_owned());
+                    }
+                }
+                "resource_link" => parts.push("[resource]".to_owned()),
                 _ => parts.push("[non-text]".to_owned()),
             }
         }
     }
-    let content = parts.join("\n");
     let structured = value.get("structuredContent").filter(|item| !item.is_null());
+    (is_error, parts, images, structured)
+}
+
+#[cfg(test)]
+fn format_remote_result(value: &Value) -> (bool, String) {
+    if value.get("resultType").and_then(Value::as_str) == Some("input_required") {
+        return (true, mcp_result_json(true, INPUT_REQUIRED_MESSAGE, None));
+    }
+    let (is_error, parts, _images, structured) = extract_remote_content(value);
+    let content = parts.join("\n");
     (is_error, mcp_result_json(is_error, &content, structured))
+}
+
+/// Formats an MCP `tools/call` result and attaches any valid image blocks through the public
+/// `PROTO-API-04` `ToolImageOutput` channel without placing raw base64 in text (`MCP-ERR-01`).
+fn format_remote_result_with_images(
+    scope: &Scope,
+    value: &Value,
+) -> (bool, String, Vec<ImageAttachment>) {
+    if value.get("resultType").and_then(Value::as_str) == Some("input_required") {
+        return (
+            true,
+            mcp_result_json(true, INPUT_REQUIRED_MESSAGE, None),
+            Vec::new(),
+        );
+    }
+    let (is_error, mut parts, extracted, structured) = extract_remote_content(value);
+    let mut attached = Vec::new();
+    let has_channel = matches!(
+        scope.get_inherited::<ToolImageOutput>(&keys::TOOL_IMAGE_OUTPUT),
+        Ok(Some(_))
+    );
+    if !extracted.is_empty() && has_channel {
+        let all_inputs: Vec<ImageInput> = extracted.iter().map(|item| item.input.clone()).collect();
+        match rcode_protocol::attach_tool_images(scope, &all_inputs) {
+            Ok(normalized) => {
+                attached = normalized;
+            }
+            Err(CoreError::ServiceMissing(name)) => {
+                let note = mcp_image_omission_note(&CoreError::ServiceMissing(name));
+                for item in &extracted {
+                    parts[item.part_index] = note.clone();
+                }
+            }
+            Err(_) => {
+                // Fall back per-block so one invalid/unsupported image never discards valid sibling
+                // images or the textual MCP tool result.
+                let mut accepted_inputs: Vec<ImageInput> = Vec::new();
+                for item in &extracted {
+                    let mut trial = accepted_inputs.clone();
+                    trial.push(item.input.clone());
+                    match rcode_protocol::attach_tool_images(scope, &trial) {
+                        Ok(normalized) => {
+                            accepted_inputs = trial;
+                            attached = normalized;
+                        }
+                        Err(item_err) => {
+                            parts[item.part_index] = mcp_image_omission_note(&item_err);
+                        }
+                    }
+                }
+                if accepted_inputs.is_empty() {
+                    let _ = rcode_protocol::attach_tool_images(scope, &[]);
+                }
+            }
+        }
+    }
+    let content = parts.join("\n");
+    (is_error, mcp_result_json(is_error, &content, structured), attached)
 }
 
 fn mcp_output_is_error(output: &str) -> bool {
@@ -1080,13 +1289,13 @@ mod tests {
     #[test]
     fn receipt_candidate_classifies_raw_then_bounds_unicode_scalars() {
         let raw_err = mcp_result_json(true, &"é😀".repeat(500), None);
-        let candidate = bounded_mcp_candidate("cap-1", "echo", &raw_err, false, 64);
+        let candidate = bounded_mcp_candidate("cap-1", "echo", &raw_err, false, 64, Vec::new());
         assert!(candidate.is_error, "raw classification survives JSON clipping");
         assert!(candidate.truncated);
         assert_eq!(candidate.output.chars().count(), 64);
         assert_eq!(candidate.output, raw_err[..candidate.output.len()]);
 
-        let exact = bounded_mcp_candidate("cap-2", "echo", "é😀x", false, 3);
+        let exact = bounded_mcp_candidate("cap-2", "echo", "é😀x", false, 3, Vec::new());
         assert_eq!(exact.output, "é😀x");
         assert!(!exact.truncated);
         assert!(!exact.is_error);
@@ -1098,6 +1307,7 @@ mod tests {
             &candidate.output,
             candidate.is_error,
             64,
+            Vec::new(),
         );
         assert_eq!(again.output, candidate.output);
         assert!(!again.truncated, "already bounded text is not clipped twice");
@@ -1121,6 +1331,7 @@ mod tests {
             raw_err.clone(),
             true,
             128,
+            Vec::new(),
         );
         assert_eq!(returned, raw_err, "first settler returns raw output to executor");
         let stored = receipt.outcome("settle-cap").expect("receipt settled");
@@ -1137,9 +1348,106 @@ mod tests {
             mcp_result_json(false, "short", None),
             false,
             128,
+            Vec::new(),
         );
         assert_eq!(later, stored.output);
         assert!(receipt.outcome("settle-cap").is_some_and(|r| r.is_error));
+    }
+
+    #[test]
+    fn mcp_image_blocks_attach_via_public_channel_and_receipt() {
+        struct StubNormalizer;
+        #[async_trait::async_trait]
+        impl rcode_protocol::ContextManager for StubNormalizer {
+            fn normalize_images(
+                &self,
+                images: &[ImageInput],
+            ) -> CoreResult<Vec<ImageAttachment>> {
+                let mut out = Vec::with_capacity(images.len());
+                for item in images {
+                    match item {
+                        ImageInput::Bytes { mime_type, bytes } => {
+                            if bytes.as_ref() == b"BAD" {
+                                return Err(CoreError::Config("invalid image".into()));
+                            }
+                            out.push(ImageAttachment {
+                                mime_type: mime_type
+                                    .clone()
+                                    .unwrap_or_else(|| "image/png".to_owned()),
+                                data_base64: "T0s=".to_owned(),
+                            });
+                        }
+                        ImageInput::Inline(img) => out.push(img.clone()),
+                    }
+                }
+                Ok(out)
+            }
+            async fn status(
+                &self,
+                _: &dyn rcode_protocol::ContextExecution,
+            ) -> CoreResult<rcode_protocol::ContextStatus> {
+                unreachable!()
+            }
+            async fn before_dispatch(
+                &self,
+                _: &dyn rcode_protocol::ContextExecution,
+                _: &rcode_protocol::LlmRequest,
+                _: &rcode_protocol::ModelSpec,
+                _: Option<u64>,
+            ) -> CoreResult<rcode_protocol::ContextProjection> {
+                unreachable!()
+            }
+            async fn after_response(
+                &self,
+                _: &dyn rcode_protocol::ContextExecution,
+                _: &rcode_protocol::ModelSpec,
+                _: Option<u64>,
+                _: &rcode_protocol::LlmResponse,
+            ) -> CoreResult<()> {
+                unreachable!()
+            }
+            async fn on_overflow(
+                &self,
+                _: &dyn rcode_protocol::ContextExecution,
+                _: &rcode_protocol::LlmRequest,
+                _: &rcode_protocol::ModelSpec,
+                _: Option<u64>,
+            ) -> CoreResult<Option<rcode_protocol::ContextProjection>> {
+                unreachable!()
+            }
+        }
+
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn rcode_protocol::ContextManager>(Arc::new(StubNormalizer))
+            .unwrap();
+        let invocation = root.fork();
+        let channel = ToolImageOutput::new();
+        invocation.set_local(&keys::TOOL_IMAGE_OUTPUT, channel.clone());
+
+        // Mix valid image block, invalid image block, and embedded image resource blob.
+        // "T0s=" -> b"OK", "QkFE" -> b"BAD", "R09PRA==" -> b"GOOD"
+        let raw = serde_json::json!({
+            "isError": false,
+            "content": [
+                {"type": "text", "text": "screenshot captured"},
+                {"type": "image", "data": "T0s=", "mimeType": "image/png"},
+                {"type": "image", "data": "QkFE", "mimeType": "image/png"},
+                {"type": "resource", "resource": {"blob": "R09PRA==", "mimeType": "image/jpeg"}}
+            ]
+        });
+        let (is_error, json_text, images) = format_remote_result_with_images(&invocation, &raw);
+        assert!(!is_error);
+        assert!(!json_text.contains("T0s="));
+        assert!(!json_text.contains("R09PRA=="));
+        let parsed: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(
+            parsed["content"],
+            "screenshot captured\n[image]\n[image omitted: unsupported or invalid image]\n[image]"
+        );
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert_eq!(images[1].mime_type, "image/jpeg");
+        assert_eq!(channel.seal_and_take(), images);
     }
 
     #[test]
