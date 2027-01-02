@@ -193,6 +193,12 @@ fn before_hook_rewrote_call(
 
 /// Enforces the captured output ceiling on a recovered handoff-receipt outcome without
 /// reclassifying it or altering its settled error flag (`TOOL-API-03`, `MCP-ERR-01`).
+fn native_tool_redirect_message(target_name: &str) -> String {
+    format!(
+        "tool '{target_name}' is already available natively; invoke '{target_name}' directly instead of dynamic_tool"
+    )
+}
+
 fn cap_handoff_outcome(outcome: ToolCallResult, max_output_chars: usize) -> ToolCallResult {
     output::cap_result(outcome, max_output_chars)
 }
@@ -1312,6 +1318,7 @@ impl ToolRuntimeExecutor {
                     selection_snapshot.as_ref(),
                     projected_native.as_ref(),
                     flags.enable_dynamic_tool,
+                    flags.disable_dynamic_tool_when_native_available,
                     flags.enable_bgtask,
                     call,
                 ) {
@@ -1338,6 +1345,7 @@ impl ToolRuntimeExecutor {
         selection_snapshot: Option<&rcode_protocol::NativeToolSelectionSnapshot>,
         projected_native: Option<&ProjectedNativeToolSet>,
         enable_dynamic_tool: bool,
+        disable_dynamic_tool_when_native_available: bool,
         enable_bgtask: bool,
         call: &ToolCallRequest,
     ) -> Result<FrozenCallAdmission, PreflightDenial> {
@@ -1460,17 +1468,18 @@ impl ToolRuntimeExecutor {
         if target_name == DYNAMIC_TOOL_BRIDGE_NAME {
             return denied_start("dynamic_tool cannot dispatch itself recursively".to_string());
         }
+        let target_in_epoch = epoch.is_some_and(|epoch| epoch.contains_name(&target_name));
+        let target_in_projected =
+            projected_native.is_some_and(|projected| projected.get(&target_name).is_some());
         if registry.is_reserved(&target_name) {
+            if disable_dynamic_tool_when_native_available && target_in_epoch {
+                return denied_start(native_tool_redirect_message(&target_name));
+            }
             return denied_start("dynamic_tool target is a reserved built-in name".to_string());
         }
         if overlay.is_hidden(&target_name) {
             return denied_start(
                 "dynamic_tool target is hidden by the inherited tool overlay".to_string(),
-            );
-        }
-        if epoch.is_some_and(|epoch| epoch.contains_name(&target_name)) {
-            return denied_start(
-                "dynamic_tool target is already pinned in the current tool epoch".to_string(),
             );
         }
         if allowed_tools.is_some_and(|allowed| !allowed.iter().any(|name| name == &target_name)) {
@@ -1484,6 +1493,10 @@ impl ToolRuntimeExecutor {
                 .and_then(|snapshot| snapshot.get(&target_name))
                 .is_some();
         let (target_tool, target_definition, bridge_deferred) = if target_is_deferred {
+            if disable_dynamic_tool_when_native_available && (target_in_epoch || target_in_projected)
+            {
+                return denied_start(native_tool_redirect_message(&target_name));
+            }
             let resolved = match (deferred_snapshot, selection_snapshot) {
                 (Some(deferred), Some(selections)) => {
                     self.bound_dynamic_tool_handle().and_then(|bound_bridge| {
@@ -1492,6 +1505,7 @@ impl ToolRuntimeExecutor {
                             registry,
                             &bound_bridge,
                             enable_dynamic_tool,
+                            disable_dynamic_tool_when_native_available,
                             deferred,
                             selections,
                             projected_native,
@@ -1512,6 +1526,9 @@ impl ToolRuntimeExecutor {
             let deferred_pin = Some((target_name.clone(), version, target_def.clone()));
             (tool, target_def, deferred_pin)
         } else {
+            if target_in_epoch {
+                return denied_start(native_tool_redirect_message(&target_name));
+            }
             if !overlay.added().any(|(added, _)| added == target_name.as_str()) {
                 return denied_start(
                     "dynamic_tool target is not a dispatchable explicit overlay addition"
@@ -2005,7 +2022,17 @@ impl ToolRuntimeExecutor {
                     )
                     .await;
             }
+            let target_in_epoch = epoch.as_ref().is_some_and(|e| e.contains_name(&target_name));
+            let target_in_projected = projected_native
+                .as_ref()
+                .is_some_and(|projected| projected.get(&target_name).is_some());
             if registry.is_reserved(&target_name) {
+                let message =
+                    if flags.disable_dynamic_tool_when_native_available && target_in_epoch {
+                        native_tool_redirect_message(&target_name)
+                    } else {
+                        "dynamic_tool target is a reserved built-in name".to_string()
+                    };
                 return self
                     .reject_pre_capture_with_start(
                         scope,
@@ -2013,7 +2040,7 @@ impl ToolRuntimeExecutor {
                         &presentation,
                         &id,
                         &name,
-                        "dynamic_tool target is a reserved built-in name".to_string(),
+                        message,
                         started,
                     )
                     .await;
@@ -2030,22 +2057,6 @@ impl ToolRuntimeExecutor {
                         started,
                     )
                     .await;
-            }
-            if let Some(epoch) = epoch.as_ref() {
-                if epoch.contains_name(&target_name) {
-                    return self
-                        .reject_pre_capture_with_start(
-                            scope,
-                            caller,
-                            &presentation,
-                            &id,
-                            &name,
-                            "dynamic_tool target is already pinned in the current tool epoch"
-                                .to_string(),
-                            started,
-                        )
-                        .await;
-                }
             }
             if let Some(allowed) = target_allowed_tools.as_ref() {
                 if !allowed.iter().any(|allowed_name| allowed_name == &target_name) {
@@ -2070,6 +2081,35 @@ impl ToolRuntimeExecutor {
                     .as_ref()
                     .and_then(|snapshot| snapshot.get(&target_name))
                     .is_some();
+            if target_is_deferred
+                && flags.disable_dynamic_tool_when_native_available
+                && (target_in_epoch || target_in_projected)
+            {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        native_tool_redirect_message(&target_name),
+                        started,
+                    )
+                    .await;
+            }
+            if !target_is_deferred && target_in_epoch {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        native_tool_redirect_message(&target_name),
+                        started,
+                    )
+                    .await;
+            }
             let frozen_bridge = plan.frozen().and_then(|admission| {
                 admission
                     .bridge
@@ -2095,6 +2135,7 @@ impl ToolRuntimeExecutor {
                                 &registry,
                                 &bound_bridge,
                                 flags.enable_dynamic_tool,
+                                flags.disable_dynamic_tool_when_native_available,
                                 deferred,
                                 selections,
                                 projected_native.as_ref(),
@@ -2741,26 +2782,29 @@ impl ToolRuntimeExecutor {
                     .is_some_and(|(_, definition, version)| {
                         version == pinned_version && definition == pinned_definition
                     }),
-                (McpInvocationRoute::Bridge, Some(deferred), Some(selections)) => self
-                    .bound_dynamic_tool_handle()
-                    .and_then(|bound_bridge| {
-                        deferred::resolve_bridge_target(
-                            scope,
-                            &registry,
-                            &bound_bridge,
-                            self.tool_flags.sample().enable_dynamic_tool,
-                            deferred,
-                            selections,
-                            projected_native.as_ref(),
-                            live_epoch,
-                            &live_overlay,
-                            live_allowed_tools.as_deref(),
-                            &target_name,
-                        )
-                    })
-                    .is_some_and(|(_, definition, version)| {
-                        version == pinned_version && definition == pinned_definition
-                    }),
+                (McpInvocationRoute::Bridge, Some(deferred), Some(selections)) => {
+                    let live_flags = self.tool_flags.sample();
+                    self.bound_dynamic_tool_handle()
+                        .and_then(|bound_bridge| {
+                            deferred::resolve_bridge_target(
+                                scope,
+                                &registry,
+                                &bound_bridge,
+                                live_flags.enable_dynamic_tool,
+                                live_flags.disable_dynamic_tool_when_native_available,
+                                deferred,
+                                selections,
+                                projected_native.as_ref(),
+                                live_epoch,
+                                &live_overlay,
+                                live_allowed_tools.as_deref(),
+                                &target_name,
+                            )
+                        })
+                        .is_some_and(|(_, definition, version)| {
+                            version == pinned_version && definition == pinned_definition
+                        })
+                }
                 _ => false,
             };
             if !name_matches || !rechecked {

@@ -811,6 +811,8 @@ struct RawToolRuntimeConfig {
     #[serde(default, deserialize_with = "present_value")]
     enable_dynamic_tool: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
+    disable_dynamic_tool_when_native_available: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
     enable_result_capture: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     enable_result_read: Option<Value>,
@@ -880,6 +882,12 @@ impl RawToolRuntimeConfig {
                 .map_err(|_| ConfigReadError::Section)?,
             None => defaults.enable_dynamic_tool,
         };
+        let disable_dynamic_tool_when_native_available =
+            match self.disable_dynamic_tool_when_native_available {
+                Some(value) => serde_json::from_value::<bool>(value)
+                    .map_err(|_| ConfigReadError::Section)?,
+                None => defaults.disable_dynamic_tool_when_native_available,
+            };
         let enable_result_capture = match self.enable_result_capture {
             Some(value) => serde_json::from_value::<bool>(value)
                 .map_err(|_| ConfigReadError::Section)?,
@@ -931,6 +939,7 @@ impl RawToolRuntimeConfig {
             enable_builtin_fs,
             enable_bgtask,
             enable_dynamic_tool,
+            disable_dynamic_tool_when_native_available,
             enable_result_capture,
             enable_result_read,
             edit_mode,
@@ -1029,6 +1038,8 @@ pub struct ToolRuntimeConfig {
     pub enable_bgtask: bool,
     /// Exposes the `dynamic_tool` bridge for explicit overlay additions when true.
     pub enable_dynamic_tool: bool,
+    /// Rejects `dynamic_tool` calls targeting a tool already injected natively into context when true.
+    pub disable_dynamic_tool_when_native_available: bool,
     /// Captures oversized deliverable tool results as artifact references when true.
     pub enable_result_capture: bool,
     /// Allows reading captured artifact results through `artifact://` when true.
@@ -1063,6 +1074,7 @@ impl Default for ToolRuntimeConfig {
             enable_builtin_fs: true,
             enable_bgtask: true,
             enable_dynamic_tool: true,
+            disable_dynamic_tool_when_native_available: true,
             enable_result_capture: true,
             enable_result_read: true,
             edit_mode: EditMode::Sloppy,

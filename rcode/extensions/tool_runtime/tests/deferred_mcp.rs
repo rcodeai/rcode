@@ -555,3 +555,85 @@ async fn bridge_interruption_known_result_and_after_write_preserve_outer_identit
     assert_eq!(unknown.name, DYNAMIC_TOOL_BRIDGE_NAME);
     assert!(unknown.is_error);
 }
+
+#[tokio::test]
+async fn disable_dynamic_tool_when_native_available_redirects_by_default_and_allows_when_false() {
+    // Default (true): dynamic_tool stays visible, but calling a natively projected deferred tool
+    // via dynamic_tool is rejected with a clear instruction to invoke the native tool directly.
+    let dir = TempDir::new().unwrap();
+    let (root, _ext, registry, probe, _deferred, selections, _mode_policy) =
+        setup_deferred(dir.path().to_path_buf(), 4_096, false).await;
+    assert!(registry.get(DYNAMIC_TOOL_BRIDGE_NAME).is_some());
+    let sel = selections.snapshot().get("mcp_alpha").unwrap().clone();
+    let projected = ProjectedNativeToolSet::new(vec![sel]).unwrap();
+
+    let scope = caller(&root);
+    scope.set_local(&keys::TOOL_CACHE_EPOCH, bridge_epoch(&registry));
+    scope.set_local(&keys::TOOL_PROJECTED_NATIVE, projected);
+    let denied = execute(
+        &scope,
+        vec![call(
+            "d-native-default",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({"name": "mcp_alpha", "arguments": {}}),
+        )],
+    )
+    .await;
+    assert!(denied[0].is_error);
+    assert!(
+        denied[0]
+            .output
+            .contains("tool 'mcp_alpha' is already available natively; invoke 'mcp_alpha' directly instead of dynamic_tool"),
+        "unexpected redirect error: {}",
+        denied[0].output
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+
+    // Configured false: dynamic_tool stays visible and calling the natively projected Auto-mode
+    // deferred tool via dynamic_tool is permitted.
+    let overrides = json!({
+        "enable_bgtask": false,
+        "enable_dynamic_tool": true,
+        "disable_dynamic_tool_when_native_available": false
+    });
+    let root2 = Scope::new_root(config_document(section_with(dir.path(), overrides)));
+    let _ext2 = init(&root2).await;
+    let mode_policy2: Arc<dyn DeferredToolPresentationPolicy> =
+        Arc::new(ModePolicy(Mutex::new(DeferredToolMode::Auto)));
+    root2
+        .register_service::<dyn DeferredToolPresentationPolicy>(mode_policy2)
+        .unwrap();
+    let registry2 = common::registry(&root2);
+    assert!(registry2.get(DYNAMIC_TOOL_BRIDGE_NAME).is_some());
+    let probe2 = Arc::new(ProbeTool::new("mcp_alpha", false));
+    let decl2 = DeferredToolDeclaration::new(probe2.clone(), probe2.def()).unwrap();
+    let deferred2 = DeferredToolSet::new();
+    let owner2 = deferred2.create_owner();
+    deferred2.replace_owner(&registry2, &owner2, vec![decl2]).unwrap();
+    let selections2 = NativeToolSelections::new(rcode_protocol::SessionId::new("session-1"));
+    selections2
+        .select(&deferred2.get("mcp_alpha").unwrap(), None)
+        .unwrap();
+    root2.set_local(&keys::TOOL_DEFERRED, deferred2);
+    root2.set_local(&keys::NATIVE_TOOL_SELECTIONS, selections2.clone());
+    let sel2 = selections2.snapshot().get("mcp_alpha").unwrap().clone();
+    let projected2 = ProjectedNativeToolSet::new(vec![sel2]).unwrap();
+
+    let scope2 = caller(&root2);
+    scope2.set_local(&keys::TOOL_CACHE_EPOCH, bridge_epoch(&registry2));
+    scope2.set_local(&keys::TOOL_PROJECTED_NATIVE, projected2);
+    let allowed = execute(
+        &scope2,
+        vec![call(
+            "d-native-allowed",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({"name": "mcp_alpha", "arguments": {}}),
+        )],
+    )
+    .await;
+    assert!(!allowed[0].is_error, "{}", allowed[0].output);
+    assert_eq!(probe2.calls.load(Ordering::SeqCst), 1);
+    let bindings = probe2.bindings.lock().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].as_ref().unwrap().0, McpInvocationRoute::Bridge);
+}

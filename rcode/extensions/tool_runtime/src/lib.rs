@@ -225,6 +225,7 @@ impl EditModeSampler {
 pub(crate) struct ToolFlags {
     pub(crate) enable_bgtask: bool,
     pub(crate) enable_dynamic_tool: bool,
+    pub(crate) disable_dynamic_tool_when_native_available: bool,
     pub(crate) enable_result_capture: bool,
     pub(crate) enable_result_read: bool,
     pub(crate) default_read_chars: usize,
@@ -236,6 +237,8 @@ impl Default for ToolFlags {
         Self {
             enable_bgtask: configuration.enable_bgtask,
             enable_dynamic_tool: configuration.enable_dynamic_tool,
+            disable_dynamic_tool_when_native_available: configuration
+                .disable_dynamic_tool_when_native_available,
             enable_result_capture: configuration.enable_result_capture,
             enable_result_read: configuration.enable_result_read,
             default_read_chars: configuration.default_read_chars,
@@ -270,6 +273,8 @@ impl ToolFlagSampler {
         let flags = ToolFlags {
             enable_bgtask: configuration.enable_bgtask,
             enable_dynamic_tool: configuration.enable_dynamic_tool,
+            disable_dynamic_tool_when_native_available: configuration
+                .disable_dynamic_tool_when_native_available,
             enable_result_capture: configuration.enable_result_capture,
             enable_result_read: configuration.enable_result_read,
             default_read_chars: configuration.default_read_chars,
@@ -1300,6 +1305,7 @@ mod tests {
             ToolFlags {
                 enable_bgtask: true,
                 enable_dynamic_tool: true,
+                disable_dynamic_tool_when_native_available: true,
                 enable_result_capture: true,
                 enable_result_read: true,
                 default_read_chars: 8_000,
@@ -1327,6 +1333,10 @@ mod tests {
             .expect("tool_runtime section");
         section.insert("enable_bgtask".to_string(), json!(false));
         section.insert("enable_dynamic_tool".to_string(), json!(false));
+        section.insert(
+            "disable_dynamic_tool_when_native_available".to_string(),
+            json!(false),
+        );
         section.insert("enable_result_capture".to_string(), json!(false));
         section.insert("enable_result_read".to_string(), json!(false));
         let outcome = authority
@@ -1340,6 +1350,7 @@ mod tests {
             ToolFlags {
                 enable_bgtask: false,
                 enable_dynamic_tool: false,
+                disable_dynamic_tool_when_native_available: false,
                 enable_result_capture: false,
                 enable_result_read: false,
                 default_read_chars: 8_000,
@@ -1379,6 +1390,7 @@ mod tests {
             ToolFlags {
                 enable_bgtask: false,
                 enable_dynamic_tool: true,
+                disable_dynamic_tool_when_native_available: true,
                 enable_result_capture: false,
                 enable_result_read: false,
                 default_read_chars: 8_000,

@@ -28,6 +28,8 @@ const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
 const ENABLE_BGTASK_FIELD: FieldKey = FieldKey::new("enable_bgtask");
 const ENABLE_DYNAMIC_TOOL_FIELD: FieldKey = FieldKey::new("enable_dynamic_tool");
+const DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD: FieldKey =
+    FieldKey::new("disable_dynamic_tool_when_native_available");
 const ENABLE_RESULT_CAPTURE_FIELD: FieldKey = FieldKey::new("enable_result_capture");
 const ENABLE_RESULT_READ_FIELD: FieldKey = FieldKey::new("enable_result_read");
 const EDIT_MODE_FIELD: FieldKey = FieldKey::new("edit_mode");
@@ -38,7 +40,7 @@ const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 18] = [
+const DECLARED_FIELDS: [FieldKey; 19] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
@@ -49,6 +51,7 @@ const DECLARED_FIELDS: [FieldKey; 18] = [
     ENABLE_BUILTIN_FS_FIELD,
     ENABLE_BGTASK_FIELD,
     ENABLE_DYNAMIC_TOOL_FIELD,
+    DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD,
     ENABLE_RESULT_CAPTURE_FIELD,
     ENABLE_RESULT_READ_FIELD,
     EDIT_MODE_FIELD,
@@ -79,6 +82,10 @@ const ENABLE_BGTASK_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_bgtask"]);
 const ENABLE_DYNAMIC_TOOL_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_dynamic_tool"]);
+const DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PATH: FieldPath = FieldPath::new(&[
+    "tool_runtime",
+    "disable_dynamic_tool_when_native_available",
+]);
 const ENABLE_RESULT_CAPTURE_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_result_capture"]);
 const ENABLE_RESULT_READ_PATH: FieldPath =
@@ -112,6 +119,8 @@ const ENABLE_BGTASK_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_bgtask");
 const ENABLE_DYNAMIC_TOOL_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_dynamic_tool");
+const DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.disable_dynamic_tool_when_native_available");
 const ENABLE_RESULT_CAPTURE_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_result_capture");
 const ENABLE_RESULT_READ_DEFAULT: FactKey<bool> =
@@ -149,6 +158,8 @@ const ENABLE_BGTASK_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_bgtask");
 const ENABLE_DYNAMIC_TOOL_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_dynamic_tool");
+const DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.disable_dynamic_tool_when_native_available");
 const ENABLE_RESULT_CAPTURE_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_result_capture");
 const ENABLE_RESULT_READ_FINAL: FactKey<bool> =
@@ -190,6 +201,11 @@ const ENABLE_BGTASK_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_bgtask", ENABLE_BGTASK_PATH);
 const ENABLE_DYNAMIC_TOOL_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_dynamic_tool", ENABLE_DYNAMIC_TOOL_PATH);
+const DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PRESENTATION: PresentationKey =
+    PresentationKey::new(
+        "tool_runtime.disable_dynamic_tool_when_native_available",
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PATH,
+    );
 const ENABLE_RESULT_CAPTURE_PRESENTATION: PresentationKey = PresentationKey::new(
     "tool_runtime.enable_result_capture",
     ENABLE_RESULT_CAPTURE_PATH,
@@ -436,6 +452,17 @@ Synthetic example (illustrative only):
 enable_dynamic_tool = false
 ```"#;
 
+const DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_GUIDE: &str = r#"`disable_dynamic_tool_when_native_available` controls whether `dynamic_tool` rejects calls targeting a tool that is already injected natively into context. It defaults to `true`.
+
+This setting does not change `dynamic_tool` visibility in the tool registry or tool epoch. When enabled, calling `dynamic_tool` for a tool already present in the bound tool epoch or projected native tool set is rejected with a direct instruction to call the native tool instead; MCP tools explicitly configured with `tool_mode = "dynamic"` are never injected natively and remain callable via `dynamic_tool`. A committed change applies to future invocations without a restart.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+disable_dynamic_tool_when_native_available = false
+```"#;
+
 const ENABLE_RESULT_CAPTURE_GUIDE: &str = r#"`enable_result_capture` captures oversized deliverable tool results as `artifact://ID` references. It defaults to `true`; disable it to bypass all capture staging, storage, and locator generation while retaining ordinary output truncation.
 
 Disabling capture does not delete stored artifacts, does not disable `enable_result_read` (reads of artifacts stored earlier can still be enabled), and never blocks ordinary files. A committed change applies to future invocations without a restart; accepted work and stored data are preserved.
@@ -502,6 +529,8 @@ impl OwnerBindings {
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
             enable_bgtask: *evaluation.get(&ENABLE_BGTASK_FINAL)?,
             enable_dynamic_tool: *evaluation.get(&ENABLE_DYNAMIC_TOOL_FINAL)?,
+            disable_dynamic_tool_when_native_available: *evaluation
+                .get(&DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FINAL)?,
             enable_result_capture: *evaluation.get(&ENABLE_RESULT_CAPTURE_FINAL)?,
             enable_result_read: *evaluation.get(&ENABLE_RESULT_READ_FINAL)?,
             edit_mode: *evaluation.get(&EDIT_MODE_FINAL)?,
@@ -567,6 +596,13 @@ impl OwnerBindings {
         if let Some(value) = object.get(ENABLE_DYNAMIC_TOOL_FIELD.name()) {
             configuration.enable_dynamic_tool =
                 parse_bool(value, context, ENABLE_DYNAMIC_TOOL_FIELD.name())?;
+        }
+        if let Some(value) = object.get(DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD.name()) {
+            configuration.disable_dynamic_tool_when_native_available = parse_bool(
+                value,
+                context,
+                DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD.name(),
+            )?;
         }
         if let Some(value) = object.get(ENABLE_RESULT_CAPTURE_FIELD.name()) {
             configuration.enable_result_capture =
@@ -715,6 +751,15 @@ pub(crate) fn register(
         ENABLE_DYNAMIC_TOOL_FINAL,
         default_enable_dynamic_tool,
         enable_dynamic_tool,
+    )?;
+    register_field(
+        &registration,
+        context,
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD,
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_DEFAULT,
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FINAL,
+        default_disable_dynamic_tool_when_native_available,
+        disable_dynamic_tool_when_native_available,
     )?;
     register_field(
         &registration,
@@ -889,6 +934,13 @@ fn declaration() -> OwnerDeclaration {
                 ENABLE_DYNAMIC_TOOL_PATH,
                 ENABLE_DYNAMIC_TOOL_FINAL,
                 ENABLE_DYNAMIC_TOOL_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD,
+                DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PATH,
+                DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FINAL,
+                DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_DEFAULT,
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
@@ -1113,6 +1165,16 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         ENABLE_DYNAMIC_TOOL_FIELD,
         ENABLE_DYNAMIC_TOOL_DEFAULT,
         ENABLE_DYNAMIC_TOOL_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PRESENTATION,
+        "reject dynamic_tool calls when the target tool is already available natively",
+        Some(DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_GUIDE),
+        Some(InputSyntax::Bool),
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD,
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_DEFAULT,
+        DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FINAL,
     )?;
     register_presentation(
         registration,
@@ -1389,6 +1451,17 @@ fn present(
             ENABLE_DYNAMIC_TOOL_FIELD,
             ENABLE_DYNAMIC_TOOL_DEFAULT,
             ENABLE_DYNAMIC_TOOL_FINAL,
+            project_bool,
+        );
+    }
+    if selected == DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_PRESENTATION,
+            DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD,
+            DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_DEFAULT,
+            DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FINAL,
             project_bool,
         );
     }
@@ -1680,6 +1753,13 @@ fn default_enable_dynamic_tool(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> Cor
     Ok(ToolRuntimeConfig::default().enable_dynamic_tool)
 }
 
+fn default_disable_dynamic_tool_when_native_available(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().disable_dynamic_tool_when_native_available)
+}
+
 fn default_enable_result_capture(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
     Ok(ToolRuntimeConfig::default().enable_result_capture)
 }
@@ -1838,6 +1918,19 @@ fn enable_dynamic_tool(
         inputs,
         &ENABLE_DYNAMIC_TOOL_FIELD,
         &ENABLE_DYNAMIC_TOOL_DEFAULT,
+        parse_bool,
+    )
+}
+
+fn disable_dynamic_tool_when_native_available(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_FIELD,
+        &DISABLE_DYNAMIC_TOOL_WHEN_NATIVE_AVAILABLE_DEFAULT,
         parse_bool,
     )
 }
@@ -2162,6 +2255,7 @@ mod tests {
             "enable_builtin_fs": true,
             "enable_bgtask": true,
             "enable_dynamic_tool": true,
+            "disable_dynamic_tool_when_native_available": true,
             "enable_result_capture": true,
             "enable_result_read": true,
             "edit_mode": "sloppy",
@@ -2336,6 +2430,7 @@ mod tests {
         for name in [
             "tool_runtime.enable_bgtask",
             "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.disable_dynamic_tool_when_native_available",
             "tool_runtime.enable_result_capture",
             "tool_runtime.enable_result_read",
         ] {
@@ -2435,7 +2530,7 @@ mod tests {
         use rcode_core::ConfigPath;
 
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 18);
+        assert_eq!(declaration.fields.len(), 19);
         for field in &declaration.fields {
             let expected_workspace = matches!(
                 field.key,
@@ -2507,7 +2602,7 @@ mod tests {
     #[test]
     fn edit_session_fields_are_new_session_and_other_fields_are_next_use() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 18);
+        assert_eq!(declaration.fields.len(), 19);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
         assert!(declaration.fields.iter().all(|field| {
@@ -2568,6 +2663,7 @@ mod tests {
             "tool_runtime.enable_builtin_fs",
             "tool_runtime.enable_bgtask",
             "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.disable_dynamic_tool_when_native_available",
             "tool_runtime.enable_result_capture",
             "tool_runtime.enable_result_read",
             "tool_runtime.enable_builtin_subagent_tool",
@@ -2612,6 +2708,7 @@ mod tests {
             "tool_runtime.enable_builtin_fs",
             "tool_runtime.enable_bgtask",
             "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.disable_dynamic_tool_when_native_available",
             "tool_runtime.enable_result_capture",
             "tool_runtime.enable_result_read",
             "tool_runtime.edit_mode",
@@ -2643,7 +2740,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 13);
+        assert_eq!(rows.len(), 14);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -2676,6 +2773,7 @@ mod tests {
         for name in [
             "tool_runtime.enable_bgtask",
             "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.disable_dynamic_tool_when_native_available",
             "tool_runtime.enable_result_capture",
             "tool_runtime.enable_result_read",
         ] {

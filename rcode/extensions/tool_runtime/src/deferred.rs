@@ -161,6 +161,7 @@ pub(crate) fn resolve_bridge_target(
     registry: &ToolRegistry,
     bound_bridge: &Arc<dyn Tool>,
     enable_dynamic_tool: bool,
+    disable_dynamic_tool_when_native_available: bool,
     deferred: &DeferredToolSnapshot,
     selections: &NativeToolSelectionSnapshot,
     projected: Option<&ProjectedNativeToolSet>,
@@ -169,9 +170,11 @@ pub(crate) fn resolve_bridge_target(
     allowlist: Option<&[String]>,
     target_name: &str,
 ) -> Option<(Arc<dyn Tool>, ToolDefinition, u64)> {
+    let blocked_by_native = disable_dynamic_tool_when_native_available
+        && (epoch.is_some_and(|epoch| epoch.contains_name(target_name))
+            || projected.is_some_and(|projected| projected.get(target_name).is_some()));
     if policy_mode(scope, target_name) == DeferredToolMode::Native
-        || epoch.is_some_and(|epoch| epoch.contains_name(target_name))
-        || projected.is_some_and(|projected| projected.get(target_name).is_some())
+        || blocked_by_native
         || !bridge_available(
             scope,
             registry,
@@ -299,11 +302,13 @@ mod tests {
         let epoch = ToolCacheEpoch::new(1, registry.generation(), vec![StubTool("other").definition()]).unwrap();
         assert!(resolve_direct_native(&root, &registry, &ds, &ss, &p, Some(&epoch), &overlay, None, "deferred_x").is_some());
 
-        // P-projected target cannot go through bridge; bridge target mode Native is rejected.
-        assert!(resolve_bridge_target(&root, &registry, &bridge, true, &ds, &ss, Some(&p), None, &overlay, None, "deferred_x").is_none());
-        assert!(resolve_bridge_target(&root, &registry, &bridge, true, &ds, &ss, None, None, &overlay, None, "deferred_x").is_some());
+        // P-projected target cannot go through bridge when disable_dynamic_tool_when_native_available=true.
+        assert!(resolve_bridge_target(&root, &registry, &bridge, true, true, &ds, &ss, Some(&p), None, &overlay, None, "deferred_x").is_none());
+        // When disable_dynamic_tool_when_native_available=false, P-projected target may still use bridge in Auto mode.
+        assert!(resolve_bridge_target(&root, &registry, &bridge, true, false, &ds, &ss, Some(&p), None, &overlay, None, "deferred_x").is_some());
+        assert!(resolve_bridge_target(&root, &registry, &bridge, true, true, &ds, &ss, None, None, &overlay, None, "deferred_x").is_some());
         // Bridge requires epoch membership for the bridge itself when epoch is bound.
         let bridge_epoch = ToolCacheEpoch::new(2, registry.generation(), vec![StubTool("other").definition()]).unwrap();
-        assert!(resolve_bridge_target(&root, &registry, &bridge, true, &ds, &ss, None, Some(&bridge_epoch), &overlay, None, "deferred_x").is_none());
+        assert!(resolve_bridge_target(&root, &registry, &bridge, true, true, &ds, &ss, None, Some(&bridge_epoch), &overlay, None, "deferred_x").is_none());
     }
 }

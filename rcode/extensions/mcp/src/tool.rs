@@ -375,20 +375,28 @@ impl McpTool {
                 if !matches!(mode, DeferredToolMode::Auto | DeferredToolMode::Dynamic) {
                     return None;
                 }
+                let disable_when_native = scope
+                    .config()
+                    .raw_section("tool_runtime")
+                    .and_then(|section| section.get("disable_dynamic_tool_when_native_available"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let epoch: Option<ToolCacheEpoch> =
                     scope.get_inherited(&keys::TOOL_CACHE_EPOCH).ok().flatten();
                 if let Some(epoch) = &epoch {
-                    if epoch.contains_name(&self.tool_name)
-                        || !epoch.contains_name(DYNAMIC_TOOL_BRIDGE_NAME)
+                    if !epoch.contains_name(DYNAMIC_TOOL_BRIDGE_NAME)
+                        || (disable_when_native && epoch.contains_name(&self.tool_name))
                     {
                         return None;
                     }
                 }
-                let projected: Option<ProjectedNativeToolSet> =
-                    scope.get_inherited(&keys::TOOL_PROJECTED_NATIVE).ok().flatten();
-                if let Some(projected) = &projected {
-                    if projected.get(&self.tool_name).is_some() {
-                        return None;
+                if disable_when_native {
+                    let projected: Option<ProjectedNativeToolSet> =
+                        scope.get_inherited(&keys::TOOL_PROJECTED_NATIVE).ok().flatten();
+                    if let Some(projected) = &projected {
+                        if projected.get(&self.tool_name).is_some() {
+                            return None;
+                        }
                     }
                 }
                 // Class-B bridge availability: canonical registered `dynamic_tool` handle,

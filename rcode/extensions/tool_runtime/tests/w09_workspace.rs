@@ -300,6 +300,7 @@ async fn w09_verified_graph_field_scopes_and_policy_wire_contract() {
         "enable_builtin_fs",
         "enable_bgtask",
         "enable_dynamic_tool",
+        "disable_dynamic_tool_when_native_available",
         "enable_result_capture",
         "enable_result_read",
         "file_policy",
