@@ -1014,23 +1014,29 @@ fn parse_params<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
 
 fn fixed_value_error() -> RpcError { RpcError::operation_failed(None) }
 
-/// Fixed JSON-RPC error vocabulary; values and underlying diagnostics are never reflected.
+/// JSON-RPC error vocabulary; protocol errors stay fixed and business CoreErrors project safe Display text.
 #[derive(Debug, Clone, Serialize)]
 struct RpcError {
     code: i64,
-    message: &'static str,
+    message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<Value>,
 }
 impl RpcError {
-    fn new(code: i64, message: &'static str) -> Self { Self { code, message, data: None } }
+    fn new(code: i64, message: &'static str) -> Self { Self { code, message: message.to_string(), data: None } }
     fn parse_error() -> Self { Self::new(-32700, "Parse error") }
     fn invalid_request() -> Self { Self::new(-32600, "Invalid Request") }
     fn method_not_found() -> Self { Self::new(-32601, "Method not found") }
     fn invalid_params() -> Self { Self::new(-32602, "Invalid params") }
     fn internal() -> Self { Self::new(-32603, "Internal error") }
     fn operation_failed(operation_id: Option<&OperationId>) -> Self {
-        Self { code: -32000, message: "Operation failed", data: operation_id.map(|id| json!({"operation_id": id})) }
+        Self { code: -32000, message: "Operation failed".to_string(), data: operation_id.map(|id| json!({"operation_id": id})) }
+    }
+    fn business_failed(error: &CoreError, operation_id: Option<&OperationId>) -> Self {
+        let message = rcode_protocol::redact_upstream_diagnostic(&error.to_string(), &[], 8192)
+            .filter(|reason| !reason.trim().is_empty() && reason.len() <= 8192)
+            .unwrap_or_else(|| "Operation failed".to_string());
+        Self { code: -32000, message, data: operation_id.map(|id| json!({"operation_id": id})) }
     }
     fn rate_limited() -> Self { Self::new(-32029, "Rate limit exceeded") }
     fn capacity() -> Self { Self::new(-32030, "Request capacity exceeded") }
@@ -1217,7 +1223,7 @@ async fn balance_rebalance(
     let ModelProviderParams { provider } = fixed_params(params)?;
     let service = root.service::<dyn BalanceService>().ok_or_else(fixed_value_error)?;
     if provider.is_some() {
-        service.show(root, provider.as_deref(), None).await.map_err(|_| fixed_value_error())?;
+        service.show(root, provider.as_deref(), None).await.map_err(|error| RpcError::business_failed(&error, None))?;
     }
     let (operation_id, operation) = operation_context(root, source)?;
     let completion = operation.take_completion();
@@ -1260,7 +1266,7 @@ struct UsageParams {
     refresh: bool,
 }
 
-fn action_error(operation_id: &OperationId, _error: CoreError) -> RpcError { RpcError::operation_failed(Some(operation_id)) }
+fn action_error(operation_id: &OperationId, error: CoreError) -> RpcError { RpcError::business_failed(&error, Some(operation_id)) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1714,7 +1720,7 @@ async fn dispatch(
         "workspace.list" => {
             strict_empty(params)?;
             let storage = root_scope.service::<dyn WorkspaceStorage>().ok_or_else(fixed_value_error)?;
-            let entries = storage.list().await.map_err(|_| fixed_value_error())?;
+            let entries = storage.list().await.map_err(|error| RpcError::business_failed(&error, None))?;
             let rows: Vec<Value> = entries.into_iter().map(|entry| json!({
                 "workspace_id": entry.id,
                 "directory": entry.directory,
@@ -1758,7 +1764,7 @@ async fn dispatch(
         }
         "session.stored.list" => {
             fixed_params::<EmptyParams>(params)?;
-            status_api::list_stored(scope).await.map_err(|_| fixed_value_error())
+            status_api::list_stored(scope).await.map_err(|error| RpcError::business_failed(&error, None))
         }
         "session.attach" => {
             let SessionParams { session_id } = fixed_params(params)?;
@@ -1884,14 +1890,14 @@ async fn dispatch(
             let usage = root_scope.service::<ProviderRegistry>()
                 .and_then(|registry| registry.usage()).ok_or_else(fixed_value_error)?;
             let snapshot = usage.query(root_scope, provider.as_deref(), refresh).await
-                .map_err(|_| fixed_value_error())?;
+                .map_err(|error| RpcError::business_failed(&error, None))?;
             serde_json::to_value(snapshot).map_err(|_| RpcError::internal())
         }
         "balance.show" => {
             let ModelProviderParams { provider } = fixed_params(params)?;
             let service = root_scope.service::<dyn BalanceService>().ok_or_else(fixed_value_error)?;
             let groups = service.show(root_scope, provider.as_deref(), None).await
-                .map_err(|_| fixed_value_error())?;
+                .map_err(|error| RpcError::business_failed(&error, None))?;
             serde_json::to_value(groups).map_err(|_| RpcError::internal())
         }
         "balance.rebalance" => balance_rebalance(root_scope, state.source, params).await,
@@ -1937,7 +1943,7 @@ async fn dispatch(
             let targets = controller
                 .list_injection_targets(&session_id)
                 .await
-                .map_err(|_| fixed_value_error())?;
+                .map_err(|error| RpcError::business_failed(&error, None))?;
             serde_json::to_value(targets).map_err(|_| RpcError::internal())
         }
         "turn.injection.list" => {
@@ -1951,7 +1957,7 @@ async fn dispatch(
             let pending = controller
                 .list_injections(&target)
                 .await
-                .map_err(|_| fixed_value_error())?;
+                .map_err(|error| RpcError::business_failed(&error, None))?;
             serde_json::to_value(pending).map_err(|_| RpcError::internal())
         }
         "turn.injection.enqueue" => {
@@ -2488,7 +2494,7 @@ async fn command_execute(
             let output = registry
                 .execute(scope, None, &context, prepared)
                 .await
-                .map_err(|_| RpcError::operation_failed(None))?;
+                .map_err(|error| RpcError::business_failed(&error, None))?;
             serde_json::to_value(output).map_err(|_| RpcError::internal())
         }
         CommandKind::Action => {
@@ -2501,7 +2507,7 @@ async fn command_execute(
                     };
                     serde_json::to_value(result).map_err(|_| RpcError::internal())
                 }
-                Err(_) => Err(RpcError::operation_failed(Some(&operation_id))),
+                Err(error) => Err(RpcError::business_failed(&error, Some(&operation_id))),
             }
         }
         CommandKind::Caller => {
@@ -4386,7 +4392,7 @@ mod tests {
         let wire = serde_json::to_value(err).unwrap();
         assert_eq!(wire["code"], -32000);
         assert!(wire["data"]["operation_id"].is_string());
-        assert!(!wire.to_string().contains("private move failure"));
+        assert_eq!(wire["message"], "private move failure");
 
         assert_eq!(moves.calls.lock().unwrap().len(), 1);
         let calls = moves.calls.lock().unwrap();
@@ -4478,5 +4484,53 @@ mod w10_preview_tests {
         connection.clear_preview_generation(8, "/w10-save");
         assert!(lock_or_recover(&connection.preview).current.is_none());
         assert!(!connection.matches_confirmation(8, "/w10-save"));
+    }
+
+    #[test]
+    fn business_failed_projects_safe_reason_and_preserves_correlation() {
+        let id: OperationId = serde_json::from_value(json!("op-test-1")).unwrap();
+        let error = RpcError::business_failed(&CoreError::Config("session is not idle".to_string()), Some(&id));
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["code"], -32000);
+        assert_eq!(wire["message"], "session is not idle");
+        assert_eq!(wire["data"], json!({"operation_id": id.as_str()}));
+
+        let uncorrelated = RpcError::business_failed(&CoreError::Config("upstream unavailable".to_string()), None);
+        let wire = serde_json::to_value(uncorrelated).unwrap();
+        assert_eq!(wire["code"], -32000);
+        assert!(wire.get("data").is_none());
+    }
+
+    #[test]
+    fn business_failed_redacts_credentials_and_falls_back_on_blank_reason() {
+        let error = RpcError::business_failed(
+            &CoreError::Config("request failed api_key=sk-supersecretvalue at https://user:pw@example.test/v1".to_string()),
+            None,
+        );
+        assert!(!error.message.contains("sk-supersecretvalue"));
+        assert!(!error.message.contains("pw@"));
+        assert_ne!(error.message, "Operation failed");
+
+        let blank = RpcError::business_failed(&CoreError::Config("   \t  ".to_string()), None);
+        assert_eq!(blank.message, "Operation failed");
+        assert_eq!(blank.code, -32000);
+    }
+
+    #[test]
+    fn fixed_protocol_errors_keep_exact_messages_and_omit_data() {
+        for (error, code, message) in [
+            (RpcError::parse_error(), -32700, "Parse error"),
+            (RpcError::invalid_request(), -32600, "Invalid Request"),
+            (RpcError::method_not_found(), -32601, "Method not found"),
+            (RpcError::invalid_params(), -32602, "Invalid params"),
+            (RpcError::internal(), -32603, "Internal error"),
+            (RpcError::rate_limited(), -32029, "Rate limit exceeded"),
+            (RpcError::capacity(), -32030, "Request capacity exceeded"),
+        ] {
+            let wire = serde_json::to_value(error).unwrap();
+            assert_eq!(wire, json!({"code": code, "message": message}));
+        }
+        let fallback = serde_json::to_value(RpcError::operation_failed(None)).unwrap();
+        assert_eq!(fallback, json!({"code": -32000, "message": "Operation failed"}));
     }
 }

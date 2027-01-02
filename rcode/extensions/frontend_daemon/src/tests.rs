@@ -3471,6 +3471,21 @@ fn assert_fixed_error(response: &Value, code: i64, message: &str) {
     );
 }
 
+fn assert_correlated_business_error<'a>(response: &'a Value, message: &str) -> &'a str {
+    assert_eq!(response["error"]["code"], json!(-32000));
+    assert_eq!(response["error"]["message"], json!(message));
+    assert!(response.get("result").is_none());
+    let data = response["error"]["data"]
+        .as_object()
+        .expect("failed admitted business action carries correlation");
+    assert_eq!(data.len(), 1, "only operation_id belongs in business error data");
+    let operation_id = data["operation_id"]
+        .as_str()
+        .expect("correlated operation id");
+    assert!(!operation_id.is_empty());
+    operation_id
+}
+
 
 // --- DMN-ACC-01 / DMN-EXC-04: two concurrent clients, ephemeral TCP endpoint ---
 
@@ -5305,13 +5320,11 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
         .await;
     let (invalid_role, invalid_role_notifications) =
         client.read_until_response(invalid_role_id).await;
-    assert_eq!(invalid_role["error"]["code"], json!(-32000));
-    assert_eq!(invalid_role["error"]["message"], json!("Operation failed"));
-    assert!(
-        invalid_role["error"]["data"]["operation_id"]
-            .as_str()
-            .is_some_and(|operation_id| !operation_id.is_empty())
-    );
+    assert_correlated_business_error(&invalid_role, "unknown or ineligible main role");
+    assert!(!invalid_role["error"]["message"]
+        .as_str()
+        .expect("error message string")
+        .contains("configuration error:"));
     assert!(invalid_role_notifications.is_empty());
     assert_eq!(controller.sessions().len(), 2);
 
@@ -12399,22 +12412,14 @@ async fn turn_retry_controller_rejection_is_correlated_without_turn_events() {
     controller.reject_next_retry(CoreError::Config("session is not idle".to_string()));
 
     let (rejected, mut notifications) = client.retry_turn(&session_id).await;
-    assert_eq!(rejected["error"]["code"], json!(-32000));
-    assert_eq!(rejected["error"]["message"], json!("Operation failed"));
-    let error_data = rejected["error"]["data"]
-        .as_object()
-        .expect("correlated action error data");
-    assert_eq!(error_data.len(), 1);
-    let operation_id = error_data["operation_id"]
-        .as_str()
-        .expect("correlated operation id")
-        .to_string();
-    assert!(!operation_id.is_empty());
+    let operation_id =
+        assert_correlated_business_error(&rejected, "session is not idle").to_string();
     assert!(
-        !rejected["error"]
-            .to_string()
-            .contains("session is not idle"),
-        "action errors must stay redacted"
+        !rejected["error"]["message"]
+            .as_str()
+            .expect("error message string")
+            .contains("configuration error:"),
+        "business errors use public Display, never diagnostic() wrappers"
     );
 
     let retries = controller.retries();
@@ -12445,6 +12450,317 @@ async fn turn_retry_controller_rejection_is_correlated_without_turn_events() {
 
     scope.request_shutdown();
     finish_run(serve_task).await.expect("stdio connection shutdown");
+}
+
+#[tokio::test]
+async fn business_core_errors_project_safe_display_and_keep_correlation() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+    let (session_id, _, _) = client.create_session_with_response("safe-business-errors").await;
+
+    // Fixed protocol and internal errors keep their exact fixed strings and omit data.
+    for (method, params, code, message) in [
+        ("unknown.business.method", json!({}), -32601, "Method not found"),
+        ("turn.retry", json!({}), -32602, "Invalid params"),
+        ("command.execute", json!({"input": "/missing-registry"}), -32000, "Operation failed"),
+        ("config.reload", json!({}), -32603, "Internal error"),
+    ] {
+        let id = client.send_request(method, params).await;
+        let (response, _) = client.read_until_response(id).await;
+        assert_fixed_error(&response, code, message);
+    }
+    client.write_raw_line(b"{unterminated-json").await;
+    let parse_error = client.read_next_frame().await;
+    assert_fixed_error(&parse_error, -32700, "Parse error");
+    client.write_raw_line(b"[]").await;
+    let invalid_request = client.read_next_frame().await;
+    assert_fixed_error(&invalid_request, -32600, "Invalid Request");
+
+    // Non-admitted CoreError query business failures state the reason without data.
+    let (injection_read, injection_notes) = {
+        let id = client
+            .send_request(
+                "turn.injection.list",
+                json!({
+                    "session_id": session_id,
+                    "agent_id": format!("{session_id}.agent-0"),
+                    "execution_id": "exec-not-live"
+                }),
+            )
+            .await;
+        client.read_until_response(id).await
+    };
+    assert_fixed_error(&injection_read, -32000, "injection target is closed");
+    assert!(injection_notes.is_empty());
+
+    let (subscribe, _) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.turn.started",
+                "session.turn.completed",
+            ],
+        )
+        .await;
+    assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session_id }));
+
+    let mut all_notes = Vec::new();
+    let mut expected_operation_ids = BTreeSet::new();
+
+    // (a) Paths, model/provider IDs, URLs and request/trace IDs survive while credentials and
+    // diagnostic() wrapper prefixes do not.
+    controller.reject_next_retry(CoreError::External {
+        extension: "upstream_provider".to_string(),
+        message: concat!(
+            "upstream failed path=/var/rcode/session.json model=anthropic/claude-sonnet-4 ",
+            "request_id=req-9f8e7d6c trace_id=trace-778899 limit=8192 ",
+            "url=https://api.example.test/v1/messages ",
+            "api_key=sk-live-1234567890abcdef https://bob:supersecretpass@cdn.example.test/m"
+        )
+        .to_string(),
+    });
+    let (safe, notes) = client.retry_turn(&session_id).await;
+    all_notes.extend(notes);
+    let expected_safe = concat!(
+        "upstream failed path=/var/rcode/session.json model=anthropic/claude-sonnet-4 ",
+        "request_id=req-9f8e7d6c trace_id=trace-778899 limit=8192 ",
+        "url=https://api.example.test/v1/messages ",
+        "api_key=[REDACTED] https://[REDACTED]@cdn.example.test/m"
+    );
+    let safe_operation =
+        assert_correlated_business_error(&safe, expected_safe).to_string();
+    assert!(!safe.to_string().contains("sk-live-1234567890abcdef"));
+    assert!(!safe.to_string().contains("supersecretpass"));
+    assert!(!safe.to_string().contains("extension 'upstream_provider' error:"));
+    expected_operation_ids.insert(safe_operation);
+
+    // (b) Controls and bidi format characters become inert single-line escapes, and the
+    // outbound NDJSON frame itself stays one physical line with no raw control bytes.
+    controller.reject_next_retry(CoreError::Config(
+        "alpha\nbeta\r\n\u{1b}[31mred\u{1b}[0m\tbell\u{7}\u{202e} tail api_key=ctrl-secret-987654"
+            .to_string(),
+    ));
+    let control_request = client
+        .send_request("turn.retry", json!({ "session_id": session_id }))
+        .await;
+    let (control_response, control_wire) = loop {
+        let mut raw_line = String::new();
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.reader.read_line(&mut raw_line),
+        )
+        .await
+        .expect("raw NDJSON response timed out")
+        .expect("raw NDJSON read failed");
+        assert!(read > 0, "connection closed before raw NDJSON response");
+        assert!(raw_line.ends_with('\n'));
+        assert!(!raw_line[..raw_line.len() - 1].contains('\n'));
+        assert!(!raw_line.contains('\r') && !raw_line.contains('\u{1b}'));
+        let value: Value = serde_json::from_str(raw_line.trim_end_matches('\n'))
+            .expect("each physical NDJSON line is complete JSON");
+        if value.get("id") == Some(&json!(control_request)) {
+            break (value, raw_line);
+        }
+        all_notes.push(value);
+    };
+    let expected_control = concat!(
+        "alpha\\nbeta\\r\\n\\u{001b}[31mred\\u{001b}[0m",
+        "\\tbell\\u{0007}\\u{202e} tail api_key=[REDACTED]"
+    );
+    let control_operation =
+        assert_correlated_business_error(&control_response, expected_control).to_string();
+    let decoded_control = control_response["error"]["message"]
+        .as_str()
+        .expect("decoded message string");
+    assert!(decoded_control.chars().all(|ch| !ch.is_control()));
+    assert!(!decoded_control.contains('\u{202e}'));
+    assert!(!control_wire.contains("ctrl-secret-987654"));
+    assert!(control_wire.contains("\\\\n"));
+    expected_operation_ids.insert(control_operation);
+
+    // (c) Fail-closed helper None (unterminated quoted credential and >8,192-byte output)
+    // falls back to exact "Operation failed" without partial text or lost correlation.
+    controller.reject_next_retry(CoreError::Config(
+        "api_key=\"unterminated-secret-12345".to_string(),
+    ));
+    let (unterminated, notes) = client.retry_turn(&session_id).await;
+    all_notes.extend(notes);
+    let unterminated_operation =
+        assert_correlated_business_error(&unterminated, "Operation failed").to_string();
+    assert!(!unterminated.to_string().contains("unterminated-secret-12345"));
+    expected_operation_ids.insert(unterminated_operation);
+
+    controller.reject_next_retry(CoreError::External {
+        extension: "upstream_provider".to_string(),
+        message: "é".repeat(5_000),
+    });
+    let (oversize, notes) = client.retry_turn(&session_id).await;
+    all_notes.extend(notes);
+    let oversize_operation =
+        assert_correlated_business_error(&oversize, "Operation failed").to_string();
+    assert!(!oversize.to_string().contains('é'));
+    expected_operation_ids.insert(oversize_operation);
+
+    // Owner completion behavior and correlation are unchanged: exactly one failed
+    // activity.completed per rejected admitted retry, matched to error.data.operation_id,
+    // and never a session.turn.completed.
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain business rejection completions");
+    while all_notes.len() < expected_operation_ids.len() {
+        all_notes.push(client.read_next_frame().await);
+    }
+    assert_eq!(all_notes.len(), expected_operation_ids.len());
+    let mut observed_activity_ids = BTreeSet::new();
+    for note in &all_notes {
+        assert_eq!(note["method"], json!("activity.completed"), "{note}");
+        assert_eq!(note["params"]["status"], json!("failed"));
+        assert_eq!(note["params"]["kind"], json!("turn.submit"));
+        observed_activity_ids.insert(
+            note["params"]["operation_id"]
+                .as_str()
+                .expect("activity operation id")
+                .to_string(),
+        );
+    }
+    assert_eq!(observed_activity_ids, expected_operation_ids);
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("business error connection shutdown");
+}
+
+struct PrivateEditorReceiptCommand {
+    spec: CommandSpec,
+    issued_operation_id: Arc<Mutex<Option<String>>>,
+}
+
+impl PrivateEditorReceiptCommand {
+    fn new() -> Self {
+        let alternative = |action: &str| CommandAlternative {
+            arguments: vec![CommandArgSpec {
+                name: "action".to_string(),
+                syntax_label: None,
+                kind: CommandArgKind::Literal {
+                    value: action.to_string(),
+                    description: format!("Run {action} fixture"),
+                },
+                cardinality: CommandArgCardinality::Required,
+                candidate_source: None,
+                raw_syntax: None,
+            }],
+            options: Vec::new(),
+            input_policy: None,
+        };
+        Self {
+            spec: CommandSpec {
+                name: "/probe-editor-private".to_string(),
+                aliases: Vec::new(),
+                summary: "private editor failure fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![alternative("receipt"), alternative("fail")],
+                },
+                input_policy: Default::default(),
+            },
+            issued_operation_id: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CallerCommand for PrivateEditorReceiptCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        if invocation.arguments[0].value.as_str() == "receipt" {
+            let operation_id = scope
+                .service::<OperationIdIssuer>()
+                .expect("operation ID issuer")
+                .issue()?;
+            *lock_or_recover(&self.issued_operation_id) =
+                Some(operation_id.as_str().to_string());
+            Ok(CallerCommandResult {
+                operation_id: Some(operation_id),
+                output: CommandOutput {
+                    content: "private editor value-free failure".to_string(),
+                    is_error: true,
+                    extra: serde_json::Map::new(),
+                    presentation: None,
+                },
+            })
+        } else {
+            Err(CoreError::External {
+                extension: "private_editor".to_string(),
+                message: "PRIVATE_EDITOR_UNDERLYING_SECRET".to_string(),
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_editor_failures_keep_admitted_receipt_and_value_free_error() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let fixture = PrivateEditorReceiptCommand::new();
+    let issued_operation_id = Arc::clone(&fixture.issued_operation_id);
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(fixture))
+        .expect("register private editor fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+    // An admitted editor failure stays a private OperationResult with is_error: true and
+    // the exact Loader-issued ID, never a -32000 dispatch error.
+    let receipt_id = client
+        .send_request("command.execute", json!({ "input": "/probe-editor-private receipt" }))
+        .await;
+    let (receipt, receipt_notes) = client.read_until_response(receipt_id).await;
+    let receipt_operation = assert_operation_envelope(&receipt);
+    assert_eq!(
+        Some(receipt_operation.to_string()),
+        lock_or_recover(&issued_operation_id).clone()
+    );
+    assert_eq!(receipt["result"]["outcome"]["is_error"], json!(true));
+    assert_eq!(
+        receipt["result"]["outcome"]["content"],
+        json!("private editor value-free failure")
+    );
+    assert!(receipt_notes.is_empty());
+
+    // A non-reload private editor error stays value-free "Operation failed" with no data
+    // and never leaks its underlying CoreError reason.
+    let fail_id = client
+        .send_request("command.execute", json!({ "input": "/probe-editor-private fail" }))
+        .await;
+    let (failed, failed_notes) = client.read_until_response(fail_id).await;
+    assert_fixed_error(&failed, -32000, "Operation failed");
+    assert!(!failed.to_string().contains("PRIVATE_EDITOR_UNDERLYING_SECRET"));
+    assert!(failed_notes.is_empty());
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("private editor connection shutdown");
 }
 
 #[tokio::test]
@@ -23906,16 +24222,8 @@ async fn injection_rpc_methods_are_strict_typed_and_route_operations() {
         .await;
     let (stale, notifications) = client.read_until_response(stale_id).await;
     collected_notifications.extend(notifications);
-    assert_eq!(stale["error"]["code"], json!(-32000));
-    assert_eq!(stale["error"]["message"], json!("Operation failed"));
-    let stale_operation_id = stale["error"]["data"]["operation_id"]
-        .as_str()
-        .expect("correlated failed action operation id")
-        .to_string();
-    assert_eq!(
-        stale["error"]["data"].as_object().expect("error data object").len(),
-        1
-    );
+    let stale_operation_id =
+        assert_correlated_business_error(&stale, "injection target is closed").to_string();
     action_operation_ids.push(stale_operation_id);
 
     let final_list_id = client
@@ -27763,9 +28071,12 @@ mod ws03_move_wire {
         }
     }
 
-    fn assert_correlated_operation_failure(response: &Value) -> &str {
+    fn assert_correlated_operation_failure<'a>(
+        response: &'a Value,
+        expected_message: &str,
+    ) -> &'a str {
         assert_eq!(response["error"]["code"], json!(-32000));
-        assert_eq!(response["error"]["message"], json!("Operation failed"));
+        assert_eq!(response["error"]["message"], json!(expected_message));
         let data = response["error"]["data"]
             .as_object()
             .expect("correlated error data");
@@ -27911,7 +28222,7 @@ mod ws03_move_wire {
         storage.fail_list.store(true, Ordering::SeqCst);
         let failing_id = client.send_request("workspace.list", json!({})).await;
         let (failing, _) = client.read_until_response(failing_id).await;
-        assert_fixed_error(&failing, -32000, "Operation failed");
+        assert_fixed_error(&failing, -32000, "injected workspace list failure");
         assert_ne!(failing.get("result"), Some(&json!([])));
 
         scope.request_shutdown();
@@ -28121,10 +28432,10 @@ mod ws03_move_wire {
                 )
                 .await;
             let (failed, notes) = client.read_until_response(id).await;
-            let failed_op = assert_correlated_operation_failure(&failed).to_string();
+            let failed_op =
+                assert_correlated_operation_failure(&failed, label).to_string();
             assert!(all_op_ids.insert(failed_op.clone()), "fresh operation id per RPC");
             assert!(notes.is_empty());
-            assert!(!failed.to_string().contains(label));
 
             moves.push_session(Err(ws03_error(label)));
             let id = client
@@ -28134,7 +28445,8 @@ mod ws03_move_wire {
                 )
                 .await;
             let (failed, _) = client.read_until_response(id).await;
-            let failed_session_op = assert_correlated_operation_failure(&failed).to_string();
+            let failed_session_op =
+                assert_correlated_operation_failure(&failed, label).to_string();
             assert!(all_op_ids.insert(failed_session_op), "fresh operation id per RPC");
         }
         assert_eq!(lock_or_recover(&moves.ws_calls).len(), 2 + labels.len());
@@ -28496,7 +28808,7 @@ mod ws03_move_wire {
             )
             .await;
         let (err_res, _) = caller.read_until_response(id).await;
-        assert_correlated_operation_failure(&err_res);
+        assert_correlated_operation_failure(&err_res, "rejected conflict");
 
         assert!(move_frames(drain_into(&extension, &scope, &mut global, Vec::new()).await).is_empty());
         assert!(move_frames(drain_into(&extension, &scope, &mut opted_out, Vec::new()).await).is_empty());

@@ -1275,9 +1275,15 @@ Error responses use `{"error":{"code":...,"message":"..."}}`. Only a failed admi
 | `-32601` | Method not found; method names have no aliases. |
 | `-32602` | Invalid parameters. |
 | `-32603` | Internal error. |
-| `-32000` | Operation failed. |
+| `-32000` | Business failure: sanitized `CoreError` reason in `message`, or `"Operation failed"` for value-free guards and fallback. |
 | `-32029` | Request rate limit exceeded. |
 | `-32030` | Request capacity exceeded. |
+
+For `-32000` failures backed by a `CoreError` from a business action or non-editor operation/query (such as correlated worker rejections, `provider.usage`, `balance.show`, or storage business errors), `message` is the public `CoreError` `Display` (`error.to_string()`, never `diagnostic()` or `Debug`) passed through `redact_upstream_diagnostic` with an 8,192-byte output bound (`DMN-API-03`, `PROTO-API-05`).
+
+That `message` masks credentials and URL userinfo with `[REDACTED]` and escapes control or invisible characters into one line, while keeping paths, limits, model and request IDs, non-credential URLs, and ordinary echoes. When redaction returns `None` or whitespace—or for pure local value-free guards and local status/metrics read guards—`message` is exactly `"Operation failed"`.
+
+Codes, `data` correlation (only failed admitted actions carry exactly `data: { "operation_id": … }`), fixed protocol error strings above, `operation.message` contents, and editor private-failure exceptions are unchanged. The daemon never forwards raw `Display` or raw bodies/headers for these errors.
 
 Every received frame is charged against the per-connection rate limit. Each connection has 64 in-flight dispatch slots; capacity rejection happens before action admission and does not issue an operation ID.
 
