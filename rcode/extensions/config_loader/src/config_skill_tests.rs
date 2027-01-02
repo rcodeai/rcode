@@ -35,6 +35,7 @@ fn competitor_metadata() -> SkillMetadata {
             kind: SkillSourceKind::Inline,
             trusted_origin: true,
             origin_label: None,
+            workspace: None,
         },
         version: SkillVersion::new("1").expect("valid version"),
         name: "Competing config skill".to_string(),

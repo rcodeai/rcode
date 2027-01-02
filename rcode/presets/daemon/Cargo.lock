@@ -2372,6 +2372,7 @@ dependencies = [
  "rcode-protocol",
  "rcode-skills-contract",
  "rcode-system-prompt-contract",
+ "rcode-workspace-trust-contract",
  "serde",
  "serde_json",
  "sha2 0.10.9",

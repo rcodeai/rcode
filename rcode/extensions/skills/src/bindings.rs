@@ -5,7 +5,7 @@ use crate::config::{clone_context, parse_config, ParsedSkillsConfig};
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure,
     DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull,
-    FieldPath, GuideSource, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion,
+    FieldPath, FieldScope, GuideSource, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion,
     MapKeySyntax, MapSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax,
     ObjectSyntax, OneOfSyntax, ArraySyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
     PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
@@ -379,7 +379,8 @@ pub(crate) fn register(
                 None,
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
-            ),
+            )
+            .with_scope(FieldScope::Workspace),
         ],
     );
     let owner = registry.register_owner(declaration);
@@ -702,5 +703,36 @@ mod tests {
                 assert!(presentation.guide_sources().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn w07_only_skills_items_is_workspace_scoped() {
+        use rcode_config_contract::FieldScope;
+        use rcode_core::ConfigPath;
+
+        let scope = Scope::new_root(ConfigDocument::new());
+        let context = ConfigResolutionContext::new(None);
+        register(&scope, &context, None).expect("skills bindings register");
+        let registry = scope
+            .require_service::<BindingRegistry>()
+            .expect("binding registry service");
+        let graph = registry.verify().expect("verified binding graph");
+        for path in [
+            ["skills", "enabled"],
+            ["skills", "default_enabled"],
+            ["skills", "max_description_chars"],
+            ["skills", "max_body_chars"],
+            ["skills", "trusted_roots"],
+        ] {
+            assert_eq!(
+                graph.field_scope(&ConfigPath::new(path).expect("valid path")),
+                Some(FieldScope::Global),
+                "{path:?} must stay global"
+            );
+        }
+        assert_eq!(
+            graph.field_scope(&ConfigPath::new(["skills", "items"]).expect("valid path")),
+            Some(FieldScope::Workspace)
+        );
     }
 }

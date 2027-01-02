@@ -1,7 +1,9 @@
 //! Explicit skill activation/revocation service (`SKL-API-01`, `SKC-API-04`, `SKC-API-05`).
 
 use crate::errors::activation_denied_error;
-use crate::state::{admit_direct, scope_policy, SkillsShared};
+use crate::state::{
+    admit_direct, recheck_metadata_admission, scope_policy, SkillsShared,
+};
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::{keys as protocol_keys, AgentId, SessionId};
 use rcode_skills_contract::{
@@ -102,6 +104,8 @@ impl SkillsActivationService {
             if generation_after != generation || metadata_after != metadata {
                 return Err(activation_denied_error());
             }
+            recheck_metadata_admission(&self.shared, scope, &metadata_after)
+                .map_err(map_registry_error)?;
             let activation = SkillActivation {
                 id: metadata_after.id.clone(),
                 source_id: metadata_after.source.source_id.clone(),

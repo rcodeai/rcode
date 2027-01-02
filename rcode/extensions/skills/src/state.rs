@@ -1,7 +1,10 @@
 //! Shared immutable config-matched catalog state and generation-matched lazy content provider
 //! (`SKL-API-03`, `SKC-API-02`, `SKC-API-03`, `SKC-API-04`).
 
+mod workspace;
+
 use crate::config::{parse_snapshot, ParsedSkillsConfig};
+use workspace::WorkspaceSources;
 use crate::errors::{limit_error, unavailable_error};
 use crate::render::render_metadata;
 use rcode_core::{ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, Scope};
@@ -34,9 +37,44 @@ pub(crate) struct SkillsShared {
     pub(crate) sealed: watch::Sender<bool>,
     pub(crate) activation_lock: tokio::sync::Mutex<()>,
     pub(crate) last_announced_generation: AtomicU64,
+    workspaces: WorkspaceSources,
+    self_ref: std::sync::OnceLock<Weak<SkillsShared>>,
 }
 
 impl SkillsShared {
+    pub(crate) fn new(
+        registry: Arc<SkillRegistry>,
+        context: Arc<ConfigResolutionContext>,
+        data_root: Option<Arc<DataRoot>>,
+        source_id: SkillSourceId,
+        sealed: watch::Sender<bool>,
+    ) -> CoreResult<Arc<Self>> {
+        let shared = Arc::new(Self {
+            registry,
+            registration: Mutex::new(None),
+            vfs_registration: Mutex::new(None),
+            context,
+            data_root,
+            source_id,
+            current: RwLock::new(None),
+            publish_lock: Mutex::new(()),
+            sealed,
+            activation_lock: tokio::sync::Mutex::new(()),
+            last_announced_generation: AtomicU64::new(0),
+            workspaces: WorkspaceSources::default(),
+            self_ref: std::sync::OnceLock::new(),
+        });
+        let _ = shared.self_ref.set(Arc::downgrade(&shared));
+        Ok(shared)
+    }
+
+    pub(crate) fn self_weak(&self) -> Weak<SkillsShared> {
+        self.self_ref
+            .get()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn current(&self) -> Option<Arc<ConfigCatalogState>> {
         lock_read(&self.current).clone()
     }
@@ -118,7 +156,15 @@ impl SkillsShared {
             configured_char_budget,
             provider,
         ) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Err(error) = self.reconcile_tracked_workspaces_locked(_scope) {
+                    tracing::warn!(
+                        error = %error.diagnostic(),
+                        "workspace skills collision reconciliation failed"
+                    );
+                }
+                Ok(true)
+            },
             Err(error) => {
                 let mut current = lock_write(&self.current);
                 if current
@@ -153,8 +199,13 @@ pub(crate) fn scope_policy(scope: &Scope) -> Option<SkillScopePolicy> {
     }
 }
 
-pub(crate) fn authorize_metadata(_shared: &SkillsShared, scope: &Scope, metadata: &SkillMetadata) -> bool {
+pub(crate) fn authorize_metadata(shared: &SkillsShared, scope: &Scope, metadata: &SkillMetadata) -> bool {
     if !metadata.enabled || !metadata.source.trusted_origin {
+        return false;
+    }
+    if metadata.source.workspace.is_some()
+        && !shared.workspaces.authorize_metadata(scope, metadata)
+    {
         return false;
     }
     let Some(policy) = scope_policy(scope) else {
@@ -188,6 +239,29 @@ pub(crate) fn admit_direct(
         return Err(unavailable_error());
     }
     Ok((generation, metadata))
+}
+
+/// Live admission recheck for an already-resolved metadata record (workspace pin + trust/scope).
+/// Never acquires `publish_lock`; safe to call while `publish_lock` is held.
+pub(crate) fn recheck_metadata_admission(
+    shared: &SkillsShared,
+    scope: &Scope,
+    metadata: &SkillMetadata,
+) -> CoreResult<()> {
+    let (_, current) = admit_direct(shared, scope, &metadata.id)?;
+    if current != *metadata {
+        return Err(unavailable_error());
+    }
+    Ok(())
+}
+
+/// Resolved `resources_dir` of the currently published pinned entry matching `metadata`.
+/// Never acquires `publish_lock`; safe to call while `publish_lock` is held.
+pub(crate) fn item_resources_dir(
+    shared: &SkillsShared,
+    metadata: &SkillMetadata,
+) -> Option<std::path::PathBuf> {
+    shared.item_resources_dir(metadata)
 }
 
 pub(crate) fn caller_identity(scope: &Scope) -> Option<(rcode_protocol::AgentContextState, rcode_protocol::TurnState)> {

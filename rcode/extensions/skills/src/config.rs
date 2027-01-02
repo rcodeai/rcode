@@ -167,7 +167,7 @@ fn parse_path(
     raw: &Value,
     field: &'static str,
     context: &ConfigResolutionContext,
-    data_root: Option<&DataRoot>,
+    relative_base: Option<&Path>,
     enforce_relative_root: bool,
 ) -> Result<PathBuf, ConfigDiagnostic> {
     let Some(text) = raw.as_str() else {
@@ -195,17 +195,17 @@ fn parse_path(
         .resolve(raw, field, context)
         .map_err(|error| diagnostic(field, error.kind().code(), path_guidance(error.kind())))?;
     if resolved.is_relative() {
+        if let Some(base) = relative_base {
+            return Ok(normalize_lexically(&base.join(&resolved)));
+        }
         if !enforce_relative_root {
             return Ok(resolved);
         }
-        let Some(root) = data_root else {
-            return Err(diagnostic(
-                field,
-                "data_root_missing",
-                "use an absolute path or ensure an immutable DataRoot is registered before startup",
-            ));
-        };
-        return Ok(normalize_lexically(&root.path().join(resolved)));
+        return Err(diagnostic(
+            field,
+            "data_root_missing",
+            "use an absolute path or ensure an immutable DataRoot is registered before startup",
+        ));
     }
     Ok(normalize_lexically(&resolved))
 }
@@ -232,7 +232,7 @@ fn parse_trusted_roots(
             value,
             "trusted_roots",
             context,
-            data_root,
+            data_root.map(|root| root.path()),
             enforce_relative_root,
         )?);
     }
@@ -547,6 +547,7 @@ pub(crate) fn parse_config(
         kind: SkillSourceKind::Inline,
         trusted_origin: true,
         origin_label: None,
+        workspace: None,
     };
 
     let mut items = BTreeMap::new();
@@ -569,161 +570,17 @@ pub(crate) fn parse_config(
                     "use a table for each skill item with a required inline body",
                 ));
             };
-            for key in object.keys() {
-                if matches!(key.as_str(), "source" | "path" | "trusted") {
-                    return Err(diagnostic(
-                        "items",
-                        "unknown_field",
-                        "remove unsupported legacy source, path, and trusted item fields; use inline body with optional resources_dir",
-                    ));
-                }
-                if !matches!(
-                    key.as_str(),
-                    "body"
-                        | "resources_dir"
-                        | "enabled"
-                        | "name"
-                        | "description"
-                        | "version"
-                        | "tags"
-                        | "when_to_use"
-                        | "allowed_tools"
-                        | "metadata"
-                        | "visibility"
-                ) {
-                    return Err(diagnostic(
-                        "items",
-                        "unknown_field",
-                        "use only body, resources_dir, enabled, name, description, version, tags, when_to_use, allowed_tools, metadata, and visibility",
-                    ));
-                }
-            }
-            let body = match object.get("body") {
-                None => {
-                    return Err(diagnostic(
-                        "items.body",
-                        "missing_field",
-                        "add a required inline body string to each skill item",
-                    ))
-                }
-                Some(Value::String(body)) => body.clone(),
-                Some(_) => {
-                    return Err(diagnostic(
-                        "items.body",
-                        "type",
-                        "use a string for the inline skill body",
-                    ))
-                }
-            };
-            if body.chars().count() > max_body_chars {
-                return Err(diagnostic(
-                    "items.body",
-                    "body_too_large",
-                    "reduce the inline body to at most skills.max_body_chars",
-                ));
-            }
-            let name = parse_required_text(
+            let item = parse_item(
+                id.clone(),
                 object,
-                "name",
-                "items.name",
-                "add a nonempty single-line display-safe name",
+                &source,
+                default_enabled,
+                max_body_chars,
+                context,
+                data_root.map(|root| root.path()),
+                enforce_relative_root,
             )?;
-            let description = parse_required_text(
-                object,
-                "description",
-                "items.description",
-                "add a nonempty display-safe description",
-            )?;
-            let version = match object.get("version") {
-                None => None,
-                Some(Value::String(version)) => {
-                    if version.is_empty()
-                        || version.len() > 128
-                        || has_unsafe_display_char(version)
-                    {
-                        return Err(diagnostic(
-                            "items.version",
-                            "invalid_version",
-                            "use a 1 to 128 byte display-safe version without control characters",
-                        ));
-                    }
-                    Some(version.clone())
-                }
-                Some(_) => {
-                    return Err(diagnostic(
-                        "items.version",
-                        "type",
-                        "use a display-safe version string",
-                    ))
-                }
-            };
-            let enabled = parse_optional_bool(object, "enabled")?.unwrap_or(default_enabled);
-            let visibility = parse_visibility(object)?;
-            let tags = parse_tags(object)?;
-            let when_to_use = parse_optional_text(
-                object,
-                "when_to_use",
-                "items.when_to_use",
-                "use a nonempty single-line display-safe guidance sentence",
-            )?;
-            let allowed_tools = parse_allowed_tools(object)?;
-            let metadata = parse_metadata(object)?;
-            let resources_dir = match object.get("resources_dir") {
-                None => None,
-                Some(value) => Some(parse_path(
-                    value,
-                    "items.resources_dir",
-                    context,
-                    data_root,
-                    enforce_relative_root,
-                )?),
-            };
-            let has_resources = resources_dir.is_some();
-            let version_text = match version {
-                Some(version) => version,
-                None => compute_inline_version(
-                    id.as_str(),
-                    &name,
-                    &description,
-                    &tags,
-                    when_to_use.as_deref(),
-                    allowed_tools.as_deref(),
-                    &metadata,
-                    visibility,
-                    enabled,
-                    has_resources,
-                    &body,
-                ),
-            };
-            let version = SkillVersion::new(version_text).map_err(|_| {
-                diagnostic(
-                    "items.version",
-                    "invalid_version",
-                    "use a valid display-safe version token",
-                )
-            })?;
-            let metadata = SkillMetadata {
-                id: id.clone(),
-                source: source.clone(),
-                version,
-                name: name.clone(),
-                description: description.clone(),
-                tags: tags.clone(),
-                when_to_use: when_to_use.clone(),
-                allowed_tools: allowed_tools.clone(),
-                metadata: metadata.clone(),
-                has_resources,
-                enabled,
-                visibility,
-            };
-            items.insert(
-                id,
-                ParsedSkillItem {
-                    metadata,
-                    body,
-                    resources_dir,
-                },
-            );
+            items.insert(id, item);
         }
     }
 
@@ -737,6 +594,232 @@ pub(crate) fn parse_config(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn parse_item(
+    id: SkillId,
+    object: &serde_json::Map<String, Value>,
+    source: &SkillSourceRef,
+    default_enabled: bool,
+    max_body_chars: usize,
+    context: &ConfigResolutionContext,
+    relative_base: Option<&Path>,
+    enforce_relative_root: bool,
+) -> Result<ParsedSkillItem, ConfigDiagnostic> {
+    for key in object.keys() {
+        if matches!(key.as_str(), "source" | "path" | "trusted") {
+            return Err(diagnostic(
+                "items",
+                "unknown_field",
+                "remove unsupported legacy source, path, and trusted item fields; use inline body with optional resources_dir",
+            ));
+        }
+        if !matches!(
+            key.as_str(),
+            "body"
+                | "resources_dir"
+                | "enabled"
+                | "name"
+                | "description"
+                | "version"
+                | "tags"
+                | "when_to_use"
+                | "allowed_tools"
+                | "metadata"
+                | "visibility"
+        ) {
+            return Err(diagnostic(
+                "items",
+                "unknown_field",
+                "use only body, resources_dir, enabled, name, description, version, tags, when_to_use, allowed_tools, metadata, and visibility",
+            ));
+        }
+    }
+    let body = match object.get("body") {
+        None => {
+            return Err(diagnostic(
+                "items.body",
+                "missing_field",
+                "add a required inline body string to each skill item",
+            ))
+        }
+        Some(Value::String(body)) => body.clone(),
+        Some(_) => {
+            return Err(diagnostic(
+                "items.body",
+                "type",
+                "use a string for the inline skill body",
+            ))
+        }
+    };
+    if body.chars().count() > max_body_chars {
+        return Err(diagnostic(
+            "items.body",
+            "body_too_large",
+            "reduce the inline body to at most skills.max_body_chars",
+        ));
+    }
+    let name = parse_required_text(
+        object,
+        "name",
+        "items.name",
+        "add a nonempty single-line display-safe name",
+    )?;
+    let description = parse_required_text(
+        object,
+        "description",
+        "items.description",
+        "add a nonempty display-safe description",
+    )?;
+    let version = match object.get("version") {
+        None => None,
+        Some(Value::String(version)) => {
+            if version.is_empty()
+                || version.len() > 128
+                || has_unsafe_display_char(version)
+            {
+                return Err(diagnostic(
+                    "items.version",
+                    "invalid_version",
+                    "use a 1 to 128 byte display-safe version without control characters",
+                ));
+            }
+            Some(version.clone())
+        }
+        Some(_) => {
+            return Err(diagnostic(
+                "items.version",
+                "type",
+                "use a display-safe version string",
+            ))
+        }
+    };
+    let enabled = parse_optional_bool(object, "enabled")?.unwrap_or(default_enabled);
+    let visibility = parse_visibility(object)?;
+    let tags = parse_tags(object)?;
+    let when_to_use = parse_optional_text(
+        object,
+        "when_to_use",
+        "items.when_to_use",
+        "use a nonempty single-line display-safe guidance sentence",
+    )?;
+    let allowed_tools = parse_allowed_tools(object)?;
+    let metadata = parse_metadata(object)?;
+    let resources_dir = match object.get("resources_dir") {
+        None => None,
+        Some(value) => Some(parse_path(
+            value,
+            "items.resources_dir",
+            context,
+            relative_base,
+            enforce_relative_root,
+        )?),
+    };
+    let has_resources = resources_dir.is_some();
+    let version_text = match version {
+        Some(version) => version,
+        None => compute_inline_version(
+            id.as_str(),
+            &name,
+            &description,
+            &tags,
+            when_to_use.as_deref(),
+            allowed_tools.as_deref(),
+            &metadata,
+            visibility,
+            enabled,
+            has_resources,
+            &body,
+        ),
+    };
+    let version = SkillVersion::new(version_text).map_err(|_| {
+        diagnostic(
+            "items.version",
+            "invalid_version",
+            "use a valid display-safe version token",
+        )
+    })?;
+    let metadata = SkillMetadata {
+        id: id.clone(),
+        source: source.clone(),
+        version,
+        name: name.clone(),
+        description: description.clone(),
+        tags: tags.clone(),
+        when_to_use: when_to_use.clone(),
+        allowed_tools: allowed_tools.clone(),
+        metadata: metadata.clone(),
+        has_resources,
+        enabled,
+        visibility,
+    };
+    Ok(ParsedSkillItem {
+        metadata,
+        body,
+        resources_dir,
+    })
+}
+
+/// Parses an isolated project layer's inline `skills.items` declarations using trusted global
+/// scalar defaults and `canonical_cwd` as the relative `resources_dir` base (`SKL-API-03`).
+/// Project scalar/`trusted_roots` overrides are ignored. Items whose `ws-` ID is invalid, collide
+/// with an accepted global ID, or fail item field validation are omitted individually.
+pub(crate) fn parse_project_items(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+    global_config: &ParsedSkillsConfig,
+    canonical_cwd: &Path,
+    source_id: &SkillSourceId,
+) -> Result<Vec<ParsedSkillItem>, ConfigDiagnostic> {
+    let Some(section_value) = document.get("skills") else {
+        return Ok(Vec::new());
+    };
+    let Some(section) = section_value.as_object() else {
+        return Err(diagnostic("skills", "type", "use a [skills] table"));
+    };
+    let Some(raw_items) = section.get("items") else {
+        return Ok(Vec::new());
+    };
+    let Some(item_objects) = raw_items.as_object() else {
+        return Err(diagnostic(
+            "items",
+            "type",
+            "use a table of skill items keyed by lowercase skill identifier",
+        ));
+    };
+    let source = SkillSourceRef {
+        source_id: source_id.clone(),
+        kind: SkillSourceKind::Inline,
+        trusted_origin: true,
+        origin_label: None,
+        workspace: Some(canonical_cwd.to_path_buf()),
+    };
+    let mut items = Vec::new();
+    for (raw_id, raw_item) in item_objects {
+        let Ok(id) = SkillId::new(format!("ws-{raw_id}")) else {
+            continue;
+        };
+        if global_config.items.contains_key(&id) {
+            continue;
+        }
+        let Some(object) = raw_item.as_object() else {
+            continue;
+        };
+        if let Ok(item) = parse_item(
+            id,
+            object,
+            &source,
+            global_config.default_enabled,
+            global_config.max_body_chars,
+            context,
+            Some(canonical_cwd),
+            true,
+        ) {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
 pub(crate) fn clone_context(context: &ConfigResolutionContext) -> ConfigResolutionContext {
     ConfigResolutionContext::new(context.home_dir().map(Path::to_path_buf))
 }
@@ -748,4 +831,142 @@ pub(crate) fn parse_snapshot(
 ) -> CoreResult<ParsedSkillsConfig> {
     parse_config(document, context, data_root, true)
         .map_err(|diagnostic| rcode_core::CoreError::Config(diagnostic.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(value: Value) -> ConfigDocument {
+        value.as_object().expect("test document object").clone()
+    }
+
+    fn item(value: Value) -> Value {
+        value
+    }
+
+    #[test]
+    fn w07_project_items_prefix_collision_and_global_policy() {
+        let context = ConfigResolutionContext::new(None);
+        let data_root = DataRoot::new(std::path::PathBuf::from("/immutable-data-root"))
+            .expect("absolute data root");
+        let global_doc = document(json!({
+            "skills": {
+                "default_enabled": false,
+                "max_body_chars": 300,
+                "trusted_roots": ["rel-root"],
+                "items": {
+                    "ws-x": { "body": "global body", "name": "Global X", "description": "Global X" },
+                    "plain": { "body": "plain body", "name": "Plain", "description": "Plain" }
+                }
+            }
+        }));
+        let global = parse_config(&global_doc, &context, Some(&data_root), true)
+            .expect("global config parses");
+        assert_eq!(
+            global.trusted_roots,
+            vec![PathBuf::from("/immutable-data-root/rel-root")]
+        );
+        let plain_key = SkillId::new("plain").expect("valid global id");
+        let global_plain = global.items.get(&plain_key).expect("global plain item");
+        assert!(global_plain.metadata.source.workspace.is_none());
+        assert_eq!(
+            global_plain.metadata.source.source_id.as_str(),
+            CONFIG_SOURCE_ID
+        );
+        assert!(!global_plain.metadata.enabled);
+
+        let long_ok = "b".repeat(61);
+        let too_long = "c".repeat(62);
+        let mut project_doc = document(json!({
+            "skills": {
+                "enabled": false,
+                "default_enabled": true,
+                "max_body_chars": 100000,
+                "trusted_roots": ["/project/override"],
+                "items": {
+                    "x": item(json!({ "body": "project x", "name": "PX", "description": "PX" })),
+                    "y": item(json!({
+                        "body": "z".repeat(280),
+                        "name": "PY",
+                        "description": "PY",
+                        "resources_dir": "rel/../res"
+                    })),
+                    "Bad": item(json!({ "body": "b", "name": "Bad", "description": "Bad" })),
+                    "nobody": item(json!({ "name": "N", "description": "N" })),
+                    "legacy": item(json!({ "body": "b", "name": "L", "description": "L", "source": "disk" })),
+                    "explicit": item(json!({
+                        "body": "ok",
+                        "name": "E",
+                        "description": "E",
+                        "enabled": true,
+                        "resources_dir": "/tmp//ws-test/./abs"
+                    })),
+                    "big": item(json!({ "body": "q".repeat(301), "name": "B", "description": "B" }))
+                }
+            }
+        }));
+        {
+            let project_items = project_doc["skills"]["items"]
+                .as_object_mut()
+                .expect("project items object");
+            project_items.insert(
+                long_ok.clone(),
+                item(json!({ "body": "long", "name": "L", "description": "L" })),
+            );
+            project_items.insert(
+                too_long,
+                item(json!({ "body": "t", "name": "T", "description": "T" })),
+            );
+        }
+        let source_id = SkillSourceId::new("ws-cwd-layer").expect("valid source id");
+        let cwd = Path::new("/canonical/workspace-a");
+        let items = parse_project_items(&project_doc, &context, &global, cwd, &source_id)
+            .expect("project items parse");
+        let ids: Vec<&str> = items.iter().map(|item| item.metadata.id.as_str()).collect();
+        let long_id = format!("ws-{long_ok}");
+        assert_eq!(ids, vec![long_id.as_str(), "ws-explicit", "ws-y"]);
+        for parsed in &items {
+            assert!(parsed.metadata.id.as_str().starts_with("ws-"));
+            assert_eq!(parsed.metadata.source.source_id, source_id);
+            assert_eq!(
+                parsed.metadata.source.workspace.as_deref(),
+                Some(cwd)
+            );
+            assert!(parsed.metadata.source.trusted_origin);
+            assert!(parsed.metadata.version.as_str().len() == 64);
+        }
+        let y = items.iter().find(|i| i.metadata.id.as_str() == "ws-y").unwrap();
+        assert!(!y.metadata.enabled, "project default_enabled must not override global");
+        assert!(y.metadata.has_resources);
+        assert_eq!(y.resources_dir.as_deref(), Some(Path::new("/canonical/workspace-a/res")));
+        assert_eq!(y.body.chars().count(), 280);
+        let explicit = items.iter().find(|i| i.metadata.id.as_str() == "ws-explicit").unwrap();
+        assert!(explicit.metadata.enabled);
+        assert_eq!(explicit.resources_dir.as_deref(), Some(Path::new("/tmp/ws-test/abs")));
+
+        let empty_doc = ConfigDocument::new();
+        assert!(parse_project_items(&empty_doc, &context, &global, cwd, &source_id)
+            .expect("absent skills ok")
+            .is_empty());
+    }
+
+    #[test]
+    fn w07_global_relative_resources_dir_still_requires_data_root() {
+        let context = ConfigResolutionContext::new(None);
+        let doc = document(json!({
+            "skills": {
+                "items": {
+                    "g": {
+                        "body": "b",
+                        "name": "G",
+                        "description": "G",
+                        "resources_dir": "relative/res"
+                    }
+                }
+            }
+        }));
+        assert!(parse_config(&doc, &context, None, true).is_err());
+    }
 }

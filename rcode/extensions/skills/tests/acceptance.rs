@@ -466,6 +466,7 @@ fn extension_metadata(
             kind: SkillSourceKind::Extension,
             trusted_origin,
             origin_label: Some("test extension".to_string()),
+            workspace: None,
         },
         version: SkillVersion::new("ext-v1").expect("version"),
         name: "Extension Skill".to_string(),

@@ -11,7 +11,7 @@ use rcode_skills_contract::{
     SkillOmissionDiagnostic, SkillOmissionReason, SkillRegistration, SkillRegistry,
     SkillResourceKind, SkillRevokedEvent, SkillScopePolicy, SkillSourceId, SkillSourceKind,
     SkillSourceRef, SkillTrustGate, SkillTrustState, SkillVersion, SkillVisibility,
-    SkillsCatalogUpdatedEvent,
+    SkillLiveGate, SkillsCatalogUpdatedEvent,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{pending, ready, Future};
@@ -57,6 +57,7 @@ fn source(raw: &str, trusted_origin: bool) -> SkillSourceRef {
         kind: SkillSourceKind::Inline,
         trusted_origin,
         origin_label: Some(format!("label-{raw}")),
+        workspace: None,
     }
 }
 
@@ -2507,4 +2508,613 @@ fn manifest_declares_no_extension_metadata_or_forbidden_dependencies() {
     assert!(!manifest.contains("tokio"));
     assert!(manifest.contains("rcode-core"));
     assert!(manifest.contains("rcode-protocol"));
+}
+
+// ---------------------------------------------------------------------------
+// W07: workspace binding, mandatory SkillLiveGate, and global-name precedence
+// ---------------------------------------------------------------------------
+
+fn w07_scope(directory: Option<&str>) -> Scope {
+    let scope = scope();
+    scope.set_local(
+        &protocol_keys::SESSION_META,
+        rcode_protocol::SessionMeta {
+            session_id: SessionId::new("w07-session"),
+            title: None,
+            directory: directory.map(std::path::PathBuf::from),
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: Default::default(),
+        },
+    );
+    scope
+}
+
+fn w07_entry(id: &str, source_id: &str, version: &str, workspace: &str) -> SkillMetadata {
+    let mut entry = metadata(id, source_id, true, version);
+    entry.source.workspace = Some(std::path::PathBuf::from(workspace));
+    entry
+}
+
+struct W07LiveGate {
+    live: AtomicBool,
+    calls: AtomicUsize,
+    registry_probe: Option<Arc<SkillRegistry>>,
+}
+
+impl W07LiveGate {
+    fn new(live: bool) -> Self {
+        Self {
+            live: AtomicBool::new(live),
+            calls: AtomicUsize::new(0),
+            registry_probe: None,
+        }
+    }
+
+    fn probing(live: bool, registry: Arc<SkillRegistry>) -> Self {
+        Self {
+            live: AtomicBool::new(live),
+            calls: AtomicUsize::new(0),
+            registry_probe: Some(registry),
+        }
+    }
+
+    fn set(&self, live: bool) {
+        self.live.store(live, Ordering::SeqCst);
+    }
+}
+
+impl SkillLiveGate for W07LiveGate {
+    fn is_live(&self, _scope: &Scope, _source: &SkillSourceRef) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(registry) = &self.registry_probe {
+            // Proves the registry mutex is not held while is_live runs (would deadlock otherwise).
+            let _ = registry.register_source(sid("w07-lock-probe"));
+        }
+        self.live.load(Ordering::SeqCst)
+    }
+}
+
+struct W07RecordingTrustGate {
+    registry: Arc<SkillRegistry>,
+    checked_sources: Mutex<Vec<String>>,
+}
+
+impl W07RecordingTrustGate {
+    fn seen(&self, source_id: &str) -> bool {
+        self.checked_sources
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|seen| seen == source_id)
+    }
+
+    fn clear(&self) {
+        self.checked_sources.lock().unwrap().clear();
+    }
+}
+
+impl SkillTrustGate for W07RecordingTrustGate {
+    fn check(&self, _scope: &Scope, source: &SkillSourceRef) -> CoreResult<SkillTrustState> {
+        // Proves the registry mutex is not held while SkillTrustGate runs.
+        let _ = self.registry.register_source(sid("w07-trust-lock-probe"));
+        self.checked_sources
+            .lock()
+            .unwrap()
+            .push(source.source_id.as_str().to_string());
+        Ok(SkillTrustState::Trusted)
+    }
+}
+
+fn w07_trust_gate(
+    scope: &Scope,
+    registry: &Arc<SkillRegistry>,
+) -> Arc<W07RecordingTrustGate> {
+    let gate = Arc::new(W07RecordingTrustGate {
+        registry: Arc::clone(registry),
+        checked_sources: Mutex::new(Vec::new()),
+    });
+    let dyn_gate: Arc<dyn SkillTrustGate> = gate.clone();
+    scope.register_service::<dyn SkillTrustGate>(dyn_gate).unwrap();
+    gate
+}
+
+struct W07FlipOnceProvider {
+    gate: Arc<W07LiveGate>,
+    flipped: AtomicBool,
+    body: String,
+}
+
+impl SkillContentProvider for W07FlipOnceProvider {
+    fn load<'a>(
+        &'a self,
+        _scope: &'a Scope,
+        entry: &'a SkillMetadata,
+        _resource: &'a SkillResourceKind,
+    ) -> SkillFuture<'a, CoreResult<Option<SkillContent>>> {
+        if !self.flipped.swap(true, Ordering::SeqCst) {
+            self.gate.set(false);
+        }
+        let content = SkillContent {
+            text: self.body.clone(),
+            version: entry.version.clone(),
+            media_type: "text/markdown",
+        };
+        Box::pin(ready(Ok(Some(content))))
+    }
+}
+
+#[test]
+fn w07_source_constructors_and_workspace_exact_match_matrix() {
+    let constructed = SkillSourceRef::new(sid("w07-src"), SkillSourceKind::Inline, true);
+    assert_eq!(constructed.workspace, None);
+    assert_eq!(constructed.origin_label, None);
+    let bound = constructed.clone().with_workspace("/w07/a");
+    assert_eq!(bound.workspace, Some(std::path::PathBuf::from("/w07/a")));
+
+    for with_trust_gate in [false, true] {
+        let registry = Arc::new(SkillRegistry::new());
+        let trust_gate = if with_trust_gate {
+            Some(w07_trust_gate(&scope(), &registry))
+        } else {
+            None
+        };
+        // Rebind trust gate onto each scope we create below when enabled.
+        let make_scope = |dir: Option<&str>| {
+            let s = w07_scope(dir);
+            if let Some(gate) = &trust_gate {
+                let dyn_gate: Arc<dyn SkillTrustGate> = gate.clone();
+                s.register_service::<dyn SkillTrustGate>(dyn_gate).unwrap();
+            }
+            s
+        };
+
+        let global_reg = registry.register_source(sid("config")).unwrap();
+        registry
+            .replace_source(
+                &global_reg,
+                1,
+                vec![metadata("global-skill", "config", true, "g1")],
+                65_536,
+                Arc::new(TestProvider::new("global-body")),
+            )
+            .unwrap();
+
+        let gate_a = Arc::new(W07LiveGate::probing(true, Arc::clone(&registry)));
+        let gate_b = Arc::new(W07LiveGate::probing(true, Arc::clone(&registry)));
+        let live_a: Arc<dyn SkillLiveGate> = gate_a.clone();
+        let live_b: Arc<dyn SkillLiveGate> = gate_b.clone();
+        let reg_a = registry
+            .register_source_with_live_gate(sid("ws-src-a"), Some(live_a))
+            .unwrap();
+        let reg_b = registry
+            .register_source_with_live_gate(sid("ws-src-b"), Some(live_b))
+            .unwrap();
+        registry
+            .replace_source(
+                &reg_a,
+                1,
+                vec![
+                    w07_entry("ws-shared", "ws-src-a", "va", "/w07/a"),
+                    w07_entry("ws-a-only", "ws-src-a", "va", "/w07/a"),
+                ],
+                65_536,
+                Arc::new(TestProvider::new("body-a")),
+            )
+            .unwrap();
+        registry
+            .replace_source(
+                &reg_b,
+                1,
+                vec![w07_entry("ws-shared", "ws-src-b", "vb", "/w07/b")],
+                65_536,
+                Arc::new(TestProvider::new("body-b")),
+            )
+            .unwrap();
+
+        let scope_a = make_scope(Some("/w07/a"));
+        let scope_b = make_scope(Some("/w07/b"));
+        let scope_none_dir = make_scope(None);
+        let scope_no_meta = scope(); // no SESSION_META at all
+        let scope_child_dir = make_scope(Some("/w07/a/nested"));
+
+        let catalog_a = registry.catalog(&scope_a, None).unwrap();
+        assert!(gate_a.calls.load(Ordering::SeqCst) > 0);
+        let ids_a: Vec<&str> = catalog_a.entries.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids_a, vec!["global-skill", "ws-a-only", "ws-shared"]);
+        assert!(catalog_a.omitted.is_empty());
+        let shared_a = catalog_a
+            .entries
+            .iter()
+            .find(|m| m.id.as_str() == "ws-shared")
+            .unwrap();
+        assert_eq!(shared_a.source.source_id, sid("ws-src-a"));
+        assert_eq!(shared_a.version, ver("va"));
+        assert!(!render_catalog(&catalog_a.entries, &catalog_a.omitted).contains("/w07/a"));
+
+        let catalog_b = registry.catalog(&scope_b, None).unwrap();
+        let ids_b: Vec<&str> = catalog_b.entries.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids_b, vec!["global-skill", "ws-shared"]);
+        assert!(catalog_b.omitted.is_empty());
+        let shared_b = catalog_b
+            .entries
+            .iter()
+            .find(|m| m.id.as_str() == "ws-shared")
+            .unwrap();
+        assert_eq!(shared_b.source.source_id, sid("ws-src-b"));
+        assert_eq!(shared_b.version, ver("vb"));
+
+        for other in [&scope_none_dir, &scope_no_meta, &scope_child_dir] {
+            let snap = registry.catalog(other, None).unwrap();
+            let ids: Vec<&str> = snap.entries.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, vec!["global-skill"]);
+            assert!(snap.omitted.is_empty());
+        }
+
+        if let Some(gate) = &trust_gate {
+            gate.clear();
+        }
+        assert_eq!(
+            registry.get_metadata(&scope_b, &kid("ws-a-only")).unwrap(),
+            None
+        );
+        let cross_load = block_on(registry.load_resource(
+            &scope_b,
+            &kid("ws-a-only"),
+            &SkillResourceKind::Body,
+        ));
+        assert!(!matches!(cross_load, Ok(Some(_))));
+        let loaded_b = block_on(registry.load_resource(
+            &scope_b,
+            &kid("ws-shared"),
+            &SkillResourceKind::Body,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded_b.text, "body-b");
+        assert_eq!(loaded_b.version, ver("vb"));
+        if let Some(gate) = &trust_gate {
+            // Cross-workspace and exact-mismatch checks never reach SkillTrustGate for ws-src-a.
+            assert!(!gate.seen("ws-src-a"));
+        }
+    }
+}
+
+#[test]
+fn w07_global_literal_ws_precedence_both_orders_and_global_removal() {
+    for global_first in [true, false] {
+        let registry = Arc::new(SkillRegistry::new());
+        let scope_a = w07_scope(Some("/w07/a"));
+        let trust_gate = w07_trust_gate(&scope_a, &registry);
+        trust_gate.clear();
+
+        let live: Arc<dyn SkillLiveGate> = Arc::new(W07LiveGate::new(true));
+        let project_reg = registry
+            .register_source_with_live_gate(sid("ws-proj-a"), Some(live))
+            .unwrap();
+        let global_reg = registry.register_source(sid("config")).unwrap();
+
+        let project_entries = vec![
+            w07_entry("ws-x", "ws-proj-a", "pv1", "/w07/a"),
+            w07_entry("ws-y", "ws-proj-a", "pv1", "/w07/a"),
+        ];
+        let global_entries = vec![metadata("ws-x", "config", true, "gv1")];
+
+        if global_first {
+            registry
+                .replace_source(
+                    &global_reg,
+                    1,
+                    global_entries.clone(),
+                    65_536,
+                    Arc::new(TestProvider::new("global-body")),
+                )
+                .unwrap();
+            registry
+                .replace_source(
+                    &project_reg,
+                    1,
+                    project_entries.clone(),
+                    65_536,
+                    Arc::new(TestProvider::new("project-body")),
+                )
+                .unwrap();
+        } else {
+            registry
+                .replace_source(
+                    &project_reg,
+                    1,
+                    project_entries.clone(),
+                    65_536,
+                    Arc::new(TestProvider::new("project-body")),
+                )
+                .unwrap();
+            registry
+                .replace_source(
+                    &global_reg,
+                    1,
+                    global_entries.clone(),
+                    65_536,
+                    Arc::new(TestProvider::new("global-body")),
+                )
+                .unwrap();
+        }
+
+        let catalog = registry.catalog(&scope_a, None).unwrap();
+        let wx_items: Vec<&SkillMetadata> = catalog
+            .entries
+            .iter()
+            .filter(|m| m.id.as_str() == "ws-x")
+            .collect();
+        assert_eq!(wx_items.len(), 1);
+        assert_eq!(wx_items[0].source.source_id, sid("config"));
+        assert!(catalog.entries.iter().any(|m| m.id.as_str() == "ws-y"));
+        assert!(catalog.omitted.is_empty());
+
+        let (generation, direct) = registry
+            .get_metadata(&scope_a, &kid("ws-x"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.source.source_id, sid("config"));
+        assert_eq!(generation, catalog.generation);
+        let body = block_on(registry.load_resource(
+            &scope_a,
+            &kid("ws-x"),
+            &SkillResourceKind::Body,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(body.text, "global-body");
+
+        // Global literal ws-x disappears: project ws-x cleanly resolves (and survives project republish).
+        registry
+            .replace_source(
+                &global_reg,
+                2,
+                Vec::new(),
+                65_536,
+                Arc::new(TestProvider::new("global-body")),
+            )
+            .unwrap();
+        let (_, after_removal) = registry
+            .get_metadata(&scope_a, &kid("ws-x"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_removal.source.source_id, sid("ws-proj-a"));
+        registry
+            .replace_source(
+                &project_reg,
+                2,
+                project_entries,
+                65_536,
+                Arc::new(TestProvider::new("project-body")),
+            )
+            .unwrap();
+        let catalog_after = registry.catalog(&scope_a, None).unwrap();
+        let after_items: Vec<&SkillMetadata> = catalog_after
+            .entries
+            .iter()
+            .filter(|m| m.id.as_str() == "ws-x")
+            .collect();
+        assert_eq!(after_items.len(), 1);
+        assert_eq!(after_items[0].source.source_id, sid("ws-proj-a"));
+        assert!(catalog_after.omitted.is_empty());
+        assert!(trust_gate.seen("config"));
+    }
+}
+
+#[test]
+fn w07_live_gate_missing_or_flipped_hides_and_unblocks_peer_collisions() {
+    let registry = Arc::new(SkillRegistry::new());
+    let scope_a = w07_scope(Some("/w07/a"));
+    let trust_gate = w07_trust_gate(&scope_a, &registry);
+
+    // Global skills without a gate are unaffected throughout.
+    let global_reg = registry.register_source(sid("config")).unwrap();
+    registry
+        .replace_source(
+            &global_reg,
+            1,
+            vec![metadata("global-keep", "config", true, "g1")],
+            65_536,
+            Arc::new(TestProvider::new("global-body")),
+        )
+        .unwrap();
+
+    // (b) Workspace source via plain register_source has NO live gate: never disclosed or colliding.
+    let ungated_reg = registry.register_source(sid("ws-ungated")).unwrap();
+    registry
+        .replace_source(
+            &ungated_reg,
+            1,
+            vec![
+                w07_entry("ws-ungated-only", "ws-ungated", "u1", "/w07/a"),
+                w07_entry("ws-dup", "ws-ungated", "u1", "/w07/a"),
+            ],
+            65_536,
+            Arc::new(TestProvider::new("ungated-body")),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_metadata(&scope_a, &kid("ws-ungated-only")).unwrap(),
+        None
+    );
+    assert!(!matches!(
+        block_on(registry.load_resource(
+            &scope_a,
+            &kid("ws-ungated-only"),
+            &SkillResourceKind::Body,
+        )),
+        Ok(Some(_))
+    ));
+
+    // Two live workspace peers collide on ws-dup until one peer's live gate flips false.
+    let gate1 = Arc::new(W07LiveGate::probing(true, Arc::clone(&registry)));
+    let gate2 = Arc::new(W07LiveGate::probing(true, Arc::clone(&registry)));
+    let live1: Arc<dyn SkillLiveGate> = gate1.clone();
+    let live2: Arc<dyn SkillLiveGate> = gate2.clone();
+    let peer1 = registry
+        .register_source_with_live_gate(sid("ws-peer1"), Some(live1))
+        .unwrap();
+    let peer2 = registry
+        .register_source_with_live_gate(sid("ws-peer2"), Some(live2))
+        .unwrap();
+    registry
+        .replace_source(
+            &peer1,
+            1,
+            vec![w07_entry("ws-dup", "ws-peer1", "p1", "/w07/a")],
+            65_536,
+            Arc::new(TestProvider::new("peer1-body")),
+        )
+        .unwrap();
+    registry
+        .replace_source(
+            &peer2,
+            1,
+            vec![w07_entry("ws-dup", "ws-peer2", "p2", "/w07/a")],
+            65_536,
+            Arc::new(TestProvider::new("peer2-body")),
+        )
+        .unwrap();
+
+    let collided = registry.catalog(&scope_a, None).unwrap();
+    assert!(!collided.entries.iter().any(|m| m.id.as_str() == "ws-dup"));
+    assert_eq!(collided.omitted.len(), 2);
+    assert!(collided
+        .omitted
+        .iter()
+        .all(|d| d.reason == SkillOmissionReason::AmbiguousId));
+    assert!(registry.get_metadata(&scope_a, &kid("ws-dup")).is_err());
+    assert!(block_on(registry.load_resource(
+        &scope_a,
+        &kid("ws-dup"),
+        &SkillResourceKind::Body,
+    ))
+    .is_err());
+    assert!(!trust_gate.seen("ws-ungated"));
+
+    trust_gate.clear();
+    gate2.set(false);
+    let unblocked = registry.catalog(&scope_a, None).unwrap();
+    let dup_items: Vec<&SkillMetadata> = unblocked
+        .entries
+        .iter()
+        .filter(|m| m.id.as_str() == "ws-dup")
+        .collect();
+    assert_eq!(dup_items.len(), 1);
+    assert_eq!(dup_items[0].source.source_id, sid("ws-peer1"));
+    assert!(unblocked
+        .omitted
+        .iter()
+        .all(|d| d.reason != SkillOmissionReason::AmbiguousId));
+    assert!(unblocked.omitted.iter().all(|d| {
+        d.source_id.as_ref() != Some(&sid("ws-peer2"))
+    }));
+    let (_, meta) = registry.get_metadata(&scope_a, &kid("ws-dup")).unwrap().unwrap();
+    assert_eq!(meta.source.source_id, sid("ws-peer1"));
+    assert!(!trust_gate.seen("ws-peer2"));
+
+    gate2.set(true);
+    assert!(registry.get_metadata(&scope_a, &kid("ws-dup")).is_err());
+    assert_eq!(
+        registry.catalog(&scope_a, None).unwrap().omitted.len(),
+        2
+    );
+
+    // A global (workspace == None) source with a bound live gate also evaluates that gate.
+    let global_gate = Arc::new(W07LiveGate::new(true));
+    let global_live: Arc<dyn SkillLiveGate> = global_gate.clone();
+    let gated_global_reg = registry
+        .register_source_with_live_gate(sid("global-gated"), Some(global_live))
+        .unwrap();
+    registry
+        .replace_source(
+            &gated_global_reg,
+            1,
+            vec![metadata("global-gated-skill", "global-gated", true, "gg1")],
+            65_536,
+            Arc::new(TestProvider::new("global-gated-body")),
+        )
+        .unwrap();
+    assert!(registry
+        .get_metadata(&scope_a, &kid("global-gated-skill"))
+        .unwrap()
+        .is_some());
+    global_gate.set(false);
+    assert!(registry
+        .catalog(&scope_a, None)
+        .unwrap()
+        .entries
+        .iter()
+        .all(|m| m.id.as_str() != "global-gated-skill"));
+    assert_eq!(
+        registry
+            .get_metadata(&scope_a, &kid("global-gated-skill"))
+            .unwrap(),
+        None
+    );
+    global_gate.set(true);
+    assert!(registry
+        .get_metadata(&scope_a, &kid("global-gated-skill"))
+        .unwrap()
+        .is_some());
+
+    // (c) In-flight load flips its own live gate false before returning bytes: stale body discarded.
+    let inflight_gate = Arc::new(W07LiveGate::probing(true, Arc::clone(&registry)));
+    let inflight_live: Arc<dyn SkillLiveGate> = inflight_gate.clone();
+    let inflight_reg = registry
+        .register_source_with_live_gate(sid("ws-inflight"), Some(inflight_live))
+        .unwrap();
+    registry
+        .replace_source(
+            &inflight_reg,
+            1,
+            vec![w07_entry("ws-inflight-skill", "ws-inflight", "i1", "/w07/a")],
+            65_536,
+            Arc::new(W07FlipOnceProvider {
+                gate: Arc::clone(&inflight_gate),
+                flipped: AtomicBool::new(false),
+                body: "stale-inflight-body".to_string(),
+            }),
+        )
+        .unwrap();
+    assert!(block_on(registry.load_resource(
+        &scope_a,
+        &kid("ws-inflight-skill"),
+        &SkillResourceKind::Body,
+    ))
+    .is_err());
+    assert!(!registry
+        .catalog(&scope_a, None)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|m| m.id.as_str() == "ws-inflight-skill"));
+    assert_eq!(
+        registry
+            .get_metadata(&scope_a, &kid("ws-inflight-skill"))
+            .unwrap(),
+        None
+    );
+    inflight_gate.set(true);
+    let restored = block_on(registry.load_resource(
+        &scope_a,
+        &kid("ws-inflight-skill"),
+        &SkillResourceKind::Body,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(restored.text, "stale-inflight-body");
+
+    // Global skill remained continuously available across every workspace gate flip.
+    let global_body = block_on(registry.load_resource(
+        &scope_a,
+        &kid("global-keep"),
+        &SkillResourceKind::Body,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(global_body.text, "global-body");
 }

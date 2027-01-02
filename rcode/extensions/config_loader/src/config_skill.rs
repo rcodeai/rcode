@@ -58,6 +58,7 @@ fn builtin_metadata() -> CoreResult<SkillMetadata> {
             kind: SkillSourceKind::Extension,
             trusted_origin: true,
             origin_label: None,
+            workspace: None,
         },
         version: SkillVersion::new(SKILL_VERSION).map_err(|_| unavailable_error())?,
         name: "Configure rcode".to_string(),

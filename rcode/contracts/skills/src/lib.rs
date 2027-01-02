@@ -14,6 +14,7 @@ use rcode_protocol::{AgentId, SessionId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -165,6 +166,27 @@ pub struct SkillSourceRef {
     pub kind: SkillSourceKind,
     pub trusted_origin: bool,
     pub origin_label: Option<String>,
+    /// Internal caller-workspace binding; never serialized into catalog JSON.
+    pub workspace: Option<PathBuf>,
+}
+
+impl SkillSourceRef {
+    /// Constructs a global/legacy source reference with `workspace: None`.
+    pub fn new(source_id: SkillSourceId, kind: SkillSourceKind, trusted_origin: bool) -> Self {
+        Self {
+            source_id,
+            kind,
+            trusted_origin,
+            origin_label: None,
+            workspace: None,
+        }
+    }
+
+    /// Binds this source reference to an exact canonical caller workspace.
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
 }
 
 /// Whether an entry is listed by default or hidden until explicitly activated.
@@ -301,6 +323,13 @@ pub trait SkillContentProvider: Send + Sync + 'static {
     ) -> SkillFuture<'a, CoreResult<Option<SkillContent>>>;
 }
 
+/// Registry-enforced, per-source live validity hook independent of `SkillTrustGate`.
+///
+/// Must be synchronous, non-blocking, and zero-I/O. Never called with a registry lock held.
+pub trait SkillLiveGate: Send + Sync + 'static {
+    fn is_live(&self, scope: &Scope, source: &SkillSourceRef) -> bool;
+}
+
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SOURCE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -320,11 +349,13 @@ struct PublishedSource {
     entries: BTreeMap<SkillId, SkillMetadata>,
     configured_char_budget: usize,
     provider: Arc<dyn SkillContentProvider>,
+    live_gate: Option<Arc<dyn SkillLiveGate>>,
 }
 
 struct RegisteredSource {
     token_id: u64,
     last_revision: u64,
+    live_gate: Option<Arc<dyn SkillLiveGate>>,
     published: Option<Arc<PublishedSource>>,
 }
 
@@ -399,6 +430,15 @@ impl SkillRegistry {
     ///
     /// No metadata, budget, or provider is published before the first [`Self::replace_source`].
     pub fn register_source(&self, source_id: SkillSourceId) -> CoreResult<SkillRegistration> {
+        self.register_source_with_live_gate(source_id, None)
+    }
+
+    /// Claims one unique source identity with an optional registry-enforced live gate.
+    pub fn register_source_with_live_gate(
+        &self,
+        source_id: SkillSourceId,
+        live_gate: Option<Arc<dyn SkillLiveGate>>,
+    ) -> CoreResult<SkillRegistration> {
         let mut inner = self.lock_inner();
         if inner.sources.contains_key(&source_id) {
             return Err(skill_error("skill source is already registered"));
@@ -409,6 +449,7 @@ impl SkillRegistry {
             RegisteredSource {
                 token_id,
                 last_revision: 0,
+                live_gate,
                 published: None,
             },
         );
@@ -497,12 +538,12 @@ impl SkillRegistry {
         }
         let retired = {
             let mut inner = self.lock_inner();
-            let (token_id, last_revision) = {
+            let (token_id, last_revision, live_gate) = {
                 let source = inner
                     .sources
                     .get(&registration.source_id)
                     .ok_or_else(Self::invalid_registration)?;
-                (source.token_id, source.last_revision)
+                (source.token_id, source.last_revision, source.live_gate.clone())
             };
             if token_id != registration.token_id {
                 return Err(Self::invalid_registration());
@@ -528,6 +569,7 @@ impl SkillRegistry {
                     entries: map,
                     configured_char_budget,
                     provider,
+                    live_gate,
                 });
                 source.published.replace(published)
             };
@@ -649,6 +691,13 @@ impl SkillRegistry {
         let mut eligible_by_id: BTreeMap<&SkillId, Vec<&SkillMetadata>> = BTreeMap::new();
         for source in &snapshot.sources {
             for (id, metadata) in &source.entries {
+                if !source_live_admissible(
+                    scope,
+                    &metadata.source,
+                    source.live_gate.as_deref(),
+                ) {
+                    continue;
+                }
                 if !metadata.enabled {
                     continue;
                 }
@@ -668,6 +717,15 @@ impl SkillRegistry {
         let mut items: Vec<SkillMetadata> = Vec::new();
         let mut omitted: Vec<SkillOmissionDiagnostic> = Vec::new();
         for (id, matches) in eligible_by_id {
+            let has_global = matches.iter().any(|m| m.source.workspace.is_none());
+            let matches: Vec<&SkillMetadata> = if has_global {
+                matches
+                    .into_iter()
+                    .filter(|m| m.source.workspace.is_none())
+                    .collect()
+            } else {
+                matches
+            };
             if matches.len() > 1 {
                 for metadata in matches {
                     omitted.push(SkillOmissionDiagnostic {
@@ -732,9 +790,9 @@ impl SkillRegistry {
     /// generation from the same immutable snapshot.
     ///
     /// This direct admission path is independent of catalog rendering limits. Returns `Ok(None)`
-    /// only when no published source declares the id; ambiguous or ineligible matching entries
-    /// fail closed with value-free errors. The generation is rechecked after eligibility
-    /// evaluation before the pair is returned.
+    /// when no workspace/live-gate-visible source declares the id; visible but ineligible matching
+    /// entries fail closed with value-free errors. Live eligibility and the generation are
+    /// rechecked after eligibility evaluation before the pair is returned.
     ///
     /// Spec: SKC-API-02, SKC-ACC-02, SKC-ACC-03, SKC-ACC-04
     pub fn get_metadata(
@@ -742,7 +800,7 @@ impl SkillRegistry {
         scope: &Scope,
         id: &SkillId,
     ) -> CoreResult<Option<(u64, SkillMetadata)>> {
-        let (enabled, captured_generation, sources, any_match) =
+        let (enabled, captured_generation, sources, _any_match) =
             self.matching_sources_snapshot(id);
         if !enabled {
             return Err(skill_error("skill is unavailable"));
@@ -752,10 +810,19 @@ impl SkillRegistry {
         let gate_ref = gate.as_deref();
 
         let mut eligible: Vec<&SkillMetadata> = Vec::new();
+        let mut any_visible_match = false;
         for source in &sources {
             let Some(metadata) = source.entries.get(id) else {
                 continue;
             };
+            if !source_live_admissible(
+                scope,
+                &metadata.source,
+                source.live_gate.as_deref(),
+            ) {
+                continue;
+            }
+            any_visible_match = true;
             if !metadata.enabled {
                 continue;
             }
@@ -768,14 +835,37 @@ impl SkillRegistry {
             }
             eligible.push(metadata);
         }
+        prefer_global(&mut eligible, |m| m.source.workspace.is_none());
         match eligible.len() {
-            0 if any_match => Err(skill_error("skill is unavailable")),
+            0 if any_visible_match => Err(skill_error("skill is unavailable")),
             0 => Ok(None),
             1 => {
-                // Recheck the accepted generation after trust/scope eligibility evaluation so a
-                // publication during that evaluation cannot pair a retired metadata snapshot with
-                // a live generation.
-                if !self.availability_at_generation(captured_generation) {
+                // Recheck live workspace/gate/trust eligibility and accepted generation after
+                // eligibility evaluation before pairing metadata with the generation.
+                let recheck = {
+                    let mut entries = Vec::new();
+                    for source in &sources {
+                        let Some(current) = source.entries.get(id) else {
+                            continue;
+                        };
+                        if source_live_admissible(
+                            scope,
+                            &current.source,
+                            source.live_gate.as_deref(),
+                        ) && current.enabled
+                            && policy.permits(id, current.visibility == SkillVisibility::Hidden)
+                            && trust_admissible(scope, gate_ref, &current.source)
+                        {
+                            entries.push(current);
+                        }
+                    }
+                    prefer_global(&mut entries, |m| m.source.workspace.is_none());
+                    entries
+                };
+                if recheck.len() != 1
+                    || recheck[0] != eligible[0]
+                    || !self.availability_at_generation(captured_generation)
+                {
                     return Err(skill_error("skill is unavailable"));
                 }
                 Ok(Some((captured_generation, (*eligible[0]).clone())))
@@ -861,6 +951,29 @@ fn resolve_scope_policy(scope: &Scope) -> CoreResult<SkillScopePolicy> {
         .map_err(|_| skill_error("skill scope policy is invalid"))
 }
 
+fn source_live_admissible(
+    scope: &Scope,
+    source: &SkillSourceRef,
+    live_gate: Option<&dyn SkillLiveGate>,
+) -> bool {
+    if let Some(workspace) = &source.workspace {
+        let Ok(Some(meta)) = scope.get_inherited(&rcode_protocol::keys::SESSION_META) else {
+            return false;
+        };
+        if meta.directory.as_ref() != Some(workspace) {
+            return false;
+        }
+        return live_gate.map_or(false, |gate| gate.is_live(scope, source));
+    }
+    live_gate.map_or(true, |gate| gate.is_live(scope, source))
+}
+
+fn prefer_global<T>(entries: &mut Vec<T>, is_global: impl Fn(&T) -> bool) {
+    if entries.iter().any(|entry| is_global(entry)) {
+        entries.retain(|entry| is_global(entry));
+    }
+}
+
 fn trust_admissible(
     scope: &Scope,
     gate: Option<&dyn SkillTrustGate>,
@@ -888,6 +1001,13 @@ fn collect_eligible(
         let Some(metadata) = source.entries.get(id) else {
             continue;
         };
+        if !source_live_admissible(
+            scope,
+            &metadata.source,
+            source.live_gate.as_deref(),
+        ) {
+            continue;
+        }
         if !metadata.enabled {
             continue;
         }
@@ -900,6 +1020,7 @@ fn collect_eligible(
         }
         eligible.push(((*metadata).clone(), Arc::clone(&source.provider)));
     }
+    prefer_global(&mut eligible, |(m, _)| m.source.workspace.is_none());
     eligible
 }
 

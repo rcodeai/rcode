@@ -180,14 +180,57 @@ pub(crate) fn render_metadata(metadata: &SkillMetadata) -> String {
     output.push_str(",\"enabled\":");
     push_json_bool(&mut output, metadata.enabled);
     output.push_str(",\"visibility\":");
-    push_json_string(
-        &mut output,
-        match &metadata.visibility {
-            SkillVisibility::Listed => "listed",
-            SkillVisibility::Hidden => "hidden",
-        },
-    );
+        push_json_string(
+            &mut output,
+            match &metadata.visibility {
+                SkillVisibility::Listed => "listed",
+                SkillVisibility::Hidden => "hidden",
+            },
+        );
     output.push('}');
     output
+}
+
+#[cfg(test)]
+mod w07_tests {
+    use super::*;
+    use rcode_skills_contract::{SkillSourceRef, SkillVersion};
+    use std::path::PathBuf;
+
+    #[test]
+    fn w07_workspace_binding_never_leaks_host_path_in_json() {
+        let cwd = PathBuf::from("/canonical/private-workspace-path");
+        let metadata = SkillMetadata {
+            id: SkillId::new("ws-demo").expect("valid id"),
+            source: SkillSourceRef {
+                source_id: SkillSourceId::new("ws-src-demo").expect("valid source id"),
+                kind: SkillSourceKind::Inline,
+                trusted_origin: true,
+                origin_label: None,
+                workspace: Some(cwd.clone()),
+            },
+            version: SkillVersion::new("v1").expect("valid version"),
+            name: "Demo".to_string(),
+            description: "Description".to_string(),
+            tags: vec!["tag".to_string()],
+            when_to_use: None,
+            allowed_tools: None,
+            metadata: Default::default(),
+            has_resources: true,
+            enabled: true,
+            visibility: SkillVisibility::Listed,
+        };
+        let meta_json = render_metadata(&metadata);
+        assert!(!meta_json.contains("private-workspace-path"));
+        assert!(!meta_json.contains("workspace"));
+        let index_json = render_index(&SkillCatalogSnapshot {
+            generation: 7,
+            configured_char_budget: 4096,
+            entries: vec![metadata],
+            omitted: Vec::new(),
+        });
+        assert!(!index_json.contains("private-workspace-path"));
+        assert!(index_json.contains("\"id\":\"ws-demo\""));
+    }
 }
 

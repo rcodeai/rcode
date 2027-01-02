@@ -8,6 +8,7 @@ mod activation;
 mod bindings;
 mod config;
 mod errors;
+mod lifecycle;
 mod prompt;
 mod render;
 mod state;
@@ -19,8 +20,7 @@ use crate::state::SkillsShared;
 use crate::vfs::SkillVirtualFiles;
 
 use rcode_core::{
-    ConfigResolutionContext, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
-    TOPIC_CONFIG_RELOADED,
+    ConfigResolutionContext, CoreError, CoreResult, Extension, QuiescePhase, Scope,
 };
 use rcode_protocol::{DataRoot, VirtualFileProvider, VirtualFileRegistry};
 use rcode_skills_contract::{
@@ -28,8 +28,8 @@ use rcode_skills_contract::{
 };
 use rcode_system_prompt_contract::SystemPromptRegistry;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
 const EXTENSION_NAME: &str = "skills";
@@ -41,6 +41,7 @@ pub struct SkillsExtension {
 struct ExtensionInner {
     home: Option<PathBuf>,
     shared: Mutex<Option<Arc<SkillsShared>>>,
+    workspaces: Arc<lifecycle::WorkspaceRuntime>,
 }
 
 impl SkillsExtension {
@@ -54,6 +55,7 @@ impl SkillsExtension {
             inner: Arc::new(ExtensionInner {
                 home,
                 shared: Mutex::new(None),
+                workspaces: Arc::new(lifecycle::WorkspaceRuntime::new()),
             }),
         }
     }
@@ -120,19 +122,13 @@ impl Extension for SkillsExtension {
             CoreError::Config("invalid skills config source identifier".to_string())
         })?;
         let (sealed, _) = watch::channel(false);
-        let shared = Arc::new(SkillsShared {
-            registry: Arc::clone(&skill_registry),
-            registration: Mutex::new(None),
-            vfs_registration: Mutex::new(None),
-            context: Arc::clone(&context),
-            data_root: data_root.clone(),
+        let shared = SkillsShared::new(
+            Arc::clone(&skill_registry),
+            Arc::clone(&context),
+            data_root.clone(),
             source_id,
-            current: RwLock::new(None),
-            publish_lock: Mutex::new(()),
             sealed,
-            activation_lock: tokio::sync::Mutex::new(()),
-            last_announced_generation: AtomicU64::new(0),
-        });
+        )?;
 
         bindings::register(scope, &context, data_root)?;
 
@@ -182,53 +178,29 @@ impl Extension for SkillsExtension {
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         if phase == QuiescePhase::DrainObservers {
             if let Ok(shared) = self.shared() {
-                let _publish = lock_recover(&shared.publish_lock);
-                shared.sealed.send_replace(true);
+                {
+                    let _publish = lock_recover(&shared.publish_lock);
+                    shared.sealed.send_replace(true);
+                }
+                shared.release_all_workspaces();
             }
+            self.inner.workspaces.release_all();
         }
         Ok(())
     }
 
     async fn run(&self, scope: Scope) -> CoreResult<()> {
-        let shared = self.shared()?;
-        let mut receiver =
-            scope
-                .event_bus()
-                .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
-        let mut sealed = shared.sealed.subscribe();
-        loop {
-            if *sealed.borrow_and_update() {
-                return Ok(());
-            }
-            tokio::select! {
-                biased;
-                _ = scope.cancellation().cancelled() => return Ok(()),
-                changed = sealed.changed() => {
-                    if changed.is_err() || *sealed.borrow_and_update() {
-                        return Ok(());
-                    }
-                }
-                event = receiver.recv() => {
-                    if event.is_none() || *sealed.borrow() {
-                        return Ok(());
-                    }
-                    match reconcile_hint(&shared, &scope).await {
-                        Ok(()) => {}
-                        Err(CoreError::Cancelled) => return Ok(()),
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error.diagnostic(),
-                                "skills catalog reload hint failed"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        lifecycle::run_supervised(
+            self.shared()?,
+            scope,
+            Arc::clone(&self.inner.workspaces),
+        )
+        .await
     }
 
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
         if let Ok(shared) = self.shared() {
+            shared.release_all_workspaces();
             let _publish = lock_recover(&shared.publish_lock);
             let registration = lock_recover(&shared.registration).take();
             if let Some(registration) = registration {
@@ -245,12 +217,13 @@ impl Extension for SkillsExtension {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *current = None;
         }
+        self.inner.workspaces.release_all();
         *lock_recover(&self.inner.shared) = None;
         Ok(())
     }
 }
 
-async fn reconcile_hint(shared: &Arc<SkillsShared>, scope: &Scope) -> CoreResult<()> {
+pub(crate) async fn reconcile_hint(shared: &Arc<SkillsShared>, scope: &Scope) -> CoreResult<()> {
     scope
         .config_store()
         .admit(|_| {
