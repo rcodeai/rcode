@@ -182,8 +182,8 @@ impl UsageService {
             Ok(Some(limits)) => ProviderUsageReport { provider_id: id.to_owned(), observed_at_ms: Some(now), status: UsageStatus::Ready, limits: sanitize(limits), diagnostic: None },
             Ok(None) if from_headers => current.clone(),
             Ok(None) => ProviderUsageReport { provider_id: id.to_owned(), observed_at_ms: Some(now), status: UsageStatus::Unsupported, limits: Vec::new(), diagnostic: None },
-            Err(_) if matches!(current.status, UsageStatus::Ready | UsageStatus::Stale) && current.observed_at_ms.is_some() => ProviderUsageReport { status: UsageStatus::Stale, diagnostic: Some("Usage refresh failed".into()), ..current.clone() },
-            Err(_) => ProviderUsageReport { provider_id: id.to_owned(), observed_at_ms: None, status: UsageStatus::Failed, limits: Vec::new(), diagnostic: Some("Usage refresh failed".into()) },
+            Err(error) if matches!(current.status, UsageStatus::Ready | UsageStatus::Stale) && current.observed_at_ms.is_some() => ProviderUsageReport { status: UsageStatus::Stale, diagnostic: Some(usage_diagnostic(&error)), ..current.clone() },
+            Err(error) => ProviderUsageReport { provider_id: id.to_owned(), observed_at_ms: None, status: UsageStatus::Failed, limits: Vec::new(), diagnostic: Some(usage_diagnostic(&error)) },
         };
         let Some(registry) = self.registry.upgrade() else { return Ok(None); };
         let committed = registry.with_current_provider(id, provider, || {
@@ -298,6 +298,12 @@ impl ProviderUsageService for UsageService {
         reports.sort_by(|a,b| a.provider_id.cmp(&b.provider_id));
         Ok(ProviderUsageSnapshot { providers: reports })
     }
+}
+
+fn usage_diagnostic(error: &rcode_core::CoreError) -> String {
+    rcode_protocol::redact_upstream_diagnostic(&error.to_string(), &[], 8 * 1024)
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or_else(|| "Usage refresh failed".to_owned())
 }
 
 fn remaining_fraction(limit: &UsageLimit) -> Option<f64> {
@@ -415,12 +421,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use rcode_protocol::{LlmEventStream, LlmRequest, LlmResponse, ProviderDeclaration};
 
-    #[derive(Clone, Copy)]
-    enum Reply { Ready, Unsupported, Failed }
+    #[derive(Clone)]
+    enum Reply { Ready, Unsupported, Failed, Message(String), Cancelled }
 
     struct TestProvider {
         calls: AtomicUsize,
-        reply: Reply,
+        reply: Mutex<Reply>,
         blocked: bool,
         release: tokio::sync::Notify,
         identity: Mutex<String>,
@@ -439,7 +445,7 @@ mod tests {
         async fn query_usage(&self, _: &Scope) -> CoreResult<Option<Vec<UsageLimit>>> {
             let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if self.blocked { self.release.notified().await; }
-            match self.reply {
+            match &*self.reply.lock().unwrap() {
                 Reply::Ready => Ok(Some(vec![UsageLimit {
                     id: "requests".into(), label: "Requests".into(), scope: UsageScope::Account,
                     unit: UsageUnit::Requests, total: Some(10.0), used: None,
@@ -447,6 +453,8 @@ mod tests {
                 }])),
                 Reply::Unsupported => Ok(None),
                 Reply::Failed => Err(crate::external("upstream detail must not be exposed")),
+                Reply::Message(message) => Err(crate::external(message.clone())),
+                Reply::Cancelled => Err(rcode_core::CoreError::Cancelled),
             }
         }
     }
@@ -458,7 +466,7 @@ mod tests {
         let registry = Arc::new(ProviderRegistry::new(&scope));
         let owner = registry.claim_owner("test", ProviderDeclaration::fixed(vec!["provider".into()])).unwrap();
         registry.publish_initial().unwrap();
-        let provider = Arc::new(TestProvider { calls: AtomicUsize::new(0), reply, blocked, release: tokio::sync::Notify::new(), identity: Mutex::new("identity".into()) });
+        let provider = Arc::new(TestProvider { calls: AtomicUsize::new(0), reply: Mutex::new(reply), blocked, release: tokio::sync::Notify::new(), identity: Mutex::new("identity".into()) });
         owner.replace_all(registry.generation(), vec![provider.clone()]).unwrap();
         install(&scope, &registry).unwrap();
         (scope, registry, provider)
@@ -641,6 +649,54 @@ mod tests {
         assert!(limits[0].reset_at_ms.is_some());
         assert_eq!(limits[1].reset_at_ms, Some(1_704_067_200_000));
         assert_eq!(limits[1].scope, UsageScope::Custom("unspecified".into()));
+    }
+
+    #[tokio::test]
+    async fn usage_failure_projects_redacted_reason_and_retains_stale_evidence() {
+        let message = "api_key=sk-secret-value model=kimi-k2 request_id=req-123 https://user:pw@example.com/v1 quota exceeded";
+        let (scope, registry, provider) = fixture(60, Reply::Ready, false);
+        let service = registry.usage().unwrap();
+        let ready = service.query(&scope, Some("provider"), true).await.unwrap();
+        assert_eq!(ready.providers[0].status, UsageStatus::Ready);
+
+        *provider.reply.lock().unwrap() = Reply::Message(message.into());
+        let stale = service.query(&scope, Some("provider"), true).await.unwrap();
+        let report = &stale.providers[0];
+        assert_eq!(report.status, UsageStatus::Stale);
+        assert_eq!(report.limits, ready.providers[0].limits);
+        assert_eq!(report.observed_at_ms, ready.providers[0].observed_at_ms);
+        let expected = rcode_protocol::redact_upstream_diagnostic(&crate::external(message).to_string(), &[], 8 * 1024).unwrap();
+        assert_eq!(report.diagnostic.as_deref(), Some(expected.as_str()));
+        let diagnostic = report.diagnostic.as_deref().unwrap();
+        assert!(!diagnostic.contains("sk-secret-value"));
+        assert!(!diagnostic.contains("user:pw"));
+        for preserved in ["kimi-k2", "req-123", "https://", "example.com", "quota exceeded"] {
+            assert!(diagnostic.contains(preserved), "missing {preserved} in {diagnostic}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_failure_fallback_failed_and_cancelled_outcomes() {
+        let oversized = "x".repeat(65_537);
+        let (scope, registry, provider) = fixture(60, Reply::Message(oversized), false);
+        let service = registry.usage().unwrap();
+        let failed = service.query(&scope, Some("provider"), true).await.unwrap();
+        let report = &failed.providers[0];
+        assert_eq!(report.status, UsageStatus::Failed);
+        assert_eq!(report.observed_at_ms, None);
+        assert!(report.limits.is_empty());
+        assert_eq!(report.diagnostic.as_deref(), Some("Usage refresh failed"));
+
+        assert_eq!(usage_diagnostic(&crate::external("  \t ")), "Usage refresh failed");
+
+        *provider.reply.lock().unwrap() = Reply::Cancelled;
+        assert!(matches!(
+            service.query(&scope, Some("provider"), true).await,
+            Err(rcode_core::CoreError::Cancelled)
+        ));
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.providers[0].status, UsageStatus::Failed);
+        assert_eq!(snapshot.providers[0].diagnostic.as_deref(), Some("Usage refresh failed"));
     }
 
     #[test]

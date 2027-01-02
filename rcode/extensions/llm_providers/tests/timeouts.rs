@@ -1005,7 +1005,7 @@ async fn http_failure_diagnostics_gate_code_and_type_echoes() {
         .expect("build collision diagnostic provider")
     };
 
-    // A response header value equal to one allowlisted field suppresses only that field.
+    // An ordinary response header does not suppress an allowlisted code.
     let header_server = MockServer::start(vec![Reply::json_with_headers(
         403,
         json!({"error": {"code": "model_access_denied", "type": "permission_error"}}),
@@ -1025,12 +1025,11 @@ async fn http_failure_diagnostics_gate_code_and_type_echoes() {
         403,
         Some(access_denied_hint),
         None,
-        None,
+        Some("model_access_denied"),
         Some("permission_error"),
     );
 
-    // Even when approval hints remain local, a code/type equal to a credential or
-    // request header value must not be echoed.
+    // A code equal to a credential must not be echoed.
     let collision_server = MockServer::start(vec![Reply::json_with_headers(
         403,
         json!({"error": {"message": "Safe diagnostic message.", "code": "model_access_denied", "type": "permission_error"}}),
@@ -1048,7 +1047,7 @@ async fn http_failure_diagnostics_gate_code_and_type_echoes() {
         Some(access_denied_hint),
         Some("Safe diagnostic message."),
         None,
-        None,
+        Some("permission_error"),
     );
 
     // Code/type-only responses are gated too and still retain the local hint.
@@ -1063,7 +1062,7 @@ async fn http_failure_diagnostics_gate_code_and_type_echoes() {
         Ok(_) => panic!("HTTP failure must prevent completion"),
         Err(error) => error,
     };
-    assert_failure_diagnostic(error, 403, Some(access_denied_hint), None, None, None);
+    assert_failure_diagnostic(error, 403, Some(access_denied_hint), None, None, Some("permission_error"));
 }
 
 #[tokio::test]
@@ -1417,11 +1416,6 @@ async fn http_failure_diagnostics_redact_safe_long_context_for_chat() {
             "c2stbG9vcGJhY2s=",
             "%73%6b%2d%6c%6f%6f%70%62%61%63%6b",
             "736b2d6c6f6f706261636b",
-            CONFIGURED_HEADER_CANARY,
-            RESPONSE_HEADER_CANARY,
-            DIAGNOSTIC_URL_CANARY,
-            PROMPT_ECHO_CANARY,
-            "body-request-id-canary",
         ] {
             assert!(
                 !text.contains(redacted),
@@ -1434,11 +1428,11 @@ async fn http_failure_diagnostics_redact_safe_long_context_for_chat() {
             "base64=[REDACTED]",
             "percent=[REDACTED]",
             "hex=[REDACTED]",
-            "header=[REDACTED]",
-            "response-header=[REDACTED]",
-            "endpoint=[REDACTED]",
-            "prompt echo [REDACTED]",
-            "body request id [REDACTED]",
+            "header=configured-header-canary",
+            "response-header=response-header-canary",
+            "endpoint=diagnostic-url-canary",
+            "prompt echo long-context-echo-7f3a9c",
+            "body request id body-request-id-canary",
             "ANSI text",
             "bidi control",
             "line\\nbreak",
@@ -1458,7 +1452,7 @@ async fn http_failure_diagnostics_redact_safe_long_context_for_chat() {
 }
 
 #[tokio::test]
-async fn http_failure_diagnostics_fail_closed_for_unredactable_chat_message() {
+async fn http_failure_diagnostics_scrub_inline_credentials_in_chat_message() {
     let unsafe_message = "api_key=unexpected value with words";
     for streaming in [false, true] {
         let server = MockServer::start(vec![Reply::json_with_headers(
@@ -1479,9 +1473,9 @@ async fn http_failure_diagnostics_fail_closed_for_unredactable_chat_message() {
             error,
             403,
             Some("upstream reports access to the requested model was denied"),
-            None,
-            None,
-            None,
+            Some("api_key=[REDACTED] value with words"),
+            Some("model_access_denied"),
+            Some("permission_error"),
         );
         assert_diagnostic_requests(&server, 1);
     }

@@ -2125,10 +2125,10 @@ async fn automatic_native_scope_changes_for_custom_provider_route_changes() {
 }
 
 #[tokio::test]
-async fn upstream_sse_error_details_are_not_exposed() {
-    const SENTINEL: &str = "native-state-canary";
+async fn upstream_sse_error_details_redact_credentials_and_keep_reason() {
+    let detail = "native-state-canary overload for model gpt-test; key sk-loopback";
     let server = MockServer::start(vec![Reply::sse(vec![frame(json!({
-        "error": {"message": SENTINEL},
+        "error": {"message": detail},
     }))])])
     .await;
     let env = env();
@@ -2145,8 +2145,10 @@ async fn upstream_sse_error_details_are_not_exposed() {
     };
     match error {
         CoreError::External { message, .. } => {
-            assert!(message.contains("upstream stream error"));
-            assert!(!message.contains(SENTINEL));
+            assert!(message.starts_with("openai_compat reported an upstream stream error: "));
+            assert!(message.contains("native-state-canary overload for model gpt-test"));
+            assert!(message.contains("key [REDACTED]"));
+            assert!(!message.contains("sk-loopback"));
         }
         other => panic!("expected CoreError::External, got {other:?}"),
     }
@@ -2773,4 +2775,205 @@ async fn volatile_tail_marker_before_canonical_history_fails_without_network() {
         .expect_err("marked volatile entry before canonical history must fail");
     assert!(matches!(error, CoreError::External { .. }));
     assert_eq!(server.request_count(), 0);
+}
+
+fn chat_stream_diag_detail() -> String {
+    concat!(
+        "Upstream rate limited model gpt-test; literal sk-loopback, ",
+        "base64 c2stbG9vcGJhY2s=, url-base64 c2stbG9vcGJhY2s, ",
+        "percent %73%6b%2d%6c%6f%6f%70%62%61%63%6b, hex 736b2d6c6f6f706261636b; ",
+        "api_key=chat-inline-key-777; ",
+        "login https://bob:chat-userinfo-pw-9@example.invalid/auth; ",
+        "see https://docs.example.invalid/chat?tab=limits and /v1/chat/completions; ",
+        "request ID req-chat-4321; trace trace-chat-8765; ",
+        "prompt echo \"explain Rust lifetimes\"; ",
+        "lineA\nlineB \u{001b}[31mansi\u{001b}[0m \u{2028}end"
+    )
+    .to_string()
+}
+
+fn assert_chat_stream_detail(message: &str, fixed_prefix: &str) {
+    let detail = message
+        .strip_prefix(&format!("{fixed_prefix}: "))
+        .unwrap_or_else(|| panic!("expected {fixed_prefix:?} with detail, got {message:?}"));
+    for retained in [
+        "Upstream rate limited model gpt-test",
+        "https://[REDACTED]@example.invalid/auth",
+        "api_key=[REDACTED];",
+        "https://docs.example.invalid/chat?tab=limits",
+        "/v1/chat/completions",
+        "request ID req-chat-4321",
+        "trace trace-chat-8765",
+        "prompt echo \"explain Rust lifetimes\"",
+        "lineA\\nlineB",
+        "\\u{001b}",
+        "\\u{2028}",
+    ] {
+        assert!(detail.contains(retained), "missing {retained:?} in {detail}");
+    }
+    assert!(detail.contains("[REDACTED]"));
+    for leaked in [
+        "sk-loopback",
+        "c2stbG9vcGJhY2s=",
+        "c2stbG9vcGJhY2s",
+        "%73%6b%2d%6c%6f%6f%70%62%61%63%6b",
+        "736b2d6c6f6f706261636b",
+        "chat-inline-key-777",
+        "chat-userinfo-pw-9",
+        "bob:",
+    ] {
+        assert!(!detail.contains(leaked), "leaked {leaked} in {detail}");
+    }
+    for control in ['\n', '\r', '\u{001b}', '\u{2028}'] {
+        assert!(!detail.contains(control), "raw control {control:?} in {detail}");
+    }
+}
+
+async fn chat_stream_error_message(
+    provider: &OpenAiCompatProvider,
+    scope: &Scope,
+    req: &LlmRequest,
+) -> String {
+    let mut stream = provider.stream(scope, req).await.expect("open chat stream");
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(LlmStreamEvent::Completed(_)) => panic!("Completed emitted before failure"),
+            Ok(_) => {}
+            Err(error) => {
+                let CoreError::External { message, .. } = &error else {
+                    panic!("expected CoreError::External, got {error:?}");
+                };
+                let message = message.clone();
+                while let Some(event) = stream.next().await {
+                    assert!(
+                        !matches!(event, Ok(LlmStreamEvent::Completed(_))),
+                        "Completed emitted after failure"
+                    );
+                }
+                return message;
+            }
+        }
+    }
+    panic!("stream ended without reporting an error");
+}
+
+#[tokio::test]
+async fn chat_sse_error_frames_keep_reason_and_redact_credentials_all_protocols() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let detail = chat_stream_diag_detail();
+    let fixed_prefix = "openai_compat reported an upstream stream error";
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        let server = MockServer::start(vec![Reply::sse(vec![frame(json!({
+            "error": {"code": "rate_limit_exceeded", "message": detail},
+        }))])])
+        .await;
+        let env = env();
+        let provider = provider_with_chat(&server, &env, chat_protocol, None);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let message = chat_stream_error_message(&provider, &scope, &request(0)).await;
+        assert_chat_stream_detail(&message, fixed_prefix);
+        assert_eq!(server.request_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn chat_sse_error_frames_without_safe_detail_keep_fixed_message() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let fixed_prefix = "openai_compat reported an upstream stream error";
+    let oversized = format!("{} sk-loopback", "p".repeat(9 * 1024));
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        for payload in [
+            json!({"error": {"message": "   "}}),
+            json!({"error": {"message": false}}),
+            json!({"error": {"message": oversized}}),
+        ] {
+            let server = MockServer::start(vec![Reply::sse(vec![frame(payload)])]).await;
+            let env = env();
+            let provider = provider_with_chat(&server, &env, chat_protocol, None);
+            let scope = Scope::new_root(ConfigDocument::new());
+            let message = chat_stream_error_message(&provider, &scope, &request(0)).await;
+            assert_eq!(message, fixed_prefix, "protocol {chat_protocol:?}");
+            assert!(!message.contains("sk-loopback"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_sse_error_detail_preserves_context_overflow_without_completed() {
+    // Spec: LLM-API-03, LLM-ACC-03, PROTO-API-05
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    let fixed_prefix = "openai_compat reported an upstream stream error";
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        let server = MockServer::start(vec![Reply::sse(vec![frame(json!({
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "Prompt exceeds context window for gpt-test; sk-loopback",
+            },
+        }))])])
+        .await;
+        let env = env();
+        let provider = provider_with_chat(&server, &env, chat_protocol, None);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(InvocationFailureFeedback::default());
+        scope.register_service(Arc::clone(&feedback)).unwrap();
+        let message = chat_stream_error_message(&provider, &scope, &request(0)).await;
+        assert_eq!(feedback.take(), Some(ProviderFailure::ContextOverflow));
+        assert!(message.starts_with(&format!(
+            "{fixed_prefix}: Prompt exceeds context window for gpt-test; "
+        )));
+        assert!(message.contains("[REDACTED]"));
+        assert!(!message.contains("sk-loopback"));
+        assert_eq!(server.request_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn chat_http_diagnostics_redact_credentials_and_keep_trace_and_request_ids() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let message = concat!(
+        "Denied for model gpt-test; key sk-loopback, b64 c2stbG9vcGJhY2s=, ",
+        "hex 736b2d6c6f6f706261636b; token=inline-http-token-55; ",
+        "URL https://docs.example.invalid/errors and /v1/chat/completions; ",
+        "request ID req-http-1111; trace trace-http-2222; prompt echo \"list files\""
+    );
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        for streaming in [false, true] {
+            let server = MockServer::start(vec![Reply::json_with_headers(
+                403,
+                json!({"error": {"message": message}}),
+                Vec::new(),
+            )])
+            .await;
+            let env = env();
+            let provider = provider_with_chat(&server, &env, chat_protocol, None);
+            let scope = Scope::new_root(ConfigDocument::new());
+            let req = request(0);
+            let error = if streaming {
+                match provider.stream(&scope, &req).await {
+                    Ok(_) => panic!("HTTP 403 must prevent opening a stream"),
+                    Err(error) => error,
+                }
+            } else {
+                provider.complete(&scope, &req).await.expect_err("HTTP 403")
+            };
+            let text = error.to_string();
+            assert!(text.contains("HTTP 403") && text.contains("for Chat Completions"));
+            assert!(text.contains("Denied for model gpt-test"));
+            assert!(text.contains("request ID req-http-1111"));
+            assert!(text.contains("trace trace-http-2222"));
+            assert!(text.contains("prompt echo \"list files\""));
+            assert!(text.contains("https://docs.example.invalid/errors"));
+            assert!(text.contains("token=[REDACTED];"));
+            assert!(text.contains("[REDACTED]"));
+            for leaked in [
+                "sk-loopback",
+                "c2stbG9vcGJhY2s=",
+                "736b2d6c6f6f706261636b",
+                "inline-http-token-55",
+            ] {
+                assert!(!text.contains(leaked), "protocol {chat_protocol:?}: {text}");
+            }
+            assert_eq!(server.request_count(), 1);
+        }
+    }
 }

@@ -2405,7 +2405,7 @@ async fn custom_thinking_effort_is_preserved_for_complete_and_stream() {
 }
 
 #[tokio::test]
-async fn stream_error_events_omit_upstream_native_state() {
+async fn stream_error_events_redact_credentials_and_keep_reason() {
     let frames = vec![
         frame(
             "message_start",
@@ -2422,7 +2422,10 @@ async fn stream_error_events_omit_upstream_native_state() {
             "error",
             json!({
                 "type": "error",
-                "error": {"type": "overloaded_error", "message": "echoed-native-signature"},
+                "error": {
+                    "type": "overloaded_error",
+                    "message": "Overloaded for claude-test; echoed-native-signature; key sk-ant-loopback",
+                },
             }),
         ),
     ];
@@ -2440,8 +2443,10 @@ async fn stream_error_events_omit_upstream_native_state() {
         .await
         .expect("error event")
         .expect_err("stream error");
-    assert_external_error_contains(&error, "upstream stream error");
-    assert!(!format!("{error:?}").contains("echoed-native-signature"));
+    assert_external_error_contains(&error, "anthropic returned an upstream stream error: ");
+    assert_external_error_contains(&error, "Overloaded for claude-test; echoed-native-signature");
+    assert_external_error_contains(&error, "[REDACTED]");
+    assert!(!error.to_string().contains("sk-ant-loopback"));
     assert!(stream.next().await.is_none());
 }
 
@@ -3411,38 +3416,32 @@ async fn anthropic_http_failure_diagnostics_redact_safe_long_context_and_fail_cl
             "c2stYW50LWxvb3BiYWNr",
             "%73%6b%2d%61%6e%74%2d%6c%6f%6f%70%62%61%63%6b",
             "736b2d616e742d6c6f6f706261636b",
-            CONFIGURED_HEADER_CANARY,
-            RESPONSE_HEADER_CANARY,
-            ENDPOINT_PATH_CANARY,
-            ENDPOINT_QUERY_NAME_CANARY,
-            ENDPOINT_QUERY_VALUE_CANARY,
-            PROMPT_ECHO_CANARY,
-            BODY_REQUEST_ID_CANARY,
         ] {
             assert!(
                 !text.contains(redacted),
                 "streaming {streaming}: leaked {redacted}: {text}"
             );
         }
-        for retained in [
-            "Safe Anthropic long-context diagnostic begins.",
-            "key=[REDACTED]",
-            "base64=[REDACTED]",
-            "percent=[REDACTED]",
-            "hex=[REDACTED]",
-            "header=[REDACTED]",
-            "response-header=[REDACTED]",
-            "endpoint=[REDACTED]",
-            "query=[REDACTED]",
-            "prompt echo [REDACTED]",
-            "body request id [REDACTED]",
-            "ANSI text",
-            "bidi control",
-            "line\\nbreak",
-            safe_tail,
-        ] {
+        let retained = [
+            "Safe Anthropic long-context diagnostic begins.".to_string(),
+            "key=[REDACTED]".to_string(),
+            "base64=[REDACTED]".to_string(),
+            "percent=[REDACTED]".to_string(),
+            "hex=[REDACTED]".to_string(),
+            format!("header={CONFIGURED_HEADER_CANARY}"),
+            format!("response-header={RESPONSE_HEADER_CANARY}"),
+            format!("endpoint={ENDPOINT_PATH_CANARY}"),
+            format!("query={ENDPOINT_QUERY_NAME_CANARY}={ENDPOINT_QUERY_VALUE_CANARY}"),
+            format!("prompt echo {PROMPT_ECHO_CANARY}"),
+            format!("body request id {BODY_REQUEST_ID_CANARY}"),
+            "ANSI text".to_string(),
+            "bidi control".to_string(),
+            "line\\nbreak".to_string(),
+            safe_tail.to_string(),
+        ];
+        for retained in &retained {
             assert!(
-                text.contains(retained),
+                text.contains(retained.as_str()),
                 "streaming {streaming}: missing {retained}: {text}"
             );
         }
@@ -3474,11 +3473,148 @@ async fn anthropic_http_failure_diagnostics_redact_safe_long_context_and_fail_cl
         let text = error.to_string();
         assert!(text.contains("HTTP 401"));
         assert!(text.contains("upstream reports invalid or missing credentials"));
-        assert!(!text.contains("upstream message:"));
-        assert!(!text.contains("upstream type:"));
-        assert!(!text.contains("api_key"));
+        assert!(text.contains("upstream message: api_key=[REDACTED] value with words"));
+        assert!(!text.contains("unexpected"));
         assert_eq!(server.request_count(), 1);
     }
+}
+
+fn anthropic_stream_diag_detail() -> String {
+    concat!(
+        "Anthropic overload on model claude-test; literal sk-ant-loopback, ",
+        "base64 c2stYW50LWxvb3BiYWNr, ",
+        "percent %73%6b%2d%61%6e%74%2d%6c%6f%6f%70%62%61%63%6b, ",
+        "hex 736b2d616e742d6c6f6f706261636b; token=anth-stream-inline-31; ",
+        "login https://carol:anth-userinfo-88@example.invalid/auth; ",
+        "see https://docs.example.invalid/anthropic and /v1/messages; ",
+        "request ID req-anth-5555; trace trace-anth-6666; ",
+        "prompt echo \"review this diff\"; ",
+        "first\nsecond \u{001b}[33mwarn\u{001b}[0m \u{2028}last"
+    )
+    .to_string()
+}
+
+async fn anthropic_stream_failure(provider: &AnthropicProvider, scope: &Scope, req: &LlmRequest) -> String {
+    let mut stream = provider.stream(scope, req).await.expect("open Anthropic stream");
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(LlmStreamEvent::Completed(_)) => panic!("Completed before stream failure"),
+            Ok(_) => {}
+            Err(error) => {
+                let CoreError::External { message, .. } = &error else {
+                    panic!("expected CoreError::External, got {error:?}");
+                };
+                let message = message.clone();
+                while let Some(event) = stream.next().await {
+                    assert!(
+                        !matches!(event, Ok(LlmStreamEvent::Completed(_))),
+                        "Completed after stream error"
+                    );
+                }
+                return message;
+            }
+        }
+    }
+    panic!("Anthropic stream ended without error");
+}
+
+#[tokio::test]
+async fn anthropic_error_events_keep_reason_and_redact_credentials() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let detail = anthropic_stream_diag_detail();
+    let fixed_prefix = "anthropic returned an upstream stream error";
+    let server = MockServer::start(vec![Reply::sse(vec![frame(
+        "error",
+        json!({"type": "error", "error": {"type": "api_error", "message": detail}}),
+    )])])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let message = anthropic_stream_failure(&provider, &scope, &request(0)).await;
+    let detail_out = message
+        .strip_prefix(&format!("{fixed_prefix}: "))
+        .unwrap_or_else(|| panic!("expected detail after fixed prefix, got {message:?}"));
+    for retained in [
+        "Anthropic overload on model claude-test",
+        "https://[REDACTED]@example.invalid/auth",
+        "token=[REDACTED];",
+        "https://docs.example.invalid/anthropic",
+        "/v1/messages",
+        "request ID req-anth-5555",
+        "trace trace-anth-6666",
+        "prompt echo \"review this diff\"",
+        "first\\nsecond",
+        "\\u{001b}",
+        "\\u{2028}",
+    ] {
+        assert!(detail_out.contains(retained), "missing {retained:?} in {detail_out}");
+    }
+    for leaked in [
+        "sk-ant-loopback",
+        "c2stYW50LWxvb3BiYWNr",
+        "%73%6b%2d%61%6e%74%2d%6c%6f%6f%70%62%61%63%6b",
+        "736b2d616e742d6c6f6f706261636b",
+        "anth-stream-inline-31",
+        "anth-userinfo-88",
+        "carol:",
+    ] {
+        assert!(!detail_out.contains(leaked), "leaked {leaked} in {detail_out}");
+    }
+    for control in ['\n', '\r', '\u{001b}', '\u{2028}'] {
+        assert!(!detail_out.contains(control));
+    }
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_error_events_without_safe_detail_keep_fixed_message() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let fixed = "anthropic returned an upstream stream error";
+    let oversized = format!("{} sk-ant-loopback", "q".repeat(9 * 1024));
+    for payload in [
+        json!({"type": "error", "error": {"type": "api_error", "message": ""}}),
+        json!({"type": "error", "error": {"type": "api_error", "message": 17}}),
+        json!({"type": "error", "error": {"type": "api_error", "message": oversized}}),
+    ] {
+        let server = MockServer::start(vec![Reply::sse(vec![frame("error", payload)])]).await;
+        let env = env();
+        let provider = provider(&server, &env);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let message = anthropic_stream_failure(&provider, &scope, &request(0)).await;
+        assert_eq!(message, fixed);
+        assert!(!message.contains("sk-ant-loopback"));
+    }
+}
+
+#[tokio::test]
+async fn anthropic_error_detail_preserves_overflow_and_avoids_completed() {
+    // Spec: LLM-API-03, LLM-ACC-03, PROTO-API-05
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    let server = MockServer::start(vec![Reply::sse(vec![frame(
+        "error",
+        json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 210000 tokens > 200000 maximum; sk-ant-loopback",
+            },
+        }),
+    )])])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let feedback = Arc::new(InvocationFailureFeedback::default());
+    scope.register_service(Arc::clone(&feedback)).unwrap();
+    let message = anthropic_stream_failure(&provider, &scope, &request(0)).await;
+    assert_eq!(feedback.take(), Some(ProviderFailure::ContextOverflow));
+    assert!(message.starts_with(
+        "anthropic returned an upstream stream error: prompt is too long: 210000 tokens"
+    ));
+    assert!(message.contains("[REDACTED]"));
+    assert!(!message.contains("sk-ant-loopback"));
+    assert_eq!(server.request_count(), 1);
 }
 
 fn marked_system_injection(id: &str, source_id: &str, content: &str, timestamp_ms: u64) -> DialogMessage {

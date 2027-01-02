@@ -220,6 +220,19 @@ fn stamp_request_output_duration(
         request_output_duration_ns(dispatched_at, terminal_received_at);
 }
 
+/// Formats a post-acquisition SSE failure message, gating detail on the complete frame size.
+pub(crate) fn stream_failure_detail(
+    prefix: &str,
+    frame_data: &str,
+    value: &serde_json::Value,
+    secrets: &[&str],
+) -> String {
+    if frame_data.len() > 8 * 1024 {
+        return prefix.to_string();
+    }
+    crate::transport::failure_detail(prefix, value, secrets)
+}
+
 pub(crate) trait SseAssembler: Send {
     fn handle(&mut self, event: SseEvent) -> CoreResult<Assembled>;
 
@@ -523,9 +536,36 @@ impl<A: SseAssembler> StreamDriver<A> {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_assembly, checked_duration_ns, request_output_duration_ns,
+        accept_assembly, checked_duration_ns, request_output_duration_ns, stream_failure_detail,
         stamp_request_output_duration, Assembled, AssembledDelta, SseDecoder,
     };
+
+    #[test]
+    fn stream_failure_detail_gates_oversize_frames_and_redacts_secrets() {
+        let secret = "sse-diagnostic-secret-9f8e7d6c";
+        let value = serde_json::json!({
+            "error": {
+                "message": format!("model kimi-k2 request req-42 api_key={secret} failed"),
+            }
+        });
+        let prefix = "test reported an upstream stream error";
+        let frame = value.to_string();
+        assert!(frame.len() <= 8 * 1024);
+        let message = stream_failure_detail(prefix, &frame, &value, &[secret]);
+        assert!(message.starts_with(&format!("{prefix}: ")), "{message}");
+        assert!(message.contains("model kimi-k2 request req-42"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+        assert!(!message.contains(secret), "{message}");
+
+        let mut oversize_data = frame;
+        while oversize_data.len() <= 8 * 1024 {
+            oversize_data.push(' ');
+        }
+        assert_eq!(
+            stream_failure_detail(prefix, &oversize_data, &value, &[secret]),
+            prefix
+        );
+    }
 
     #[test]
     fn finish_requires_complete_sse_frame_boundaries() {

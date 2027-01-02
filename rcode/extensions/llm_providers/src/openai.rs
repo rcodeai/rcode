@@ -223,6 +223,8 @@ impl OpenAiCompatProvider {
                 self.chat_protocol,
                 prepared.native_continuation,
                 Some(credential),
+                crate::transport::native_diagnostic_secrets(req)
+                    .map(|secrets| secrets.into_iter().map(str::to_owned).collect()),
             ),
             dispatched_at,
         );
@@ -1193,6 +1195,7 @@ struct OpenAiAssembler {
     chat_protocol: ChatProtocol,
     native_continuation: Option<NativeContinuationBinding>,
     credential: Option<DispatchCredential>,
+    native_secrets: Option<Vec<String>>,
     text: String,
     thinking: String,
     tool_calls_present: bool,
@@ -1212,12 +1215,14 @@ impl OpenAiAssembler {
         chat_protocol: ChatProtocol,
         native_continuation: Option<NativeContinuationBinding>,
         credential: Option<DispatchCredential>,
+        native_secrets: Option<Vec<String>>,
     ) -> Self {
         Self {
             provider_id,
             chat_protocol,
             native_continuation,
             credential,
+            native_secrets,
             text: String::new(),
             thinking: String::new(),
             tool_calls_present: false,
@@ -1372,9 +1377,18 @@ impl SseAssembler for OpenAiAssembler {
         if value.get("error").is_some() {
             self.context_overflow = event.data.len() <= 8 * 1024
                 && crate::transport::structured_context_overflow(&value, false);
-            return Err(external(format!(
-                "{} reported an upstream stream error",
-                self.provider_id
+            let prefix = format!("{} reported an upstream stream error", self.provider_id);
+            let Some(native_secrets) = &self.native_secrets else {
+                return Err(external(prefix));
+            };
+            let mut secrets = self
+                .credential
+                .as_ref()
+                .map(DispatchCredential::diagnostic_secrets)
+                .unwrap_or_default();
+            secrets.extend(native_secrets.iter().map(String::as_str));
+            return Err(external(crate::sse::stream_failure_detail(
+                &prefix, &event.data, &value, &secrets,
             )));
         }
         if self.chat_protocol == ChatProtocol::Deepseek
@@ -1382,7 +1396,19 @@ impl SseAssembler for OpenAiAssembler {
             && crate::transport::structured_context_overflow(&value, false)
         {
             self.context_overflow = event.data.len() <= 8 * 1024;
-            return Err(external(format!("{} reported an upstream stream error", self.provider_id)));
+            let prefix = format!("{} reported an upstream stream error", self.provider_id);
+            let Some(native_secrets) = &self.native_secrets else {
+                return Err(external(prefix));
+            };
+            let mut secrets = self
+                .credential
+                .as_ref()
+                .map(DispatchCredential::diagnostic_secrets)
+                .unwrap_or_default();
+            secrets.extend(native_secrets.iter().map(String::as_str));
+            return Err(external(crate::sse::stream_failure_detail(
+                &prefix, &event.data, &value, &secrets,
+            )));
         }
         let chunk: ChatChunk = serde_json::from_value(value).map_err(|error| {
             external(format!(
@@ -1597,9 +1623,78 @@ mod tests {
     }
 
     #[test]
+    fn chat_stream_error_detail_preserves_context_and_keeps_fixed_fallback() {
+        let mut assembler =
+            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None, None, Some(Vec::new()));
+        let error = assembler
+            .handle(SseEvent {
+                event: None,
+                data: json!({
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": "model gpt-4.1 request req-123 too long api_key=short-secret-123",
+                    }
+                })
+                .to_string(),
+            })
+            .err().expect("upstream error frame");
+        let rcode_core::CoreError::External { message, .. } = error else {
+            panic!("expected external error");
+        };
+        assert_eq!(
+            assembler.failure(),
+            Some(rcode_protocol::ProviderFailure::ContextOverflow)
+        );
+        assert!(message.contains("reported an upstream stream error: "), "{message}");
+        assert!(message.contains("model gpt-4.1 request req-123"), "{message}");
+        assert!(!message.contains("short-secret-123"), "{message}");
+
+        let mut fallback =
+            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None, None, Some(Vec::new()));
+        let error = fallback
+            .handle(SseEvent {
+                event: None,
+                data: json!({"error": {"message": "   "}}).to_string(),
+            })
+            .err().expect("blank error message");
+        let rcode_core::CoreError::External { message, .. } = error else {
+            panic!("expected external error");
+        };
+        assert_eq!(message, "openai_compat reported an upstream stream error");
+    }
+
+    #[test]
+    fn chat_stream_error_redacts_request_native_secrets_and_fails_closed() {
+        let data = json!({"error": {"message": "native opaque-proof-42 request req-42"}}).to_string();
+        for native_secrets in [Some(vec!["opaque-proof-42".to_string()]), None] {
+            let mut assembler = OpenAiAssembler::new(
+                "openai_compat".to_string(),
+                ChatProtocol::Generic,
+                None,
+                None,
+                native_secrets,
+            );
+            let error = assembler
+                .handle(SseEvent { event: None, data: data.clone() })
+                .err()
+                .expect("error frame");
+            let rcode_core::CoreError::External { message, .. } = error else {
+                panic!("expected external error");
+            };
+            assert!(!message.contains("opaque-proof-42"));
+            if assembler.native_secrets.is_some() {
+                assert!(message.contains("request req-42"));
+                assert!(message.contains("[REDACTED]"));
+            } else {
+                assert_eq!(message, "openai_compat reported an upstream stream error");
+            }
+        }
+    }
+
+    #[test]
     fn tool_argument_snapshots_and_fragments_assemble() {
         let mut assembler =
-            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None, None);
+            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None, None, Some(Vec::new()));
         let initial_empty_snapshot = json!({
             "choices": [{
                 "delta": {"tool_calls": [{

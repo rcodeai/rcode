@@ -3247,9 +3247,9 @@ async fn incomplete_failed_and_unterminated_streams_never_commit_tool_calls() {
 
 #[tokio::test]
 async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
-    let upstream_secret = "upstream-message-secret";
+    let upstream_detail = "upstream-message-reason-for-gpt-test";
+    let failed_detail = "failed-response-reason-for-gpt-test";
     let sse_decoder_secret = "sse-decoder-secret";
-    let failed_secret = "failed-response-secret";
     let json_decoder_secret = "json-decoder-secret";
     let argument_decoder_secret = "argument-decoder-secret";
     let malformed_sse = format!(
@@ -3261,7 +3261,7 @@ async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
         "status": "failed",
         "model": "gpt-test",
         "output": [],
-        "error": {"message": failed_secret},
+        "error": {"message": format!("{failed_detail}; credential responses-test-key")},
     });
     let invalid_json_reply = Reply::Response {
         status: 200,
@@ -3281,7 +3281,9 @@ async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
         )],
     );
     let server = MockServer::start(vec![
-        Reply::sse(vec![frame("error", json!({"message": upstream_secret}))]),
+        Reply::sse(vec![frame("error", json!({
+            "message": format!("{upstream_detail}; credential responses-test-key"),
+        }))]),
         Reply::sse(vec![malformed_sse]),
         Reply::sse(vec![frame(
             "response.failed",
@@ -3301,11 +3303,15 @@ async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
     );
 
     let stream_error = stream_error_text(&provider, &scope, &request).await;
-    assert!(!stream_error.contains(upstream_secret));
+    assert!(stream_error.contains(upstream_detail));
+    assert!(stream_error.contains("[REDACTED]"));
+    assert!(!stream_error.contains("responses-test-key"));
     let sse_decode_error = stream_error_text(&provider, &scope, &request).await;
     assert!(!sse_decode_error.contains(sse_decoder_secret));
     let failed_error = stream_error_text(&provider, &scope, &request).await;
-    assert!(!failed_error.contains(failed_secret));
+    assert!(failed_error.contains(failed_detail));
+    assert!(failed_error.contains("[REDACTED]"));
+    assert!(!failed_error.contains("responses-test-key"));
 
     let json_decode_error = provider
         .complete(&scope, &request)
@@ -3393,7 +3399,7 @@ async fn openai_responses_http_auth_diagnostics_include_allowlisted_details() {
     let safe_tail = "final safe diagnostic detail retained beyond the length limit";
     let safe_context = "Additional non-sensitive diagnostic context remains available. ".repeat(5);
     let message = format!(
-        "Safe explanation begins. Literal fixture value is responses-test-key; percent-encoded fixture value is %72esponses%2Dtest%2Dkey; Base64 fixture value is cmVzcG9uc2VzLXRlc3Qta2V5; hexadecimal fixture value is 726573706f6e7365732d746573742d6b6579. Configured request header value is configured. Body request ID is responses-request-id-canary. Response header request ID is responses-header-id-canary. User prompt echo is prompt-echo-canary. Endpoint path is /endpoint-path-canary/v1/responses. Endpoint query components are endpoint-query-name-canary=endpoint-query-value-canary. Before terminal control\u{001b}[31mANSI text\u{001b}[0m after terminal control; before line separator\u{2028}after line separator; before bidi control\u{202e}after bidi control. {safe_context}{safe_tail}"
+        "Safe explanation begins. Literal fixture value is responses-test-key; percent-encoded fixture value is %72esponses%2Dtest%2Dkey; Base64 fixture value is cmVzcG9uc2VzLXRlc3Qta2V5; hexadecimal fixture value is 726573706f6e7365732d746573742d6b6579. Configured request header value is configured. Body request ID is responses-request-id-canary. Response header request ID is responses-header-id-canary. User prompt echo is prompt-echo-canary. Endpoint path is /endpoint-path-canary/v1/responses. Endpoint query components are endpoint-query-name-canary=endpoint-query-value-canary. Quota exhausted for model gpt-test; request ID responses-request-id-canary; trace trace-9d4e2b71. Before terminal control\u{001b}[31mANSI text\u{001b}[0m after terminal control; before line separator\u{2028}after line separator; before bidi control\u{202e}after bidi control. {safe_context}{safe_tail}"
     );
     assert!(message.len() > 256);
     assert!(message.find(safe_tail).is_some_and(|offset| offset > 256));
@@ -3476,13 +3482,6 @@ async fn openai_responses_http_auth_diagnostics_include_allowlisted_details() {
                 "%72esponses%2Dtest%2Dkey",
                 "cmVzcG9uc2VzLXRlc3Qta2V5",
                 "726573706f6e7365732d746573742d6b6579",
-                "configured",
-                "responses-request-id-canary",
-                "responses-header-id-canary",
-                "prompt-echo-canary",
-                "endpoint-path-canary",
-                "endpoint-query-name-canary",
-                "endpoint-query-value-canary",
             ] {
                 assert!(
                     !text.contains(redacted),
@@ -3495,12 +3494,14 @@ async fn openai_responses_http_auth_diagnostics_include_allowlisted_details() {
                 "percent-encoded fixture value is [REDACTED]",
                 "Base64 fixture value is [REDACTED]",
                 "hexadecimal fixture value is [REDACTED]",
-                "Configured request header value is [REDACTED]",
-                "Body request ID is [REDACTED]",
-                "Response header request ID is [REDACTED]",
-                "User prompt echo is [REDACTED]",
-                "Endpoint path is [REDACTED]",
-                "Endpoint query components are [REDACTED]",
+                "Configured request header value is configured.",
+                "Body request ID is responses-request-id-canary.",
+                "Response header request ID is responses-header-id-canary.",
+                "User prompt echo is prompt-echo-canary.",
+                "Endpoint path is /endpoint-path-canary/v1/responses.",
+                "Endpoint query components are endpoint-query-name-canary=endpoint-query-value-canary.",
+                "Quota exhausted for model gpt-test; request ID responses-request-id-canary",
+                "trace trace-9d4e2b71",
                 "Before terminal control",
                 "ANSI text",
                 "after terminal control",
@@ -3531,10 +3532,17 @@ async fn openai_responses_http_auth_diagnostics_reject_unsafe_messages() {
     // Spec: LLM-API-03, LLM-ACC-03, CTR-INV-06
     let cases = [
         (
-            "identifiable unconfigured URL",
+            "non-credential URL is preserved",
             "Contact https://example.invalid/private for details.".to_string(),
-            Some("Contact [REDACTED] for details."),
-            Some("https://example.invalid/private"),
+            Some("Contact https://example.invalid/private for details."),
+            None,
+        ),
+        (
+            "URL userinfo is scrubbed",
+            "Contact https://user:pass-canary-77@example.invalid/private for details."
+                .to_string(),
+            Some("Contact https://[REDACTED]@example.invalid/private for details."),
+            Some("pass-canary-77"),
         ),
         (
             "credential assignment",
@@ -3543,6 +3551,13 @@ async fn openai_responses_http_auth_diagnostics_reject_unsafe_messages() {
             Some("unexpected-value"),
         ),
         ("empty message", String::new(), None, None),
+        ("blank message", "   ".to_string(), None, None),
+        (
+            "unterminated quoted credential fails closed",
+            "api_key=\"unterminated-secret-canary".to_string(),
+            None,
+            Some("unterminated-secret-canary"),
+        ),
     ];
 
     for (case, message, expected_message, sensitive_span) in cases {
@@ -3584,6 +3599,49 @@ async fn openai_responses_http_auth_diagnostics_reject_unsafe_messages() {
             assert!(!text.contains(sensitive_span), "case: {case}");
         }
         assert!(!text.contains("responses-test-key"), "case: {case}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_http_diagnostics_fall_back_when_redacted_output_exceeds_limit() {
+    // 1,100 ESC bytes serialize as 6,600 JSON bytes (< 8 KiB body budget) but render
+    // as 8,800 escaped bytes (> 8 KiB output bound), forcing helper None fallback.
+    let message = format!("prefix\u{001b}{}suffix", "\u{001b}".repeat(1100));
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            403,
+            json!({"error": {
+                "message": message,
+                "code": "model_access_denied",
+                "type": "permission_error",
+            }}),
+            Vec::new(),
+        )])
+        .await;
+        let provider = provider(&server, "openai-budget-fallback", ResponsesDialect::Openai);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(
+            "openai-budget-fallback",
+            vec![DialogMessage::user("Read the file", 1)],
+            tools(),
+        );
+        let error = if streaming {
+            match provider.stream(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                Err(error) => error,
+            }
+        } else {
+            provider.complete(&scope, &req).await.expect_err("HTTP failure")
+        };
+        let rcode_core::CoreError::External { message, .. } = &error else {
+            panic!("expected CoreError::External, got {error:?}");
+        };
+        assert!(message.contains("HTTP 403"));
+        assert!(message.contains("upstream reports access to the requested model was denied"));
+        assert!(!message.contains("upstream message:"));
+        assert!(!message.contains("prefix"));
+        assert!(!message.contains('\u{001b}'));
         assert_eq!(server.requests().len(), 1);
     }
 }
@@ -3841,10 +3899,8 @@ async fn deepseek_responses_http_failures_use_final_retry_detail_and_fail_closed
         let error = error.to_string();
         assert!(error.contains("HTTP 403"));
         assert!(error.contains("upstream reports access to the requested model was denied"));
-        assert!(!error.contains("upstream message:"));
-        assert!(!error.contains("upstream code:"));
-        assert!(!error.contains("upstream type:"));
-        assert!(!error.contains("api_key"));
+        assert!(error.contains("upstream message: api_key=[REDACTED] value with words"));
+        assert!(!error.contains("unexpected"));
         assert_eq!(unsafe_server.requests().len(), 1);
     }
 }
@@ -4500,5 +4556,264 @@ async fn volatile_tail_preserves_positional_input_and_isolates_responses_continu
         let serialized = body.to_string();
         assert!(!serialized.contains("volatile_tail_v1"));
         assert!(!serialized.contains("provider_continuation"));
+    }
+}
+
+fn stream_diag_detail() -> String {
+    concat!(
+        "Quota exhausted for model gpt-test; literal responses-test-key, ",
+        "base64 cmVzcG9uc2VzLXRlc3Qta2V5, percent %72esponses%2Dtest%2Dkey, ",
+        "hex 726573706f6e7365732d746573742d6b6579; token=stream-inline-token-99; ",
+        "login https://alice:userinfo-pass-42@example.invalid/auth; ",
+        "see https://docs.example.invalid/errors/429 and /v1/responses; ",
+        "request ID req-resp-1234; trace trace-resp-5678; ",
+        "ordinary prompt echo \"summarize src/lib.rs\"; ",
+        "line1\nline2 \u{001b}[31mred\u{001b}[0m \u{2028}sep"
+    )
+    .to_string()
+}
+
+fn assert_stream_diag_detail(message: &str, prefix: &str) {
+    let detail = message
+        .strip_prefix(&format!("{prefix}: "))
+        .unwrap_or_else(|| panic!("expected fixed prefix {prefix:?} with detail, got {message:?}"));
+    for retained in [
+        "Quota exhausted for model gpt-test",
+        "https://[REDACTED]@example.invalid/auth",
+        "token=[REDACTED];",
+        "https://docs.example.invalid/errors/429",
+        "/v1/responses",
+        "request ID req-resp-1234",
+        "trace trace-resp-5678",
+        "ordinary prompt echo \"summarize src/lib.rs\"",
+        "line1\\nline2",
+        "\\u{001b}",
+        "\\u{2028}",
+    ] {
+        assert!(detail.contains(retained), "missing {retained:?} in {detail}");
+    }
+    assert!(detail.contains("[REDACTED]"));
+    for leaked in [
+        "responses-test-key",
+        "cmVzcG9uc2VzLXRlc3Qta2V5",
+        "%72esponses%2Dtest%2Dkey",
+        "726573706f6e7365732d746573742d6b6579",
+        "stream-inline-token-99",
+        "userinfo-pass-42",
+        "alice:",
+    ] {
+        assert!(!detail.contains(leaked), "leaked {leaked} in {detail}");
+    }
+    for control in ['\n', '\r', '\u{001b}', '\u{2028}'] {
+        assert!(!detail.contains(control), "raw control {control:?} in {detail}");
+    }
+}
+
+fn external_message(error: &rcode_core::CoreError) -> &str {
+    match error {
+        rcode_core::CoreError::External { message, .. } => message,
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+async fn collect_stream_failure(
+    provider: &ResponsesProvider,
+    scope: &Scope,
+    request: &LlmRequest,
+) -> String {
+    let mut stream = provider
+        .stream(scope, request)
+        .await
+        .expect("open Responses stream");
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(LlmStreamEvent::Completed(_)) => {
+                panic!("Completed emitted before failure")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let message = external_message(&error).to_string();
+                while let Some(event) = stream.next().await {
+                    assert!(
+                        !matches!(event, Ok(LlmStreamEvent::Completed(_))),
+                        "Completed emitted after failure"
+                    );
+                }
+                return message;
+            }
+        }
+    }
+    panic!("stream ended without failure");
+}
+
+fn failed_response_with(error: Value) -> Value {
+    json!({
+        "id": "resp_diag_failed",
+        "object": "response",
+        "status": "failed",
+        "model": "gpt-test",
+        "output": [],
+        "error": error,
+    })
+}
+
+#[tokio::test]
+async fn responses_failed_and_error_frames_keep_reason_and_redact_credentials() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let detail = stream_diag_detail();
+    for (dialect, provider_id) in [
+        (ResponsesDialect::Openai, "openai-resp-detail"),
+        (ResponsesDialect::Deepseek, "deepseek-resp-detail"),
+    ] {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(
+            provider_id,
+            vec![DialogMessage::user("ordinary prompt echo", 1)],
+            Vec::new(),
+        );
+        let stream_prefix = format!("{provider_id} returned a Responses stream error");
+        let failed_prefix = format!("{provider_id} Responses response failed");
+
+        let complete_server = MockServer::start(vec![Reply::json(failed_response_with(
+            json!({"code": "server_error", "message": detail}),
+        ))])
+        .await;
+        let complete_provider = provider(&complete_server, provider_id, dialect);
+        let complete_error = complete_provider
+            .complete(&scope, &req)
+            .await
+            .expect_err("complete response.failed must fail");
+        assert_stream_diag_detail(external_message(&complete_error), &failed_prefix);
+
+        let failed_sse = MockServer::start(vec![Reply::sse(vec![frame(
+            "response.failed",
+            json!({"response": failed_response_with(json!({
+                "code": "server_error", "message": detail,
+            }))}),
+        )])])
+        .await;
+        let failed_provider = provider(&failed_sse, provider_id, dialect);
+        let failed_message = collect_stream_failure(&failed_provider, &scope, &req).await;
+        assert_stream_diag_detail(&failed_message, &failed_prefix);
+
+        for payload in [
+            json!({"error": {"code": "server_error", "message": detail}}),
+            json!({"message": detail}),
+        ] {
+            let server =
+                MockServer::start(vec![Reply::sse(vec![frame("error", payload)])]).await;
+            let adapter = provider(&server, provider_id, dialect);
+            let message = collect_stream_failure(&adapter, &scope, &req).await;
+            assert_stream_diag_detail(&message, &stream_prefix);
+            assert_eq!(server.request_count(), 1);
+        }
+        assert_eq!(complete_server.request_count(), 1);
+        assert_eq!(failed_sse.request_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_failure_frames_without_safe_detail_use_exact_fixed_messages() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let oversized_detail = format!("{} responses-test-key", "z".repeat(9 * 1024));
+    for (dialect, provider_id) in [
+        (ResponsesDialect::Openai, "openai-resp-fixed"),
+        (ResponsesDialect::Deepseek, "deepseek-resp-fixed"),
+    ] {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(
+            provider_id,
+            vec![DialogMessage::user("hi", 1)],
+            Vec::new(),
+        );
+        let stream_fixed = format!("{provider_id} returned a Responses stream error");
+        let failed_fixed = format!("{provider_id} Responses response failed");
+
+        for payload in [
+            json!({"error": {"message": "   "}}),
+            json!({"error": {"message": 42}}),
+            json!({"error": {"message": oversized_detail}}),
+        ] {
+            let server =
+                MockServer::start(vec![Reply::sse(vec![frame("error", payload)])]).await;
+            let adapter = provider(&server, provider_id, dialect);
+            let message = collect_stream_failure(&adapter, &scope, &req).await;
+            assert_eq!(message, stream_fixed);
+            assert!(!message.contains("responses-test-key"));
+        }
+
+        for failed in [
+            failed_response_with(json!({"code": "server_error", "message": "  "})),
+            failed_response_with(json!({"code": "server_error", "message": oversized_detail})),
+        ] {
+            let server = MockServer::start(vec![Reply::sse(vec![frame(
+                "response.failed",
+                json!({"response": failed}),
+            )])])
+            .await;
+            let adapter = provider(&server, provider_id, dialect);
+            let message = collect_stream_failure(&adapter, &scope, &req).await;
+            assert_eq!(message, failed_fixed);
+            assert!(!message.contains("responses-test-key"));
+        }
+
+        let complete_server = MockServer::start(vec![Reply::json(failed_response_with(
+            json!({"code": "server_error"}),
+        ))])
+        .await;
+        let complete_provider = provider(&complete_server, provider_id, dialect);
+        let complete_error = complete_provider
+            .complete(&scope, &req)
+            .await
+            .expect_err("complete response.failed without message must fail");
+        assert_eq!(external_message(&complete_error), failed_fixed);
+    }
+}
+
+#[tokio::test]
+async fn responses_failure_diagnostics_preserve_context_overflow_feedback() {
+    // Spec: LLM-API-03, LLM-ACC-03, PROTO-API-05
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    let detail = "Context window exhausted for model gpt-test (responses-test-key)";
+    for payload_kind in ["response.failed", "error"] {
+        let server = if payload_kind == "response.failed" {
+            MockServer::start(vec![Reply::sse(vec![frame(
+                "response.failed",
+                json!({"response": failed_response_with(json!({
+                    "code": "context_length_exceeded", "message": detail,
+                }))}),
+            )])])
+            .await
+        } else {
+            MockServer::start(vec![Reply::sse(vec![frame(
+                "error",
+                json!({"error": {"code": "context_length_exceeded", "message": detail}}),
+            )])])
+            .await
+        };
+        let adapter = provider(&server, "openai-overflow-detail", ResponsesDialect::Openai);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(InvocationFailureFeedback::default());
+        scope.register_service(Arc::clone(&feedback)).unwrap();
+        let req = request(
+            "openai-overflow-detail",
+            vec![DialogMessage::user("hi", 1)],
+            Vec::new(),
+        );
+        let message = collect_stream_failure(&adapter, &scope, &req).await;
+        assert_eq!(
+            feedback.take(),
+            Some(ProviderFailure::ContextOverflow),
+            "kind {payload_kind}"
+        );
+        let prefix = if payload_kind == "response.failed" {
+            "openai-overflow-detail Responses response failed"
+        } else {
+            "openai-overflow-detail returned a Responses stream error"
+        };
+        assert!(message.starts_with(&format!("{prefix}: Context window exhausted")));
+        assert!(message.contains("[REDACTED]"));
+        assert!(!message.contains("responses-test-key"));
+        assert_eq!(server.request_count(), 1);
     }
 }

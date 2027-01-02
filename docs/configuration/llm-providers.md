@@ -65,6 +65,8 @@ Reset timestamps use inline presentation directives (`{ts:<unix_ms>|short}`). TU
 
 Unsupported providers are grouped into a compact bottom `Unsupported` line rather than interleaving with active quota tables (`PROTO-API-09`).
 
+When a non-cancelled usage refresh fails, a report with prior `Ready` or `Stale` data and an observation timestamp becomes `stale` keeping its last limits and timestamp; otherwise it becomes `failed`. Its `diagnostic` holds the failure's public `CoreError` `Display` reason after credential redaction up to 8 KiB, or `"Usage refresh failed"` when redaction fails or is blank (`PROTO-API-05`). Cancellation still propagates. `/usage` and `provider.usage` return the same reports, with `operation.message` unchanged.
+
 The `llm_providers.usage_cache_secs` setting defaults to 60 seconds; setting it to `0` disables reuse. Observations are tied to the physical activation and account identity and expire no later than a known reset. Changing credentials invalidates old evidence. Reports never count virtual groups as additional upstream quota sources.
 
 For virtual provider groups, model aliasing, failover rules, and `/balance`, see [LLM balancer configuration](/configuration/llm-balancer).
@@ -144,19 +146,19 @@ Diagnostic inspection is limited to a complete, valid UTF-8 JSON error body avai
 
 An unavailable, incomplete, undecodable, malformed, oversized, unreadable, or over-budget body falls back to the status alone and is never partially parsed or echoed.
 
-Redaction replaces confidently identified sensitive values with the literal `[REDACTED]`, including:
+Redaction replaces protected credentials with the literal `[REDACTED]`:
 
-- resolved credentials and their common reversible encodings
-- sensitive request and response header values
-- identifiable request IDs
-- configured endpoint values and their identifiable components
-- identifiable echoes of prompts, messages, tool definitions, native continuation payloads, or their proof
+- every nonempty supplied secret (including short values) and its standard or URL-safe Base64 (padded or unpadded), URL percent-encoded, and hex encodings
+- inline URL `user:pass@` userinfo and sensitive assignments such as `api_key=…`, `Authorization`, Bearer, or token values, even without supplied secrets
+- native continuation or proof opaque strings passed by the provider as secrets
 
-When the complete message and redaction finish within the budget, the entire message is included without truncation or dropping its nonsensitive portions, and terminal control characters are rendered as visible inert text so the detail stays on one line.
+Outside those credential spans, model and provider IDs, request and trace IDs, non-credential URLs (scheme, host, port, path, and non-sensitive query parameters), file paths, and ordinary prompt, input, or tool-argument echoes are preserved unchanged. Whole URLs are not masked, and request content is never string-matched (`PROTO-API-05`).
 
-If redaction cannot be completed confidently within the budget, the upstream message is omitted and only the existing status and fixed-hint diagnostic remains.
+When the complete message and redaction finish within the budget and the rendered detail is at most 8 KiB, the entire message is included without truncating its nonsensitive portions. Newlines, carriage returns, tabs, control characters, and invisible or bidirectional format characters become visible one-line escapes (`\n`, `\r`, `\t`, or `\u{xxxx}`).
 
-This safeguard does not attempt to detect arbitrary unknown secrets or arbitrary short coincidences. Diagnostics never copy raw response bodies or raw header values, configured URLs, credentials, request contents, native continuation payloads, or their proof.
+If redaction cannot be completed confidently within the budget, returns no result (such as an unterminated quoted credential), or exceeds 8 KiB after escaping, the upstream message is omitted and only the existing status and fixed-hint diagnostic remains. Diagnostics never copy raw response bodies or header maps, and never forward `CoreError::diagnostic()`.
+
+After stream acquisition, SSE `error` frames on built-in Chat Completions, Anthropic Messages, and OpenAI/DeepSeek Responses adapters, plus `response.failed` terminals in complete and streamed Responses assembly, likewise append the redacted upstream detail to their existing fixed failure prefix. Frames above 8 KiB or without a safe nonblank detail keep the exact fixed message. Structured context-overflow classification, retry and failover decisions, cancellation, and terminal ordering are unchanged (`LLM-API-03`).
 
 `api_key_env` names an environment variable; it is not the key itself. You can also set `api_key` to a literal key such as `"sk-..."` or a command such as `"!op read ..."` or `"!pass show ..."`. The environment variable named by `api_key_env` always takes precedence when it is set and non-empty.
 

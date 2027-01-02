@@ -176,6 +176,7 @@ impl ResponsesProvider {
         apply_native_compaction(scope, self.wire.provider_id(), self.dialect, req, &capability, &credential, &mut body)?;
         let provider_id = self.wire.provider_id();
         let dialect = self.dialect;
+        let native_secrets = crate::transport::native_diagnostic_secrets(req);
         let (response, cache_response_matches) = self
             .wire
             .send_json_with_redirect_mode(
@@ -194,6 +195,7 @@ impl ResponsesProvider {
                         provider_id,
                         dialect,
                         &credential,
+                        native_secrets.as_deref(),
                         continuation.as_ref(),
                         response,
                         None,
@@ -256,14 +258,15 @@ impl ResponsesProvider {
             response,
             request_deadline,
             idle_timeout_ms,
-            ResponsesAssembler::new(
-                self.wire.provider_id().to_string(),
-                self.dialect,
-                self.thinking_source,
-                credential.clone(),
-                continuation,
-                approval,
-            ),
+            {
+                let mut assembler = ResponsesAssembler::new(
+                    self.wire.provider_id().to_string(), self.dialect, self.thinking_source,
+                    credential.clone(), continuation, approval,
+                );
+                assembler.native_secrets = crate::transport::native_diagnostic_secrets(req)
+                    .map(|values| values.into_iter().map(str::to_owned).collect());
+                assembler
+            },
             dispatched_at,
         );
         Ok((stream, candidate))
@@ -1483,10 +1486,60 @@ fn is_reasoning_summary_mode(value: &str) -> bool {
     matches!(value, "auto" | "concise" | "detailed")
 }
 
+fn collect_native_opaque_strings(value: &Value, out: &mut Vec<String>, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if *budget == 0 {
+                    return;
+                }
+                if key == "encrypted_content" || key == "proof" || key.ends_with("_proof") {
+                    if let Some(text) = child.as_str().filter(|text| !text.is_empty()) {
+                        *budget -= 1;
+                        out.push(text.to_string());
+                    }
+                } else {
+                    collect_native_opaque_strings(child, out, budget);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if *budget == 0 {
+                    return;
+                }
+                collect_native_opaque_strings(item, out, budget);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn failure_detail_message(
+    prefix: String,
+    error: &Value,
+    credential: &DispatchCredential,
+    outbound_secrets: Option<&[&str]>,
+    native_source: &Value,
+) -> String {
+    let Some(outbound_secrets) = outbound_secrets else { return prefix; };
+    let mut native_strings = Vec::new();
+    let mut budget = 64usize;
+    collect_native_opaque_strings(native_source, &mut native_strings, &mut budget);
+    let mut secrets = credential.diagnostic_secrets();
+    secrets.extend(native_strings.iter().map(String::as_str));
+    secrets.extend_from_slice(outbound_secrets);
+    crate::transport::failure_detail(&prefix, error, &secrets)
+}
+
 fn parse_terminal_response(
     provider_id: &str,
     dialect: ResponsesDialect,
     credential: &DispatchCredential,
+    outbound_secrets: Option<&[&str]>,
     continuation: Option<&ContinuationContext>,
     response: Value,
     expected_status: Option<&str>,
@@ -1497,7 +1550,9 @@ fn parse_terminal_response(
             "{provider_id} returned a non-object Responses terminal payload"
         )));
     }
-    if crate::transport::structured_context_overflow(&response, false) {
+    if response.get("status").and_then(Value::as_str) != Some("failed")
+        && crate::transport::structured_context_overflow(&response, false)
+    {
         return Err(external(format!("{provider_id} Responses response reported context overflow")));
     }
     let status = required_string(provider_id, &response, "status", "Responses terminal payload")?;
@@ -1549,7 +1604,14 @@ fn parse_terminal_response(
             (Some(rcode_protocol::FinishReason::MaxTokens), false, false)
         }
         "failed" => {
-            return Err(external(format!("{provider_id} Responses response failed")));
+            let message = failure_detail_message(
+                format!("{provider_id} Responses response failed"),
+                &response,
+                credential,
+                outbound_secrets,
+                &response,
+            );
+            return Err(external(message));
         }
         _ => {
             return Err(external(format!(
@@ -1857,6 +1919,7 @@ struct ResponsesAssembler {
     dialect: ResponsesDialect,
     thinking_source: ThinkingSource,
     credential: DispatchCredential,
+    native_secrets: Option<Vec<String>>,
     continuation: Option<ContinuationContext>,
     items: BTreeMap<u64, StreamItem>,
     item_indices: HashMap<String, u64>,
@@ -1888,6 +1951,7 @@ impl ResponsesAssembler {
             thinking_source,
             continuation,
             credential,
+            native_secrets: Some(Vec::new()),
             items: BTreeMap::new(),
             item_indices: HashMap::new(),
             buffered_deltas: VecDeque::new(),
@@ -3127,19 +3191,25 @@ impl SseAssembler for ResponsesAssembler {
                 && event.event.as_deref().is_none_or(|kind| kind == "error")
                 && value.get("type").is_none_or(|kind| kind.as_str() == Some("error"))
                 && crate::transport::structured_context_overflow(&value, false);
-            return Err(external(format!(
-                "{} returned a Responses stream error",
-                self.provider_id
-            )));
+            let prefix = format!("{} returned a Responses stream error", self.provider_id);
+            let message = if event.data.len() <= 8 * 1024 {
+                failure_detail_message(prefix, &value, &self.credential, self.native_secrets.as_ref().map(|v| v.iter().map(String::as_str).collect::<Vec<_>>()).as_deref(), &value)
+            } else {
+                prefix
+            };
+            return Err(external(message));
         }
         let kind = self.event_kind(&event, &value)?;
         if kind == "error" {
             self.context_overflow = event.data.len() <= 8 * 1024
                 && crate::transport::structured_context_overflow(&value, false);
-            return Err(external(format!(
-                "{} returned a Responses stream error",
-                self.provider_id
-            )));
+            let prefix = format!("{} returned a Responses stream error", self.provider_id);
+            let message = if event.data.len() <= 8 * 1024 {
+                failure_detail_message(prefix, &value, &self.credential, self.native_secrets.as_ref().map(|v| v.iter().map(String::as_str).collect::<Vec<_>>()).as_deref(), &value)
+            } else {
+                prefix
+            };
+            return Err(external(message));
         }
         self.record_sequence_number(&value)?;
         match kind.as_str() {
@@ -3223,6 +3293,7 @@ impl SseAssembler for ResponsesAssembler {
                     &self.provider_id,
                     self.dialect,
                     &self.credential,
+                    self.native_secrets.as_ref().map(|v| v.iter().map(String::as_str).collect::<Vec<_>>()).as_deref(),
                     self.continuation.as_ref(),
                     response.clone(),
                     Some(expected_status),
@@ -4646,6 +4717,172 @@ mod native_tool_append_tests {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             other => panic!("expected zero HTTP connections, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_detail_tests {
+    use super::*;
+    use crate::config::ApiKeySource;
+    use rcode_protocol::ProviderFailure;
+    use secrecy::SecretString;
+
+    const KEY: &str = "sk-test-canary-credential-1234567890";
+    const NATIVE_OPAQUE: &str = "opaque-encrypted-native-payload-abcdef";
+
+    fn keyed_credential() -> DispatchCredential {
+        let client = ObservedHttpClient::build(crate::USER_AGENT).expect("build test client");
+        WireClient::new(
+            client,
+            "openai".to_string(),
+            ProviderSettings {
+                base_url: "https://example.test/v1".to_string(),
+                api_key: Some(ApiKeySource::Secret(SecretString::from(KEY.to_string()))),
+                native_tool_append: false,
+                ..ProviderSettings::default()
+            },
+            &["responses"],
+            &[],
+            AuthStyle::Bearer,
+            Arc::new(crate::config::SystemEnv),
+        )
+        .expect("build keyed wire")
+        .resolve_dispatch()
+        .expect("resolve keyed credential")
+    }
+
+    fn assembler(dialect: ResponsesDialect) -> ResponsesAssembler {
+        ResponsesAssembler::new(
+            "openai".to_string(),
+            dialect,
+            crate::ThinkingSource::LiveFirst,
+            keyed_credential(),
+            None,
+            None,
+        )
+    }
+
+    fn external_message(error: rcode_core::CoreError) -> String {
+        match error {
+            rcode_core::CoreError::External { message, .. } => message,
+            other => panic!("expected External error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn failed_terminal_detail_redacts_credential_and_preserves_ids() {
+        for dialect in [ResponsesDialect::Openai, ResponsesDialect::Deepseek] {
+            let response = json!({
+                "id": "resp_req_42",
+                "model": "gpt-test-model",
+                "status": "failed",
+                "output": [],
+                "error": {
+                    "code": "server_error",
+                    "message": format!("quota denied for {KEY}; request req_trace_99 at https://api.example.test/v1 model gpt-test-model"),
+                },
+            });
+            let error = parse_terminal_response(
+                "openai",
+                dialect,
+                &keyed_credential(),
+                Some(&[]),
+                None,
+                response,
+                Some("failed"),
+                None,
+            )
+            .err().expect("failed terminal returns error");
+            let message = external_message(error);
+            assert!(message.starts_with("openai Responses response failed: "), "{message}");
+            assert!(!message.contains(KEY), "{message}");
+            assert!(message.contains("[REDACTED]"), "{message}");
+            assert!(message.contains("req_trace_99"), "{message}");
+            assert!(message.contains("https://api.example.test/v1"), "{message}");
+            assert!(message.contains("gpt-test-model"), "{message}");
+
+            let blank = parse_terminal_response(
+                "openai",
+                dialect,
+                &keyed_credential(),
+                Some(&[]),
+                None,
+                json!({"id": "resp_1", "status": "failed", "output": [], "error": {"message": "  "}}),
+                Some("failed"),
+                None,
+            )
+            .err().expect("blank failed message falls back");
+            assert_eq!(
+                external_message(blank),
+                "openai Responses response failed"
+            );
+        }
+    }
+
+    #[test]
+    fn sse_error_frames_redact_native_and_preserve_overflow_and_fallbacks() {
+        let mut openai = assembler(ResponsesDialect::Openai);
+        let frame = json!({
+            "type": "error",
+            "error": {
+                "message": format!("upstream failed for {KEY} with native {NATIVE_OPAQUE}"),
+                "encrypted_content": NATIVE_OPAQUE,
+            },
+        });
+        let error = openai
+            .handle(SseEvent {
+                event: Some("error".to_string()),
+                data: frame.to_string(),
+            })
+            .err().expect("sse error frame fails");
+        let message = external_message(error);
+        assert!(message.starts_with("openai returned a Responses stream error: "), "{message}");
+        assert!(!message.contains(KEY) && !message.contains(NATIVE_OPAQUE), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+        assert_eq!(openai.failure(), None);
+
+        // kind == "error" without a nested error object still carries top-level message detail.
+        let mut typed = assembler(ResponsesDialect::Deepseek);
+        let error = typed
+            .handle(SseEvent {
+                event: None,
+                data: json!({"type": "error", "message": format!("deepseek quota {KEY}")}).to_string(),
+            })
+            .err().expect("typed error frame fails");
+        let message = external_message(error);
+        assert!(message.starts_with("openai returned a Responses stream error: "), "{message}");
+        assert!(message.contains("deepseek quota") && !message.contains(KEY), "{message}");
+
+        // Overflow classification survives alongside redacted detail.
+        let mut overflow = assembler(ResponsesDialect::Openai);
+        let error = overflow
+            .handle(SseEvent {
+                event: Some("error".to_string()),
+                data: json!({"type": "error", "error": {
+                    "code": "context_length_exceeded",
+                    "message": format!("context window exceeded; token {KEY}"),
+                }}).to_string(),
+            })
+            .err().expect("overflow frame fails");
+        let message = external_message(error);
+        assert_eq!(overflow.failure(), Some(ProviderFailure::ContextOverflow));
+        assert!(message.contains("context window exceeded"), "{message}");
+        assert!(!message.contains(KEY), "{message}");
+
+        // Oversized SSE data never emits upstream detail.
+        let mut oversized = assembler(ResponsesDialect::Openai);
+        let padding = "x".repeat(8 * 1024);
+        let error = oversized
+            .handle(SseEvent {
+                event: Some("error".to_string()),
+                data: json!({"type": "error", "message": format!("{KEY} {padding}")}).to_string(),
+            })
+            .err().expect("oversized error frame fails");
+        assert_eq!(
+            external_message(error),
+            "openai returned a Responses stream error"
+        );
+        assert_eq!(oversized.failure(), None);
     }
 }
 

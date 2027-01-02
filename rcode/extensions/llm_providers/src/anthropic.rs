@@ -272,6 +272,9 @@ impl AnthropicProvider {
                 self.wire.provider_id().to_string(),
                 native_continuation,
                 credential.clone(),
+                native_signature_secrets(&body),
+                crate::transport::native_diagnostic_secrets(req)
+                    .map(|secrets| secrets.into_iter().map(str::to_owned).collect()),
             ),
             dispatched_at,
         );
@@ -1413,10 +1416,32 @@ struct NativeContentBlock {
     closed: bool,
 }
 
+fn native_signature_secrets(body: &Value) -> Vec<String> {
+    let mut signatures: Vec<String> = Vec::new();
+    let messages = body.get("messages").and_then(Value::as_array);
+    for message in messages.into_iter().flatten() {
+        let content = message.get("content").and_then(Value::as_array);
+        for block in content.into_iter().flatten() {
+            let signature = block
+                .get("signature")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            if let Some(signature) = signature {
+                if !signatures.iter().any(|known| known == signature) {
+                    signatures.push(signature.to_string());
+                }
+            }
+        }
+    }
+    signatures
+}
+
 struct AnthropicAssembler {
     provider_id: String,
     credential: DispatchCredential,
     native_continuation: Option<NativeContinuationContext>,
+    native_signatures: Vec<String>,
+    native_secrets: Option<Vec<String>>,
     blocks: BTreeMap<u32, NativeContentBlock>,
     unsupported_native_block_mutation: bool,
     stop_reason: Option<String>,
@@ -1434,11 +1459,15 @@ impl AnthropicAssembler {
         provider_id: String,
         native_continuation: Option<NativeContinuationContext>,
         credential: DispatchCredential,
+        native_signatures: Vec<String>,
+        native_secrets: Option<Vec<String>>,
     ) -> Self {
         Self {
             provider_id,
             credential,
             native_continuation,
+            native_signatures,
+            native_secrets,
             blocks: BTreeMap::new(),
             unsupported_native_block_mutation: false,
             stop_reason: None,
@@ -1887,9 +1916,15 @@ impl SseAssembler for AnthropicAssembler {
             "error" => {
                 self.context_overflow = event.data.len() <= 8 * 1024
                     && crate::transport::structured_context_overflow(&value, true);
-                return Err(external(format!(
-                    "{} returned an upstream stream error",
-                    self.provider_id
+                let prefix = format!("{} returned an upstream stream error", self.provider_id);
+                let Some(native_secrets) = &self.native_secrets else {
+                    return Err(external(prefix));
+                };
+                let mut secrets = self.credential.diagnostic_secrets();
+                secrets.extend(self.native_signatures.iter().map(String::as_str));
+                secrets.extend(native_secrets.iter().map(String::as_str));
+                return Err(external(crate::sse::stream_failure_detail(
+                    &prefix, &event.data, &value, &secrets,
                 )));
             }
             _ if kind.starts_with("content_block_") && self.native_continuation.is_some() => {
@@ -2058,6 +2093,35 @@ mod prompt_cache_tests {
             assert!(prepared.body.get("cache_control").is_none());
             assert!(matches!(prepared.redirect_mode, RedirectMode::Normal));
         }
+    }
+
+    #[test]
+    fn stream_error_detail_redacts_native_signatures() {
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "ordinary prompt"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": "native-sig-canary-123456"},
+                    {"type": "thinking", "thinking": "again", "signature": "native-sig-canary-123456"},
+                    {"type": "thinking", "thinking": "unsigned", "signature": ""}
+                ]}
+            ]
+        });
+        let signatures = super::native_signature_secrets(&body);
+        assert_eq!(signatures, vec!["native-sig-canary-123456".to_string()]);
+        let secret_refs = signatures.iter().map(String::as_str).collect::<Vec<_>>();
+        let value = json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long (model claude-test): native-sig-canary-123456"
+            }
+        });
+        let prefix = "anthropic returned an upstream stream error";
+        let message = crate::sse::stream_failure_detail(prefix, &value.to_string(), &value, &secret_refs);
+        assert!(message.contains("prompt is too long (model claude-test)"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+        assert!(!message.contains("native-sig-canary-123456"), "{message}");
     }
 
     #[test]

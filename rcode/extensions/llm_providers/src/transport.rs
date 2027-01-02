@@ -2,7 +2,6 @@
 //!
 //! Spec: LLM-API-03, LLM-EXC-03, LLM-ACC-03
 
-mod redaction;
 mod model_listing;
 #[cfg(feature = "anthropic")]
 pub(crate) use model_listing::list_anthropic_models;
@@ -41,6 +40,51 @@ pub(crate) struct DispatchCredential {
 impl DispatchCredential {
     pub(crate) fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut self.headers
+    }
+
+    /// Nonempty credential and authorization header secret values for diagnostic redaction.
+    pub(crate) fn diagnostic_secrets(&self) -> Vec<&str> {
+        let credential = self
+            .credential
+            .as_ref()
+            .map(|credential| credential.expose_secret());
+        let authorization = self
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        let bearer_token = authorization
+            .and_then(|value| value.split_once(char::is_whitespace))
+            .map(|(_, token)| token.trim());
+        let api_key = self
+            .headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok());
+        let mut secrets: Vec<&str> = Vec::new();
+        for value in [credential, authorization, bearer_token, api_key]
+            .into_iter()
+            .flatten()
+        {
+            if !value.is_empty() && !secrets.contains(&value) {
+                secrets.push(value);
+            }
+        }
+        for header in self.headers.get_all("cookie").iter() {
+            if let Ok(cookie) = header.to_str() {
+                for part in cookie.split(';') {
+                    let part = part.trim();
+                    if !part.is_empty() && !secrets.contains(&part) {
+                        secrets.push(part);
+                    }
+                    if let Some((_, value)) = part.split_once('=') {
+                        let value = value.trim();
+                        if !value.is_empty() && !secrets.contains(&value) {
+                            secrets.push(value);
+                        }
+                    }
+                }
+            }
+        }
+        secrets
     }
 
     pub(crate) fn validate_native_payload(&self, payload: &Value) -> CoreResult<()> {
@@ -151,7 +195,7 @@ struct DiagnosticResponse {
     status: StatusCode,
     response: Response,
     operation: &'static str,
-    credential: Option<SecretString>,
+    secrets: Vec<String>,
 }
 #[derive(Clone, Copy)]
 struct ResponseRedirectProvenance {
@@ -1194,7 +1238,13 @@ impl WireClient {
                 status,
                 response,
                 operation,
-                credential: credential.and_then(|credential| credential.credential.clone()),
+                secrets: credential.map_or_else(Vec::new, |credential| {
+                    credential
+                        .diagnostic_secrets()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                }),
             })
         } else {
             None
@@ -1267,7 +1317,7 @@ impl WireClient {
         scope: &Scope,
         mut failure: WireFailure,
         request: &LlmRequest,
-        request_body: &Value,
+        _request_body: &Value,
         timeout_ms: Option<u64>,
         operation_started: tokio::time::Instant,
     ) -> WireFailure {
@@ -1282,7 +1332,7 @@ impl WireClient {
             status,
             response,
             operation,
-            credential,
+            secrets,
         } = diagnostic;
         let probe_deadline = tokio::time::Instant::now() + ERROR_BODY_PROBE_TIMEOUT;
         let operation_deadline =
@@ -1303,8 +1353,7 @@ impl WireClient {
                 status,
                 deadline,
                 request,
-                request_body,
-                credential.as_ref(),
+                &secrets,
             )
             .await
         {
@@ -1360,8 +1409,7 @@ impl WireClient {
         status: StatusCode,
         deadline: tokio::time::Instant,
         request: &LlmRequest,
-        request_body: &Value,
-        credential: Option<&SecretString>,
+        credential_secrets: &[String],
     ) -> CoreResult<Option<ErrorBodyDiagnostics>> {
         if scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -1373,12 +1421,8 @@ impl WireClient {
         {
             return Ok(None);
         }
-        let endpoint = &self.endpoint;
-        let headers = &self.headers;
         let auth = self.auth;
-        let env_name = self.api_key.as_ref().and_then(ApiKeySource::env_name);
-        let response_header_values =
-            diagnostic_response_header_values(response.headers(), scope, deadline);
+        let classify_context_overflow = self.context_overflow;
         if scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -1422,16 +1466,11 @@ impl WireClient {
                             status,
                             &body,
                             request,
-                            request_body,
-                            credential,
-                            env_name,
-                            headers,
-                            response_header_values.as_deref(),
+                            credential_secrets,
                             auth,
-                            endpoint,
                             scope,
                             deadline,
-                            self.context_overflow,
+                            classify_context_overflow,
                         );
                     }
                     Err(_) => return Ok(None),
@@ -1528,16 +1567,31 @@ fn error_body_hint(status: StatusCode, error: &Value) -> Option<&'static str> {
 
 fn upstream_error_message(value: &Value) -> Option<&str> {
     let error = value.get("error");
+    let response_error = value
+        .get("response")
+        .and_then(|response| response.get("error"));
     [
         error.and_then(|error| error.get("message")),
+        response_error.and_then(|error| error.get("message")),
         value.get("message"),
         value.get("detail"),
         error,
+        response_error,
     ]
     .into_iter()
     .flatten()
     .filter_map(|value| value.as_str())
     .find(|message| !message.trim().is_empty())
+}
+
+/// Formats a redacted SSE or terminal upstream failure detail, or the exact `prefix` fallback.
+pub(crate) fn failure_detail(prefix: &str, error: &Value, secrets: &[&str]) -> String {
+    upstream_error_message(error)
+        .and_then(|message| {
+            rcode_protocol::redact_upstream_diagnostic(message, secrets, ERROR_BODY_LIMIT)
+        })
+        .filter(|detail| !detail.trim().is_empty())
+        .map_or_else(|| prefix.to_owned(), |detail| format!("{prefix}: {detail}"))
 }
 
 fn fallback_diagnostics(hint: Option<&'static str>, context_overflow: bool) -> Option<ErrorBodyDiagnostics> {
@@ -1564,66 +1618,72 @@ pub(crate) fn structured_context_overflow(value: &Value, anthropic: bool) -> boo
     })
 }
 
-struct DiagnosticRedactor<'a> {
-    request: &'a LlmRequest,
-    request_body: &'a Value,
-    upstream_body: &'a Value,
-    credential: Option<&'a SecretString>,
-    env_name: Option<&'a str>,
-    headers: &'a HeaderMap,
-    response_header_values: Option<&'a [String]>,
-    auth: AuthStyle,
-    endpoint: &'a Url,
-    scope: &'a Scope,
-    deadline: tokio::time::Instant,
+fn collect_native_opaque_strings<'a>(
+    value: &'a Value,
+    depth: usize,
+    visited: &mut usize,
+    output: &mut Vec<&'a str>,
+) -> Option<()> {
+    *visited += 1;
+    if depth > 32 || *visited > 4096 {
+        return None;
+    }
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(key.as_str(), "encrypted_content" | "signature" | "proof")
+                    || key.ends_with("_proof")
+                {
+                    if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+                        if !output.contains(&text) {
+                            if output.len() >= 64 {
+                                return None;
+                            }
+                            output.push(text);
+                        }
+                    } else if !value.is_null() {
+                        collect_native_opaque_strings(value, depth + 1, visited, output)?;
+                    }
+                } else if !value.is_string() {
+                    collect_native_opaque_strings(value, depth + 1, visited, output)?;
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect_native_opaque_strings(value, depth + 1, visited, output)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
 }
 
-impl DiagnosticRedactor<'_> {
-    fn redact(&self, value: &str) -> CoreResult<Option<String>> {
-        match redaction::redact_openai_error_message(
-            value,
-            self.request,
-            self.request_body,
-            self.upstream_body,
-            self.credential,
-            self.env_name,
-            self.headers,
-            self.response_header_values,
-            self.auth,
-            self.endpoint,
-            self.scope,
-            self.deadline,
-        ) {
-            Ok(redacted) => Ok(redacted),
-            Err(redaction::RedactionFailure::Cancelled) => Err(CoreError::Cancelled),
-            Err(redaction::RedactionFailure::Incomplete) => Ok(None),
+/// Collects private opaque values from request-owned native continuation payloads.
+pub(crate) fn native_diagnostic_secrets(request: &LlmRequest) -> Option<Vec<&str>> {
+    let mut output = Vec::new();
+    let mut visited = 0;
+    for message in &request.messages {
+        if let Some(payload) = message.extra.get(rcode_protocol::PROVIDER_CONTINUATION_KEY)
+            .and_then(|continuation| continuation.get("payload"))
+        {
+            collect_native_opaque_strings(payload, 0, &mut visited, &mut output)?;
         }
     }
-
-    // Allowlisted values are echoed only when a full redaction pass leaves them intact;
-    // otherwise they collide with a sensitive source and must be omitted.
-    fn safe_allowlisted(&self, value: Option<&'static str>) -> CoreResult<Option<&'static str>> {
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        Ok(match self.redact(value)? {
-            Some(redacted) if redacted == value => Some(value),
-            Some(_) | None => None,
-        })
+    if let Some(payload) = request.extra.get(rcode_protocol::NATIVE_COMPACTION_KEY)
+        .and_then(|compaction| compaction.get("payload"))
+    {
+        collect_native_opaque_strings(payload, 0, &mut visited, &mut output)?;
     }
+    Some(output)
 }
 
 fn error_body_diagnostics(
     status: StatusCode,
     body: &[u8],
     request: &LlmRequest,
-    request_body: &Value,
-    credential: Option<&SecretString>,
-    env_name: Option<&str>,
-    headers: &HeaderMap,
-    response_header_values: Option<&[String]>,
+    credential_secrets: &[String],
     auth: AuthStyle,
-    endpoint: &Url,
     scope: &Scope,
     deadline: tokio::time::Instant,
     classify_context_overflow: bool,
@@ -1651,46 +1711,48 @@ fn error_body_diagnostics(
     let hint = error.and_then(|error| error_body_hint(status, error));
     let context_overflow = classify_context_overflow
         && structured_context_overflow(&value, matches!(auth, AuthStyle::XApiKey));
-    let code = error
+    let mut code = error
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .and_then(|value| status_compatible_diagnostic_value(status, value));
-    let error_type = error
+    let mut error_type = error
         .and_then(|error| error.get("type"))
         .and_then(Value::as_str)
         .and_then(|value| status_compatible_diagnostic_value(status, value));
-    let redactor = DiagnosticRedactor {
-        request,
-        request_body,
-        upstream_body: &value,
-        credential,
-        env_name,
-        headers,
-        response_header_values,
-        auth,
-        endpoint,
-        scope,
-        deadline,
+    let native_secrets = native_diagnostic_secrets(request);
+    if scope.cancellation().is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let Some(native_secrets) = native_secrets else {
+        return Ok(fallback_diagnostics(hint, context_overflow));
     };
-    if let Some(message) = upstream_error_message(&value) {
-        let message = match redactor.redact(message)? {
-            Some(message) => message,
-            None => return Ok(fallback_diagnostics(hint, context_overflow)),
+    let secrets: Vec<&str> = credential_secrets.iter().map(String::as_str)
+        .chain(native_secrets).collect();
+    let safe = |value: &'static str| {
+        rcode_protocol::redact_upstream_diagnostic(value, &secrets, ERROR_BODY_LIMIT)
+            .is_some_and(|redacted| redacted == value)
+    };
+    code = code.filter(|value| safe(value));
+    error_type = error_type.filter(|value| safe(value));
+    if let Some(extracted) = upstream_error_message(&value) {
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let message = rcode_protocol::redact_upstream_diagnostic(
+            extracted,
+            &secrets,
+            ERROR_BODY_LIMIT,
+        )
+        .filter(|detail| !detail.trim().is_empty());
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(fallback_diagnostics(hint, context_overflow));
+        }
+        let Some(message) = message else {
+            return Ok(fallback_diagnostics(hint, context_overflow));
         };
-        if scope.cancellation().is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(fallback_diagnostics(hint, context_overflow));
-        }
-        let code = redactor.safe_allowlisted(code)?;
-        let error_type = redactor.safe_allowlisted(error_type)?;
-        if scope.cancellation().is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(fallback_diagnostics(hint, context_overflow));
-        }
         return Ok(Some(ErrorBodyDiagnostics {
             hint,
             context_overflow,
@@ -1700,11 +1762,6 @@ fn error_body_diagnostics(
                 error_type,
             }),
         }));
-    }
-    let code = redactor.safe_allowlisted(code)?;
-    let error_type = redactor.safe_allowlisted(error_type)?;
-    if scope.cancellation().is_cancelled() {
-        return Err(CoreError::Cancelled);
     }
     if tokio::time::Instant::now() >= deadline {
         return Ok(fallback_diagnostics(hint, context_overflow));
@@ -1721,32 +1778,6 @@ fn error_body_diagnostics(
             error_type,
         }),
     }))
-}
-
-fn diagnostic_response_header_values(
-    headers: &HeaderMap,
-    scope: &Scope,
-    deadline: tokio::time::Instant,
-) -> Option<Vec<String>> {
-    const MAX_HEADER_BYTES: usize = 32 * 1024;
-    let mut values = Vec::new();
-    let mut bytes = 0usize;
-    for value in headers.values() {
-        if scope.cancellation().is_cancelled() || tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        if values.len() >= 128 {
-            return None;
-        }
-        let value_bytes = value.as_bytes();
-        bytes = bytes.checked_add(value_bytes.len())?;
-        if bytes > MAX_HEADER_BYTES {
-            return None;
-        }
-        let value = value.to_str().ok()?;
-        values.push(value.to_owned());
-    }
-    Some(values)
 }
 
 fn status_compatible_diagnostic_value(
@@ -2688,9 +2719,6 @@ mod prompt_cache_tests {
     fn overflow_requires_exact_structured_code_and_enabled_dialect() {
         let scope = Scope::new_root(ConfigDocument::new());
         let req = request();
-        let body = json!({});
-        let headers = HeaderMap::new();
-        let endpoint = Url::parse("https://example.test/v1/responses").unwrap();
         for (input, enabled, expected) in [
             (r#"{"error":{"code":"context_length_exceeded"}}"#, true, true),
             (r#"{"error":{"code":"context_length_exceeded"}}"#, false, false),
@@ -2700,9 +2728,8 @@ mod prompt_cache_tests {
             (r#"{"error":{"code":"context_length_exceeded"}"#, true, false),
         ] {
             let result = error_body_diagnostics(
-                StatusCode::BAD_REQUEST, input.as_bytes(), &req, &body, None, None,
-                &headers, None, AuthStyle::Bearer, &endpoint, &scope,
-                tokio::time::Instant::now() + Duration::from_secs(1), enabled,
+                StatusCode::BAD_REQUEST, input.as_bytes(), &req, &[], AuthStyle::Bearer,
+                &scope, tokio::time::Instant::now() + Duration::from_secs(1), enabled,
             ).unwrap();
             assert_eq!(result.is_some_and(|value| value.context_overflow), expected);
         }
@@ -3838,6 +3865,199 @@ mod model_listing_tests {
         server.await.expect("join error response server");
     }
 
+}
+
+#[cfg(test)]
+mod upstream_diagnostic_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_request() -> LlmRequest {
+        LlmRequest {
+            provider: "openai".to_string(),
+            model: "gpt-test-model".to_string(),
+            thinking_level: None,
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: Some(5_000),
+            streaming_timeout_ms: None,
+            max_retries: Some(0),
+            extra: serde_json::Map::new(),
+            native_tool_appends: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn diagnostic_secrets_collects_nonempty_credential_and_header_tokens() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer short-tok-9"),
+        );
+        headers.insert("x-api-key", HeaderValue::from_static("xkey-123"));
+        let credential = DispatchCredential {
+            credential: Some(SecretString::from("short-tok-9".to_string())),
+            headers,
+        };
+        let secrets = credential.diagnostic_secrets();
+        assert_eq!(secrets, vec!["short-tok-9", "Bearer short-tok-9", "xkey-123"]);
+
+        let mut short_only = HeaderMap::new();
+        short_only.insert("x-api-key", HeaderValue::from_static("ab"));
+        let credential = DispatchCredential {
+            credential: None,
+            headers: short_only,
+        };
+        assert_eq!(credential.diagnostic_secrets(), vec!["ab"]);
+    }
+
+    #[test]
+    fn outbound_cookie_and_native_compaction_secrets_are_protected() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_static("session=cookie-private-42; mode=other-private"));
+        let credential = DispatchCredential { credential: None, headers };
+        let secrets = credential.diagnostic_secrets();
+        assert!(secrets.contains(&"cookie-private-42"));
+        assert!(secrets.contains(&"other-private"));
+        let mut request = base_request();
+        request.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.to_string(), json!({
+            "payload": [{"type": "compaction", "encrypted_content": "native-private-42"}]
+        }));
+        assert_eq!(native_diagnostic_secrets(&request).unwrap(), vec!["native-private-42"]);
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let body = br#"{"error":{"message":"cookie-private-42 native-private-42 request req-123"}}"#;
+        let owned: Vec<String> = secrets.iter().map(|value| (*value).to_owned()).collect();
+        let diagnostics = error_body_diagnostics(StatusCode::BAD_REQUEST, body, &request, &owned,
+            AuthStyle::Bearer, &scope, tokio::time::Instant::now() + Duration::from_secs(1), true)
+            .unwrap().unwrap();
+        assert_eq!(diagnostics.detail.unwrap().message.unwrap(), "[REDACTED] [REDACTED] request req-123");
+    }
+
+    #[test]
+    fn native_collection_overflow_fails_closed_and_allowlisted_secrets_are_suppressed() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let mut request = base_request();
+        request.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.to_string(), json!({
+            "payload": (0..65).map(|index| json!({"encrypted_content": format!("native-{index}")})).collect::<Vec<_>>()
+        }));
+        let body = br#"{"error":{"message":"native-64"}}"#;
+        assert!(native_diagnostic_secrets(&request).is_none());
+        assert!(error_body_diagnostics(StatusCode::BAD_REQUEST, body, &request, &[],
+            AuthStyle::Bearer, &scope, tokio::time::Instant::now() + Duration::from_secs(1), true)
+            .unwrap().is_none());
+        let request = base_request();
+        let body = br#"{"error":{"code":"model_access_denied"}}"#;
+        let credentials = vec!["model_access_denied".to_owned()];
+        let result = error_body_diagnostics(StatusCode::FORBIDDEN, body, &request, &credentials,
+            AuthStyle::Bearer, &scope, tokio::time::Instant::now() + Duration::from_secs(1), true)
+            .unwrap().unwrap();
+        assert!(result.hint.is_some());
+        assert!(result.detail.is_none());
+    }
+
+    #[test]
+    fn failure_detail_prioritizes_redacts_and_preserves_identifiers_and_urls() {
+        let value = json!({
+            "error": {
+                "message": "key ab echoed for gpt-4o-mini req-7788 https://api.example.com/v1/models?x=1 prompt-phrase\nnext",
+                "code": "invalid_api_key"
+            },
+            "message": "fallback message should not win"
+        });
+        let detail = failure_detail("provider stream failed", &value, &["ab"]);
+        assert!(detail.starts_with("provider stream failed: "));
+        assert!(detail.contains("[REDACTED]"));
+        assert!(!detail.contains("ab echoed"));
+        assert!(detail.contains("gpt-4o-mini"));
+        assert!(detail.contains("req-7788"));
+        assert!(detail.contains("https://api.example.com/v1/models?x=1"));
+        assert!(detail.contains("prompt-phrase\\nnext"));
+        assert!(!detail.contains("prompt-phrase\nnext"));
+        assert!(!detail.contains("fallback message should not win"));
+    }
+
+    #[test]
+    fn failure_detail_supports_response_error_message_and_fails_closed_to_prefix() {
+        let prefix = "openai Responses response failed";
+        let wrapper = json!({
+            "type": "response.failed",
+            "response": {"error": {"message": "denied for sk-live-secret-99", "code": "server_error"}},
+            "message": "outer fallback"
+        });
+        assert_eq!(
+            failure_detail(prefix, &wrapper, &["sk-live-secret-99"]),
+            format!("{prefix}: denied for [REDACTED]")
+        );
+
+        for value in [
+            json!({"error": {"code": "server_error"}}),
+            json!({"message": "   \n  "}),
+            json!({"detail": "x".repeat(9_000)}),
+            json!({"message": "api_key=\"unterminated credential echo"}),
+        ] {
+            assert_eq!(failure_detail(prefix, &value, &["sk-live-secret-99"]), prefix);
+        }
+    }
+
+    #[test]
+    fn http_diagnostics_redact_credentials_and_native_opaque_strings_only() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let mut request = base_request();
+        let mut assistant = rcode_protocol::DialogMessage::assistant(
+            "prior reply".to_string(),
+            Vec::new(),
+            0,
+        );
+        assistant.extra.insert(
+            rcode_protocol::PROVIDER_CONTINUATION_KEY.to_string(),
+            json!({
+                "version": 1,
+                "payload": {"encrypted_content": "native-opaque-blob-42", "type": "reasoning"}
+            }),
+        );
+        request.messages.push(assistant);
+        let input = r#"{"error":{"message":"bad credential z9 or native-opaque-blob-42; keep model gpt-4o-mini req-12345 https://example.test/path and user prompt text","code":"invalid_api_key","type":"authentication_error"}}"#;
+        let credential_secrets = vec!["z9".to_string()];
+        let result = error_body_diagnostics(
+            StatusCode::UNAUTHORIZED,
+            input.as_bytes(),
+            &request,
+            &credential_secrets,
+            AuthStyle::Bearer,
+            &scope,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            true,
+        )
+        .unwrap()
+        .expect("diagnostics present");
+        let detail = result.detail.expect("detail present");
+        assert_eq!(result.hint, Some("upstream reports invalid or missing credentials"));
+        assert_eq!(detail.code, Some("invalid_api_key"));
+        assert_eq!(detail.error_type, Some("authentication_error"));
+        let message = detail.message.expect("redacted message");
+        assert!(message.contains("bad credential [REDACTED] or [REDACTED]"), "{message}");
+        assert!(!message.contains("z9") && !message.contains("native-opaque-blob-42"));
+        assert!(message.contains("model gpt-4o-mini req-12345 https://example.test/path and user prompt text"));
+
+        let cancelled = Scope::new_root(rcode_core::ConfigDocument::new());
+        cancelled.cancel();
+        assert!(matches!(
+            error_body_diagnostics(
+                StatusCode::UNAUTHORIZED,
+                input.as_bytes(),
+                &request,
+                &credential_secrets,
+                AuthStyle::Bearer,
+                &cancelled,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                true,
+            ),
+            Err(CoreError::Cancelled)
+        ));
+    }
 }
 
 // Spec: LLM-API-03. Retry-After accepts delta-seconds and all HTTP-date forms.
