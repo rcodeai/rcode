@@ -332,14 +332,15 @@ impl McpTool {
 
         match route {
             McpInvocationRoute::Native => {
+                let projected: ProjectedNativeToolSet =
+                    scope.get_inherited(&keys::TOOL_PROJECTED_NATIVE).ok().flatten()?;
                 let mode = self
                     .shared
-                    .server_effective_tool_mode_for(cwd, &self.server_id)?;
+                    .server_effective_tool_mode_for(cwd, &self.server_id)?
+                    .effective(projected.native_append_supported());
                 if !matches!(mode, DeferredToolMode::Auto | DeferredToolMode::Native) {
                     return None;
                 }
-                let projected: ProjectedNativeToolSet =
-                    scope.get_inherited(&keys::TOOL_PROJECTED_NATIVE).ok().flatten()?;
                 let (projected_tool, projected_def) = projected.resolve_projected_tool(
                     &self.tool_registry,
                     &def_snap,
@@ -369,9 +370,15 @@ impl McpTool {
                 }
             }
             McpInvocationRoute::Bridge => {
+                let projected: Option<ProjectedNativeToolSet> =
+                    scope.get_inherited(&keys::TOOL_PROJECTED_NATIVE).ok().flatten();
+                let native_supported = projected
+                    .as_ref()
+                    .is_some_and(ProjectedNativeToolSet::native_append_supported);
                 let mode = self
                     .shared
-                    .server_effective_tool_mode_for(cwd, &self.server_id)?;
+                    .server_effective_tool_mode_for(cwd, &self.server_id)?
+                    .effective(native_supported);
                 if !matches!(mode, DeferredToolMode::Auto | DeferredToolMode::Dynamic) {
                     return None;
                 }
@@ -391,8 +398,6 @@ impl McpTool {
                     }
                 }
                 if disable_when_native {
-                    let projected: Option<ProjectedNativeToolSet> =
-                        scope.get_inherited(&keys::TOOL_PROJECTED_NATIVE).ok().flatten();
                     if let Some(projected) = &projected {
                         if projected.get(&self.tool_name).is_some() {
                             return None;
@@ -1487,10 +1492,9 @@ mod e2e_tests {
     use crate::state::{McpPresentationPolicy, McpShared};
     use crate::transport::{CancellationToken, HttpAuth, HttpConfig, Revision, TransportConfig};
     use rcode_protocol::{
-        ApprovalOwner, ApprovalRequest, ContextMode, DeferredToolPresentationPolicy,
-        DeferredToolSelectionAuthority, FileOperation, FilePolicy, ShellPolicy, ToolCallRequest,
-        ToolPresentation, VirtualFilePolicy, VirtualFileProvider, VirtualFileRequest,
-        VirtualFileSnapshot, ToolVisibility, DYNAMIC_TOOL_BRIDGE_NAME,
+        ApprovalOwner, ApprovalRequest, ContextMode, DeferredToolPresentationPolicy, FilePolicy,
+        ShellPolicy, ToolCallRequest, ToolPresentation, VirtualFilePolicy, ToolVisibility,
+        DYNAMIC_TOOL_BRIDGE_NAME,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -1744,16 +1748,15 @@ mod e2e_tests {
 
     struct Harness {
         scope: Scope,
+        agent: AgentContextState,
+        turn: TurnState,
         shared: Arc<McpShared>,
         discovery: Arc<Discovery>,
         tool_registry: Arc<ToolRegistry>,
         deferred: DeferredToolSet,
         selections: NativeToolSelections,
         owner: ApprovalOwner,
-        provider: Arc<dyn VirtualFileProvider>,
-        authority: Arc<dyn DeferredToolSelectionAuthority>,
-        agent: AgentContextState,
-        turn: TurnState,
+        load_tool: crate::load_tool::McpLoadTool,
         receipt: ToolHandoffReceipt,
         port: u16,
         timeout_ms: u64,
@@ -1761,10 +1764,6 @@ mod e2e_tests {
 
     struct SelectedTool {
         reference: String,
-        ref_id: String,
-        detail_request: VirtualFileRequest,
-        detail_snapshot: VirtualFileSnapshot,
-        schema_uri: String,
     }
 
     fn config_for(port: u16, policy: ToolPolicy, timeout_ms: u64) -> McpConfig {
@@ -2043,20 +2042,19 @@ mod e2e_tests {
                 Arc::clone(&tool_registry),
                 scope.clone(),
             );
-            let provider = discovery.virtual_file_provider();
-            let authority = discovery.selection_authority();
+            let load_tool =
+                crate::load_tool::McpLoadTool::new(Arc::clone(&discovery), Arc::clone(&shared));
             Self {
                 scope,
+                agent,
+                turn,
                 shared,
                 discovery,
                 tool_registry,
                 deferred,
                 selections,
                 owner,
-                provider,
-                authority,
-                agent,
-                turn,
+                load_tool,
                 receipt,
                 port,
                 timeout_ms,
@@ -2067,116 +2065,54 @@ mod e2e_tests {
             connect_and_publish(&self.shared, &self.discovery, self.port, self.timeout_ms).await
         }
 
-        fn vfs_request(&self, path: &str, detail_max_chars: Option<usize>) -> VirtualFileRequest {
-            VirtualFileRequest {
-                agent: self.agent.clone(),
-                turn: self.turn.clone(),
-                intent: FileOperation::Read,
-                path: path.to_owned(),
-                detail_max_chars,
-            }
+        async fn list_tools(&self) -> Value {
+            let raw = self
+                .load_tool
+                .execute(&self.scope, &workspace_policy(), Map::new())
+                .await
+                .expect("mcp_load list");
+            serde_json::from_str(&raw).expect("list json")
         }
 
         async fn select_tool(&self, tool_name: &str) -> SelectedTool {
-            let index_request = self.vfs_request("index", None);
-            assert_eq!(self.provider.detail_read_budget_chars(&index_request), None);
-            let index_snapshot = self
-                .provider
-                .read(&self.scope, &index_request)
-                .await
-                .expect("index read")
-                .expect("index snapshot");
-            let index_json: Value = serde_json::from_str(&index_snapshot.text).expect("index json");
-            assert!(!self
-                .authority
-                .confirm_detail_read(&self.scope, &index_request, &index_snapshot.version)
-                .expect("index never selects"));
-
-            let item = index_json["items"]
-                .as_array()
-                .expect("index items")
-                .iter()
-                .find(|item| {
-                    item.get("name").and_then(Value::as_str) == Some(tool_name)
-                })
-                .cloned()
-                .expect("tool present in index");
-            let reference = item["ref"].as_str().expect("ref URI").to_owned();
-            let ref_id = reference
-                .strip_prefix("mcp://tools/")
-                .expect("canonical tool ref URI")
-                .to_owned();
-            let detail_path = format!("tools/{ref_id}");
-            let mut detail_request = self.vfs_request(&detail_path, None);
-            detail_request.detail_max_chars = self.provider.detail_read_budget_chars(&detail_request);
-            assert_eq!(
-                detail_request.detail_max_chars,
-                Some(self.shared.max_detail_chars())
+            let list_json = self.list_tools().await;
+            assert!(
+                list_json["servers"]
+                    .as_array()
+                    .expect("servers array")
+                    .iter()
+                    .any(|srv| srv["tools"]
+                        .as_array()
+                        .expect("tools array")
+                        .iter()
+                        .any(|item| item["name"].as_str() == Some(tool_name))),
+                "tool '{tool_name}' present in mcp_load list: {list_json}"
             );
-            let detail_snapshot = self
-                .provider
-                .read(&self.scope, &detail_request)
+            assert!(
+                self.selections.snapshot().get(tool_name).is_none(),
+                "list must not select"
+            );
+
+            let mut load_args = Map::new();
+            load_args.insert("tools".to_owned(), json!([tool_name]));
+            let raw = self
+                .load_tool
+                .execute(&self.scope, &workspace_policy(), load_args)
                 .await
-                .expect("detail read")
-                .expect("detail snapshot");
-            let detail_json: Value =
-                serde_json::from_str(&detail_snapshot.text).expect("detail json");
-            assert_eq!(detail_json["name"].as_str(), Some(tool_name));
-            assert_eq!(detail_json["truncated"].as_bool(), Some(false));
-            assert!(detail_json.get("schema").is_none());
-            assert!(detail_json["hint"].as_str().is_some_and(|hint| !hint.is_empty()));
-            let schema_uri = detail_json["schema_ref"]
-                .as_str()
-                .expect("schema_ref present")
-                .to_owned();
-            assert_eq!(schema_uri, format!("mcp://schemas/{ref_id}"));
-
-            // `schemas/<ref>`: complete snapshot, ignores detail budget, never selectable.
-            let schema_path = schema_uri
-                .strip_prefix("mcp://")
-                .expect("schema URI prefix")
-                .to_owned();
-            let schema_request = self.vfs_request(&schema_path, None);
-            assert_eq!(self.provider.detail_read_budget_chars(&schema_request), None);
-            let schema_snapshot = self
-                .provider
-                .read(&self.scope, &schema_request)
-                .await
-                .expect("schema read")
-                .expect("schema snapshot");
-            let schema_json: Value =
-                serde_json::from_str(&schema_snapshot.text).expect("schema json");
-            assert_eq!(schema_json["server"].as_str(), Some(SERVER_ID));
-            assert_eq!(schema_json["name"].as_str(), Some(tool_name));
-            assert!(schema_json.get("schema").is_some());
-            assert!(!self
-                .authority
-                .confirm_detail_read(&self.scope, &schema_request, &schema_snapshot.version)
-                .expect("schema never selects"));
-
-            // Evidence is bound to the exact request path and trusted detail budget.
-            let mut forged = detail_request.clone();
-            forged.detail_max_chars = Some(self.shared.max_detail_chars().saturating_sub(1));
-            assert!(!self
-                .authority
-                .confirm_detail_read(&self.scope, &forged, &detail_snapshot.version)
-                .expect("budget mismatch never selects"));
-            assert!(self.selections.snapshot().get(tool_name).is_none());
-
-            assert!(self
-                .authority
-                .confirm_detail_read(&self.scope, &detail_request, &detail_snapshot.version)
-                .expect("detail read confirms selection"));
-            let selection_snapshot = self.selections.snapshot();
-            let selected = selection_snapshot.get(tool_name).expect("tool selected");
-            assert_eq!(selected.schema_ref(), Some(schema_uri.as_str()));
+                .expect("mcp_load load");
+            let loaded_json: Value = serde_json::from_str(&raw).expect("load json");
+            let loaded_entry = loaded_json["loaded"]
+                .as_array()
+                .expect("loaded array")
+                .iter()
+                .find(|item| item["name"].as_str() == Some(tool_name))
+                .expect("tool loaded");
+            assert_eq!(loaded_entry["server"].as_str(), Some(SERVER_ID));
+            assert_eq!(loaded_json["truncated"].as_bool(), Some(false));
+            assert!(self.selections.snapshot().get(tool_name).is_some());
 
             SelectedTool {
-                reference,
-                ref_id,
-                detail_request,
-                detail_snapshot,
-                schema_uri,
+                reference: format!("mcp:{SERVER_ID}/{tool_name}"),
             }
         }
     }
@@ -2304,31 +2240,14 @@ mod e2e_tests {
         let conn = harness.connect().await;
 
         // Projection-invalid declarations are omitted individually; the batch still publishes.
-        let index_request = harness.vfs_request("index", None);
-        let index_snapshot = harness
-            .provider
-            .read(&harness.scope, &index_request)
-            .await
-            .expect("index read")
-            .expect("index snapshot");
-        let index_json: Value = serde_json::from_str(&index_snapshot.text).expect("index json");
-        let names: Vec<&str> = index_json["items"]
+        let list_json = harness.list_tools().await;
+        let names: Vec<&str> = list_json["servers"][0]["tools"]
             .as_array()
-            .expect("items")
+            .expect("tools")
             .iter()
             .map(|item| item["name"].as_str().expect("item name"))
             .collect();
         assert_eq!(names, vec!["echo", "second"]);
-        assert_eq!(
-            index_json["omitted"]["invalid_schema"].as_u64(),
-            Some(4),
-            "projection/schema-invalid declarations omitted, not poisoning batch"
-        );
-        assert_eq!(index_json["omitted"]["ambiguous"].as_u64(), Some(0));
-        assert_eq!(index_json["omitted"]["collision"].as_u64(), Some(0));
-        assert_eq!(index_json["omitted"]["filter_budget"].as_u64(), Some(0));
-        assert_eq!(index_json["omitted"]["page_budget"].as_u64(), Some(0));
-        assert!(index_json["next"].is_null());
 
         // Production presentation policy reports the owning server mode / schema flag.
         let presentation_policy = McpPresentationPolicy::new(
@@ -2339,14 +2258,9 @@ mod e2e_tests {
         assert_eq!(presentation_policy.tool_mode("unknown"), DeferredToolMode::Auto);
         assert!(!presentation_policy.always_show_schema());
 
-        // VFS: index (non-selecting), compact detail (selecting evidence), schema (non-selecting).
+        // `mcp_load`: list (non-selecting) then load (selects with readable reference, zero UUIDs).
         let selected = harness.select_tool("echo").await;
-        assert_eq!(selected.ref_id.len(), 32);
-        assert!(selected
-            .ref_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(selected.reference, format!("mcp://tools/{}", selected.ref_id));
+        assert_eq!(selected.reference, format!("mcp:{SERVER_ID}/echo"));
 
         // Allowed policy call succeeds end-to-end over the scripted HTTP connection.
         let tool = selected_tool(&harness, "echo");
@@ -2369,35 +2283,11 @@ mod e2e_tests {
         assert_eq!(settled.name, "echo");
         assert_eq!(settled.output, output);
 
-        // Disable fence: Live fails, VFS ineligible, calls fail closed with zero network frames.
+        // Disable fence: Live fails, mcp_load omits disabled tools, calls fail closed with zero network frames.
         let disabled_conn = harness.shared.local_disable_first(SERVER_ID);
         assert!(disabled_conn.is_some());
-        assert!(harness
-            .provider
-            .read(&harness.scope, &selected.detail_request)
-            .await
-            .expect("detail read after disable")
-            .is_none());
-        let schema_path = selected
-            .schema_uri
-            .strip_prefix("mcp://")
-            .expect("schema URI")
-            .to_owned();
-        let schema_request = harness.vfs_request(&schema_path, None);
-        assert!(harness
-            .provider
-            .read(&harness.scope, &schema_request)
-            .await
-            .expect("schema read after disable")
-            .is_none());
-        assert!(!harness
-            .authority
-            .confirm_detail_read(
-                &harness.scope,
-                &selected.detail_request,
-                &selected.detail_snapshot.version,
-            )
-            .expect("confirm after disable"));
+        let after_disable_list = harness.list_tools().await;
+        assert!(after_disable_list["servers"].as_array().unwrap().is_empty());
 
         let after_disable =
             call_tool_direct(&harness, Arc::clone(&tool), "call-after-disable", args("after"))
@@ -2409,16 +2299,8 @@ mod e2e_tests {
         // Supervisor unpublish clears the map and owner declarations.
         harness.discovery.clear_server(SERVER_ID);
         assert!(harness.deferred.get("echo").is_none());
-        let cleared_snapshot = harness
-            .provider
-            .read(&harness.scope, &index_request)
-            .await
-            .expect("index read after clear")
-            .expect("index snapshot after clear");
-        let cleared_json: Value =
-            serde_json::from_str(&cleared_snapshot.text).expect("cleared index json");
-        assert!(cleared_json["items"].as_array().expect("items").is_empty());
-        assert_eq!(cleared_json["omitted"]["invalid_schema"].as_u64(), Some(0));
+        let cleared_json = harness.list_tools().await;
+        assert!(cleared_json["servers"].as_array().expect("servers").is_empty());
 
         if let Some(disabled) = disabled_conn {
             disabled.close().await;
@@ -2538,12 +2420,8 @@ mod e2e_tests {
             call_tool_direct(&harness, Arc::clone(&tool), "deny-admission", args("blocked")).await;
         assert!(is_fixed_error(&denied_at_admission));
         assert_eq!(server.tool_calls().len(), 1);
-        assert!(harness
-            .provider
-            .read(&harness.scope, &selected.detail_request)
-            .await
-            .expect("detail read under deny policy")
-            .is_none());
+        let deny_list = harness.list_tools().await;
+        assert!(deny_list["servers"].as_array().unwrap().is_empty());
 
         deny_conn.close().await;
         server.shutdown().await;
@@ -3410,7 +3288,7 @@ mod e2e_tests {
                 } => {
                     assert_eq!(server_id, "ws-proj");
                     assert_eq!(tool_name, "ws-echo");
-                    assert!(reference.starts_with("mcp://tools/"));
+                    assert_eq!(reference, "mcp:ws-proj/ws-echo");
                 }
                 other => panic!("expected McpTool approval, got {other:?}"),
             }

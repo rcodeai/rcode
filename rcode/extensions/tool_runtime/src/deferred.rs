@@ -97,7 +97,9 @@ pub(crate) fn resolve_direct_native(
     allowlist: Option<&[String]>,
     name: &str,
 ) -> Option<(Arc<dyn Tool>, ToolDefinition, u64)> {
-    if policy_mode(scope, name) == DeferredToolMode::Dynamic {
+    if policy_mode(scope, name).effective(projected.native_append_supported())
+        == DeferredToolMode::Dynamic
+    {
         return None;
     }
     let (tool, definition) = projected.resolve_projected_tool(
@@ -170,10 +172,11 @@ pub(crate) fn resolve_bridge_target(
     allowlist: Option<&[String]>,
     target_name: &str,
 ) -> Option<(Arc<dyn Tool>, ToolDefinition, u64)> {
+    let native_supported = projected.is_some_and(ProjectedNativeToolSet::native_append_supported);
     let blocked_by_native = disable_dynamic_tool_when_native_available
         && (epoch.is_some_and(|epoch| epoch.contains_name(target_name))
             || projected.is_some_and(|projected| projected.get(target_name).is_some()));
-    if policy_mode(scope, target_name) == DeferredToolMode::Native
+    if policy_mode(scope, target_name).effective(native_supported) == DeferredToolMode::Native
         || blocked_by_native
         || !bridge_available(
             scope,
@@ -310,5 +313,41 @@ mod tests {
         // Bridge requires epoch membership for the bridge itself when epoch is bound.
         let bridge_epoch = ToolCacheEpoch::new(2, registry.generation(), vec![StubTool("other").definition()]).unwrap();
         assert!(resolve_bridge_target(&root, &registry, &bridge, true, true, &ds, &ss, None, Some(&bridge_epoch), &overlay, None, "deferred_x").is_none());
+    }
+
+    #[test]
+    fn native_if_support_blocks_bridge_only_when_native_append_is_supported() {
+        let (_, registry, bridge, deferred, selections, overlay) = fixture();
+        let root = Scope::new_root(ConfigDocument::new());
+        root.register_service::<dyn DeferredToolPresentationPolicy>(Arc::new(StubPolicy(
+            DeferredToolMode::NativeIfSupport,
+        )))
+        .unwrap();
+        let ds = deferred.snapshot();
+        let ss = selections.snapshot();
+
+        // Unsupported candidate: NativeIfSupport behaves like Dynamic -> bridge allowed, direct native blocked.
+        let unsupported_p = ProjectedNativeToolSet::with_native_append_supported(vec![], false).unwrap();
+        assert!(resolve_direct_native(
+            &root, &registry, &ds, &ss, &unsupported_p, None, &overlay, None, "deferred_x"
+        ).is_none());
+        assert!(resolve_bridge_target(
+            &root, &registry, &bridge, true, true, &ds, &ss, Some(&unsupported_p), None, &overlay, None, "deferred_x"
+        ).is_some());
+
+        // Supported candidate: NativeIfSupport behaves like Native -> bridge blocked even when
+        // disable_dynamic_tool_when_native_available=false and P is empty; direct native allowed when in P.
+        let supported_empty_p = ProjectedNativeToolSet::with_native_append_supported(vec![], true).unwrap();
+        assert!(resolve_bridge_target(
+            &root, &registry, &bridge, true, false, &ds, &ss, Some(&supported_empty_p), None, &overlay, None, "deferred_x"
+        ).is_none());
+        let supported_p = ProjectedNativeToolSet::with_native_append_supported(
+            vec![ss.get("deferred_x").unwrap().clone()],
+            true,
+        )
+        .unwrap();
+        assert!(resolve_direct_native(
+            &root, &registry, &ds, &ss, &supported_p, None, &overlay, None, "deferred_x"
+        ).is_some());
     }
 }

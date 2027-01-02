@@ -991,11 +991,11 @@ mod tests {
         use crate::state::{
             enable_namespace, enable_value, workspace_storage_fixture::TestWorkspaceStorage,
         };
-        use crate::vfs::McpVirtualFiles;
+        use crate::load_tool::McpLoadTool;
         use rcode_protocol::{
             keys, AgentContextState, AgentId, ContextMode, DataExpectation, DeferredToolSet,
-            FileOperation, NativeToolSelections, ToolRegistry, TurnId, TurnState,
-            VirtualFileProvider, VirtualFileRequest, WorkspaceStorage,
+            NativeToolSelections, Tool, ToolRegistry, TurnId, TurnState, WorkspacePolicy,
+            WorkspaceStorage,
         };
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1187,7 +1187,7 @@ mod tests {
             Arc::new(ToolRegistry::new()),
             root.clone(),
         ));
-        let provider = McpVirtualFiles::new(Arc::downgrade(&discovery), Arc::clone(&shared));
+        let load_tool = McpLoadTool::new(Arc::clone(&discovery), Arc::clone(&shared));
         let supervisor = McpSupervisor::new(Arc::clone(&shared), Arc::clone(&discovery));
         let sup_handle = tokio::spawn({
             let supervisor = Arc::clone(&supervisor);
@@ -1223,47 +1223,34 @@ mod tests {
         );
 
         let read_both = |expected_text: &'static str| {
-            let provider = &provider;
-            let discovery = &discovery;
+            let load_tool = &load_tool;
             let scope = &vfs_scope;
-            let agent = &agent;
-            let turn = &turn;
             async move {
-                let Some((_, entry)) =
-                    discovery.find_server_tool_for_scope(scope, "ws-srv", "ws-alpha")
+                let policy = WorkspacePolicy {
+                    ancestor_roots: Vec::new().into(),
+                    base_directory: None,
+                    workspace_root: std::path::PathBuf::from("/tmp"),
+                    default_timeout_ms: 1_000,
+                    max_output_chars: 10_000,
+                    shell: rcode_protocol::ShellPolicy::default(),
+                    files: rcode_protocol::FilePolicy::default(),
+                    virtual_files: rcode_protocol::VirtualFilePolicy::default(),
+                };
+                let mut args = serde_json::Map::new();
+                args.insert("servers".to_owned(), json!(["ws-srv"]));
+                args.insert("include_schema".to_owned(), json!(true));
+                let Ok(raw) = load_tool
+                    .execute(scope, &policy, args)
+                    .await
                 else {
                     return false;
                 };
-                let req = |path: String| VirtualFileRequest {
-                    agent: agent.clone(),
-                    turn: turn.clone(),
-                    intent: FileOperation::Read,
-                    path,
-                    detail_max_chars: None,
-                };
-                let detail = VirtualFileProvider::read(
-                    provider,
-                    scope,
-                    &req(format!("tools/{}", entry.ref_id)),
-                )
-                .await
-                .ok()
-                .flatten();
-                let schema = VirtualFileProvider::read(
-                    provider,
-                    scope,
-                    &req(format!("schemas/{}", entry.ref_id)),
-                )
-                .await
-                .ok()
-                .flatten();
-                let (Some(detail), Some(schema)) = (detail, schema) else {
+                let parsed: Value = serde_json::from_str(&raw).unwrap();
+                let Some(loaded) = parsed["loaded"].as_array().and_then(|a| a.first()) else {
                     return false;
                 };
-                let detail_json: Value = serde_json::from_str(&detail.text).unwrap();
-                let schema_json: Value = serde_json::from_str(&schema.text).unwrap();
                 let expected = json!({"source":"custom","text":expected_text});
-                detail_json["instructions"] == expected && schema_json["instructions"] == expected
+                loaded["name"] == "ws-alpha" && loaded["instructions"] == expected
             }
         };
 

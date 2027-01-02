@@ -4,13 +4,11 @@ use crate::config::ToolPolicy;
 use crate::error::fixed_error;
 use crate::state::{ConfigApply, McpShared};
 use crate::tool::McpTool;
-use crate::vfs::McpVirtualFiles;
 use rcode_config_contract::ConfigSourceLayer;
 use rcode_core::{ConfigSnapshot, CoreResult, Scope};
 use rcode_protocol::{
     keys, DeferredToolDeclaration, DeferredToolMode, DeferredToolOwnerToken, DeferredToolSet,
-    ParamType, ParameterSpec, SessionMeta, ToolDefinition, ToolRegistry, VirtualFileProvider,
-    VirtualFileVersion,
+    ParamType, ParameterSpec, SessionMeta, ToolDefinition, ToolRegistry,
 };
 use rcode_system_prompt_contract::SystemPromptProvider;
 use rcode_workspace_trust_contract::{
@@ -18,19 +16,16 @@ use rcode_workspace_trust_contract::{
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use uuid::Uuid;
 
 pub(crate) const MAX_LIST_PAGES: usize = 128;
 pub(crate) const MAX_LIST_ITEMS: usize = 1024;
 pub(crate) const MAX_CURSOR_BYTES: usize = 1024;
 pub(crate) const MAX_PUBLISHED_TOOLS: usize = 256;
 pub(crate) const MAX_SCHEMA_BYTES: usize = 512 * 1024;
-pub(crate) const MAX_INDEX_CURSORS: usize = 256;
-pub(crate) const MAX_EVIDENCE: usize = 1024;
 pub(crate) const MAX_DESCRIPTION_SCALARS: usize = 256;
 /// Bounded restages of an in-flight `tools/list` batch after a live `config_generation` reload.
 const MAX_STAGE_RESTAGES: usize = 3;
@@ -39,8 +34,9 @@ pub(crate) fn lock_sync<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn fresh_hex_id() -> String {
-    Uuid::new_v4().to_string().replace('-', "")
+/// Human- and model-readable MCP tool reference (`CTR-INV-12`, zero high-entropy UUIDs).
+pub(crate) fn readable_tool_reference(server_id: &str, tool_name: &str) -> String {
+    format!("mcp:{server_id}/{tool_name}")
 }
 
 /// Serializes a JSON value with sorted object keys and no insignificant whitespace.
@@ -105,15 +101,6 @@ pub struct OmissionCounts {
     pub filter_budget: u64,
 }
 
-impl OmissionCounts {
-    pub(crate) fn saturating_add_assign(&mut self, other: &Self) {
-        self.ambiguous = self.ambiguous.saturating_add(other.ambiguous);
-        self.invalid_schema = self.invalid_schema.saturating_add(other.invalid_schema);
-        self.collision = self.collision.saturating_add(other.collision);
-        self.filter_budget = self.filter_budget.saturating_add(other.filter_budget);
-    }
-}
-
 /// Authoritative projection pin bound to one project server generation (`MCP-API-01`).
 #[derive(Clone, Debug)]
 pub struct WorkspaceToolPin {
@@ -133,17 +120,9 @@ pub(crate) struct PublishedTool {
     pub workspace: Option<WorkspaceToolPin>,
     pub description: String,
     pub declaration: DeferredToolDeclaration,
-    /// Canonical `"mcp://tools/<ref>"` inspection/detail reference URI.
+    /// Readable canonical reference (`"mcp:<server>/<tool>"`, `CTR-INV-12`).
     pub reference: String,
-    /// Bare 32-hex `<ref>` component.
-    pub ref_id: String,
     pub tool_digest: [u8; 32],
-}
-
-impl PublishedTool {
-    pub(crate) fn schema_ref_uri(&self) -> String {
-        format!("mcp://schemas/{}", self.ref_id)
-    }
 }
 
 pub(crate) struct ServerMap {
@@ -154,14 +133,11 @@ pub(crate) struct ServerMap {
     pub publication_seq: u64,
     pub counts: OmissionCounts,
     pub tools: BTreeMap<String, PublishedTool>,
-    pub by_ref: BTreeMap<String, String>,
     pub workspace: Option<WorkspaceToolPin>,
 }
 
 impl ServerMap {
     fn insert(&mut self, entry: PublishedTool) {
-        self.by_ref
-            .insert(entry.ref_id.clone(), entry.tool_name.clone());
         self.tools.insert(entry.tool_name.clone(), entry);
     }
 }
@@ -175,93 +151,10 @@ pub(crate) struct MapContext {
     pub workspace: Option<WorkspaceToolPin>,
 }
 
+#[derive(Clone)]
 pub(crate) struct LiveTool {
     pub context: MapContext,
     pub entry: PublishedTool,
-}
-
-#[derive(Clone)]
-pub(crate) struct CursorRecord {
-    pub publication_seq: Vec<(String, u64)>,
-    pub eligible_order_digest: [u8; 32],
-    pub next_offset: usize,
-}
-
-/// One coherent published-state snapshot for an index page (`MCP-API-04`, `MCP-ACC-06`).
-pub(crate) struct IndexSnapshot {
-    pub items: Vec<PublishedTool>,
-    pub offset: usize,
-    pub counts: OmissionCounts,
-    pub publication_seq: Vec<(String, u64)>,
-    pub eligible_order_digest: [u8; 32],
-    pub page_size: usize,
-    pub max_chars: usize,
-}
-
-/// Selecting evidence recorded only by `tools/<ref>` provider `read` (`MCP-API-04`).
-#[derive(Clone)]
-pub(crate) struct SelectionEvidence {
-    pub server_id: String,
-    pub tool_name: String,
-    pub ref_id: String,
-    pub schema_uri: String,
-    pub binding_identity_digest: String,
-    pub config_generation: u64,
-    pub declaration_version: u64,
-    pub reference: String,
-    pub canonical_request_path: String,
-    pub detail_max_chars: Option<usize>,
-    pub excerpt_nonempty: bool,
-    pub workspace: Option<WorkspaceToolPin>,
-}
-
-#[derive(Default)]
-pub(crate) struct EvidenceTable {
-    order: VecDeque<VirtualFileVersion>,
-    entries: HashMap<VirtualFileVersion, SelectionEvidence>,
-}
-
-impl EvidenceTable {
-    pub(crate) fn record(&mut self, version: VirtualFileVersion, evidence: SelectionEvidence) {
-        if !self.entries.contains_key(&version) {
-            self.order.push_back(version.clone());
-        }
-        self.entries.insert(version, evidence);
-        while self.order.len() > MAX_EVIDENCE {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub(crate) fn get(&self, version: &VirtualFileVersion) -> Option<&SelectionEvidence> {
-        self.entries.get(version)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct CursorTable {
-    order: VecDeque<String>,
-    entries: HashMap<String, CursorRecord>,
-}
-
-impl CursorTable {
-    pub(crate) fn insert(&mut self, token: String, record: CursorRecord) {
-        while self.entries.len() >= MAX_INDEX_CURSORS {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-        self.order.push_back(token.clone());
-        self.entries.insert(token, record);
-    }
-
-    pub(crate) fn get(&self, token: &str) -> Option<&CursorRecord> {
-        self.entries.get(token)
-    }
 }
 
 struct StagedClaim {
@@ -300,67 +193,7 @@ struct DiscoveryState {
     /// while an active overlapping run can still refer to them (bounded, no unbounded history).
     runs: BTreeMap<u64, DiscoveryRun>,
     next_run_id: u64,
-    cursors: CursorTable,
-    evidence: EvidenceTable,
     next_publication_seq: u64,
-}
-
-impl DiscoveryState {
-    fn publication_seq_vec(&self, canonical_cwd: Option<&Path>) -> Vec<(String, u64)> {
-        let mut seq: Vec<(String, u64)> = self
-            .maps
-            .iter()
-            .map(|(server_id, map)| (server_id.clone(), map.publication_seq))
-            .collect();
-        if let Some(cwd) = canonical_cwd {
-            for ((map_cwd, server_id), map) in &self.workspace_maps {
-                if map_cwd == cwd {
-                    seq.push((
-                        format!("{}\u{0}{}", cwd.to_string_lossy(), server_id),
-                        map.publication_seq,
-                    ));
-                }
-            }
-        }
-        seq
-    }
-
-    fn global_counts(&self, canonical_cwd: Option<&Path>) -> OmissionCounts {
-        let mut total = OmissionCounts::default();
-        for map in self.maps.values() {
-            total.saturating_add_assign(&map.counts);
-        }
-        if let Some(cwd) = canonical_cwd {
-            for ((map_cwd, _), map) in &self.workspace_maps {
-                if map_cwd == cwd {
-                    total.saturating_add_assign(&map.counts);
-                }
-            }
-        }
-        total
-    }
-
-    fn find_by_ref(&self, canonical_cwd: Option<&Path>, ref_id: &str) -> Option<(MapContext, PublishedTool)> {
-        for map in self.maps.values() {
-            if let Some(tool_name) = map.by_ref.get(ref_id) {
-                if let Some(entry) = map.tools.get(tool_name) {
-                    return Some((map_context(map), entry.clone()));
-                }
-            }
-        }
-        let cwd = canonical_cwd?;
-        for ((map_cwd, _), map) in &self.workspace_maps {
-            if map_cwd != cwd {
-                continue;
-            }
-            if let Some(tool_name) = map.by_ref.get(ref_id) {
-                if let Some(entry) = map.tools.get(tool_name) {
-                    return Some((map_context(map), entry.clone()));
-                }
-            }
-        }
-        None
-    }
 }
 
 fn map_context(map: &ServerMap) -> MapContext {
@@ -408,14 +241,13 @@ impl Drop for DiscoveryRunGuard<'_> {
     }
 }
 
-/// Owning module handle for discovery, publication, VFS and selection authority (`MCP-API-03`).
+/// Owning module handle for discovery, publication, and live tool lookup (`MCP-API-03`).
 pub struct Discovery {
     pub(crate) shared: Arc<McpShared>,
     pub(crate) deferred: DeferredToolSet,
     pub(crate) tool_registry: Arc<ToolRegistry>,
     root_scope: Scope,
     state: Mutex<DiscoveryState>,
-    vfs_handle: OnceLock<Arc<McpVirtualFiles>>,
     self_ref: OnceLock<Weak<Discovery>>,
     pub(crate) catalog_seq: AtomicU64,
 }
@@ -443,11 +275,8 @@ impl Discovery {
                 next_claim_id: 1,
                 runs: BTreeMap::new(),
                 next_run_id: 1,
-                cursors: CursorTable::default(),
-                evidence: EvidenceTable::default(),
                 next_publication_seq: 1,
             }),
-            vfs_handle: OnceLock::new(),
             self_ref: OnceLock::new(),
             catalog_seq: AtomicU64::new(1),
         });
@@ -1093,7 +922,6 @@ impl Discovery {
                         description: candidate.description.clone(),
                         declaration: prev_entry.declaration.clone(),
                         reference: prev_entry.reference.clone(),
-                        ref_id: prev_entry.ref_id.clone(),
                         tool_digest: candidate.tool_digest,
                     },
                 );
@@ -1119,8 +947,7 @@ impl Discovery {
                 continue;
             };
             tool.set_bound_version(declaration.version());
-            let ref_id = fresh_hex_id();
-            let reference = format!("mcp://tools/{ref_id}");
+            let reference = readable_tool_reference(server_id, &candidate.name);
             declarations.push(declaration.clone());
             tools.insert(
                 candidate.name.clone(),
@@ -1132,7 +959,6 @@ impl Discovery {
                     description: candidate.description,
                     declaration,
                     reference,
-                    ref_id,
                     tool_digest: candidate.tool_digest,
                 },
             );
@@ -1164,7 +990,6 @@ impl Discovery {
                     publication_seq,
                     counts,
                     tools: BTreeMap::new(),
-                    by_ref: BTreeMap::new(),
                     workspace: None,
                 };
                 for (_, entry) in tools {
@@ -1336,7 +1161,6 @@ impl Discovery {
                         description: candidate.description.clone(),
                         declaration: prev_entry.declaration.clone(),
                         reference: prev_entry.reference.clone(),
-                        ref_id: prev_entry.ref_id.clone(),
                         tool_digest: candidate.tool_digest,
                     },
                 );
@@ -1361,8 +1185,7 @@ impl Discovery {
                 continue;
             };
             tool.set_bound_version(declaration.version());
-            let ref_id = fresh_hex_id();
-            let reference = format!("mcp://tools/{ref_id}");
+            let reference = readable_tool_reference(server_id, &candidate.name);
             declarations.push(declaration.clone());
             tools.insert(
                 candidate.name.clone(),
@@ -1374,7 +1197,6 @@ impl Discovery {
                     description: candidate.description,
                     declaration,
                     reference,
-                    ref_id,
                     tool_digest: candidate.tool_digest,
                 },
             );
@@ -1402,7 +1224,6 @@ impl Discovery {
                     publication_seq,
                     counts,
                     tools: BTreeMap::new(),
-                    by_ref: BTreeMap::new(),
                     workspace: Some(target.pin.clone()),
                 };
                 for (_, entry) in tools {
@@ -1524,19 +1345,14 @@ impl Discovery {
             let next_seq = state.next_publication_seq;
             let removed_result: Option<(BTreeMap<String, PublishedTool>, Vec<DeferredToolDeclaration>)> = (|| {
                 let map = state.workspace_maps.get_mut(&key)?;
-                let mut removed_refs = Vec::new();
                 let mut removed_count = 0u64;
                 for name in names {
-                    if let Some(removed) = map.tools.remove(name) {
-                        removed_refs.push(removed.ref_id);
+                    if map.tools.remove(name).is_some() {
                         removed_count = removed_count.saturating_add(1);
                     }
                 }
                 if removed_count == 0 {
                     return None;
-                }
-                for ref_id in removed_refs {
-                    map.by_ref.remove(&ref_id);
                 }
                 map.counts.collision = map.counts.collision.saturating_add(removed_count);
                 map.publication_seq = next_seq;
@@ -1598,19 +1414,14 @@ impl Discovery {
                 let Some(map) = state.maps.get_mut(server_id) else {
                     return;
                 };
-                let mut removed_refs = Vec::new();
                 let mut removed_count = 0u64;
                 for name in names {
-                    if let Some(removed) = map.tools.remove(name) {
-                        removed_refs.push(removed.ref_id);
+                    if map.tools.remove(name).is_some() {
                         removed_count = removed_count.saturating_add(1);
                     }
                 }
                 if removed_count == 0 {
                     return;
-                }
-                for ref_id in removed_refs {
-                    map.by_ref.remove(&ref_id);
                 }
                 map.counts.collision = map.counts.collision.saturating_add(removed_count);
                 map.publication_seq = next_seq;
@@ -1760,38 +1571,46 @@ impl Discovery {
         }
     }
 
-    pub fn virtual_file_provider(self: &Arc<Self>) -> Arc<dyn VirtualFileProvider> {
-        self.vfs_arc() as Arc<dyn VirtualFileProvider>
-    }
-
-    pub fn selection_authority(
-        self: &Arc<Self>,
-    ) -> Arc<dyn rcode_protocol::DeferredToolSelectionAuthority> {
-        self.vfs_arc() as Arc<dyn rcode_protocol::DeferredToolSelectionAuthority>
-    }
-
     pub fn prompt_provider(&self) -> Arc<dyn SystemPromptProvider> {
         Arc::new(crate::prompt::McpUsagePrompt::new())
     }
 
-    fn vfs_arc(self: &Arc<Self>) -> Arc<McpVirtualFiles> {
-        self.vfs_handle
-            .get_or_init(|| {
-                Arc::new(McpVirtualFiles::new(
-                    Arc::downgrade(self),
-                    Arc::clone(&self.shared),
-                ))
-            })
-            .clone()
-    }
-
-    pub(crate) fn find_by_ref_for_scope(
-        &self,
-        scope: &Scope,
-        ref_id: &str,
-    ) -> Option<(MapContext, PublishedTool)> {
+    /// Returns all currently live MCP tools visible to `scope`, sorted by `(server_id, tool_name)`.
+    pub(crate) fn list_live_tools_for_scope(&self, scope: &Scope) -> Vec<LiveTool> {
         let cwd = scope_canonical_cwd(scope);
-        lock_sync(&self.state).find_by_ref(cwd.as_deref(), ref_id)
+        let candidates: Vec<(MapContext, PublishedTool)> = {
+            let state = lock_sync(&self.state);
+            let mut list = Vec::new();
+            for map in state.maps.values() {
+                let context = map_context(map);
+                for entry in map.tools.values() {
+                    list.push((context.clone(), entry.clone()));
+                }
+            }
+            if let Some(cwd) = &cwd {
+                for ((map_cwd, _), map) in &state.workspace_maps {
+                    if map_cwd == cwd {
+                        let context = map_context(map);
+                        for entry in map.tools.values() {
+                            list.push((context.clone(), entry.clone()));
+                        }
+                    }
+                }
+            }
+            list
+        };
+        let mut live: Vec<LiveTool> = candidates
+            .into_iter()
+            .filter(|(context, entry)| {
+                self.live_entry_for_scope_unlocked_check(scope, context, entry)
+            })
+            .map(|(context, entry)| LiveTool { context, entry })
+            .collect();
+        live.sort_by(|left, right| {
+            (left.entry.server_id.as_str(), left.entry.tool_name.as_str())
+                .cmp(&(right.entry.server_id.as_str(), right.entry.tool_name.as_str()))
+        });
+        live
     }
 
     #[cfg(test)]
@@ -1819,60 +1638,6 @@ impl Discovery {
             .get(&(cwd, server_id.to_owned()))?;
         let entry = map.tools.get(tool_name)?;
         Some((map_context(map), entry.clone()))
-    }
-
-    /// Global-only `Live(name)` (`snapshot()`/`get()` expose only global owners).
-    pub(crate) fn live_tool(&self, tool_name: &str) -> Option<LiveTool> {
-        let (context, entry) = {
-            let state = lock_sync(&self.state);
-            let (_, map) = state
-                .maps
-                .iter()
-                .find(|(_, map)| map.tools.contains_key(tool_name))?;
-            let entry = map.tools.get(tool_name)?;
-            (map_context(map), entry.clone())
-        };
-        if !self.live_context_valid(&context) {
-            return None;
-        }
-        let root_decl = self.deferred.get(tool_name)?;
-        if root_decl.version() != entry.declaration.version() {
-            return None;
-        }
-        Some(LiveTool { context, entry })
-    }
-
-    /// Scope-aware `Live(name)`: global owners take precedence, otherwise caller workspace.
-    pub(crate) fn live_tool_for_scope(&self, scope: &Scope, tool_name: &str) -> Option<LiveTool> {
-        if let Some(live) = self.live_tool(tool_name) {
-            if self
-                .deferred
-                .get_for_scope(scope, tool_name)
-                .is_some_and(|decl| decl.version() == live.entry.declaration.version())
-            {
-                return Some(live);
-            }
-            return None;
-        }
-        let cwd = scope_canonical_cwd(scope)?;
-        let found: Option<(MapContext, PublishedTool)> = {
-            let state = lock_sync(&self.state);
-            state.workspace_maps.iter().find_map(|((map_cwd, _), map)| {
-                if map_cwd != &cwd {
-                    return None;
-                }
-                let entry = map.tools.get(tool_name)?;
-                if entry.server_id != map.server_id {
-                    return None;
-                }
-                Some((map_context(map), entry.clone()))
-            })
-        };
-        let (context, entry) = found?;
-        if !self.live_entry_for_scope_unlocked_check(scope, &context, &entry) {
-            return None;
-        }
-        Some(LiveTool { context, entry })
     }
 
     pub(crate) fn live_context_valid(&self, context: &MapContext) -> bool {
@@ -1972,7 +1737,7 @@ impl Discovery {
             };
             found.is_some_and(|current| {
                 current.declaration.version() == entry.declaration.version()
-                    && current.ref_id == entry.ref_id
+                    && current.reference == entry.reference
                     && current.server_id == context.server_id
             })
         };
@@ -1983,119 +1748,8 @@ impl Discovery {
                 .is_some_and(|decl| decl.version() == entry.declaration.version())
     }
 
-    pub(crate) fn live_entry_for_scope(
-        &self,
-        scope: &Scope,
-        context: &MapContext,
-        entry: &PublishedTool,
-    ) -> bool {
-        self.live_entry_for_scope_unlocked_check(scope, context, entry)
-    }
-
-    pub(crate) fn record_evidence(&self, version: VirtualFileVersion, evidence: SelectionEvidence) {
-        lock_sync(&self.state).evidence.record(version, evidence);
-    }
-
-    pub(crate) fn evidence_clone(&self, version: &VirtualFileVersion) -> Option<SelectionEvidence> {
-        lock_sync(&self.state).evidence.get(version).cloned()
-    }
-
-    /// Captures cursor validation, `publication_seq`, global omission counts, index budget
-    /// settings and the caller's VFS-eligible sorted items from ONE coherent snapshot while
-    /// holding the process-wide mutation fence (`MCP-API-04`, `MCP-ACC-06`).
-    pub(crate) fn index_snapshot(
-        &self,
-        scope: &Scope,
-        cursor: Option<&str>,
-        caller_allows: &dyn Fn(&str) -> bool,
-    ) -> CoreResult<IndexSnapshot> {
-        let _fence = self.shared.mutation_fence();
-        let cwd = scope_canonical_cwd(scope);
-        let (page_size, max_chars, publication_seq, counts, candidates, cursor_record) = {
-            let state = lock_sync(&self.state);
-            let page_size = self.shared.index_page_size();
-            let max_chars = self.shared.index_max_chars();
-            let publication_seq = state.publication_seq_vec(cwd.as_deref());
-            let counts = state.global_counts(cwd.as_deref());
-            let mut candidates: Vec<(MapContext, PublishedTool)> = Vec::new();
-            for map in state.maps.values() {
-                let context = map_context(map);
-                for entry in map.tools.values() {
-                    candidates.push((context.clone(), entry.clone()));
-                }
-            }
-            if let Some(cwd) = &cwd {
-                for ((map_cwd, _), map) in &state.workspace_maps {
-                    if map_cwd == cwd {
-                        let context = map_context(map);
-                        for entry in map.tools.values() {
-                            candidates.push((context.clone(), entry.clone()));
-                        }
-                    }
-                }
-            }
-            let cursor_record = match cursor {
-                None => None,
-                Some(token) => Some(
-                    state
-                        .cursors
-                        .get(token)
-                        .cloned()
-                        .ok_or_else(fixed_error)?,
-                ),
-            };
-            (page_size, max_chars, publication_seq, counts, candidates, cursor_record)
-        };
-        let mut items: Vec<PublishedTool> = candidates
-            .into_iter()
-            .filter(|(context, entry)| {
-                caller_allows(&entry.tool_name)
-                    && self.live_entry_for_scope_unlocked_check(scope, context, entry)
-            })
-            .map(|(_, entry)| entry)
-            .collect();
-        items.sort_by(|left, right| {
-            (left.server_id.as_str(), left.tool_name.as_str())
-                .cmp(&(right.server_id.as_str(), right.tool_name.as_str()))
-        });
-        // Binds the caller's ordered eligible `(server, name, ref)` sequence.
-        let mut hasher = Sha256::new();
-        hasher.update((items.len() as u64).to_be_bytes());
-        for entry in &items {
-            for part in [&entry.server_id, &entry.tool_name, &entry.reference] {
-                hasher.update((part.len() as u64).to_be_bytes());
-                hasher.update(part.as_bytes());
-            }
-        }
-        let eligible_order_digest: [u8; 32] = hasher.finalize().into();
-        let offset = match cursor_record {
-            None => 0,
-            Some(record) => {
-                if record.publication_seq != publication_seq
-                    || record.eligible_order_digest != eligible_order_digest
-                {
-                    return Err(fixed_error());
-                }
-                record.next_offset
-            }
-        };
-        Ok(IndexSnapshot {
-            items,
-            offset,
-            counts,
-            publication_seq,
-            eligible_order_digest,
-            page_size,
-            max_chars,
-        })
-    }
-
-    pub(crate) fn insert_cursor(&self, token: String, record: CursorRecord) {
-        lock_sync(&self.state).cursors.insert(token, record);
-    }
-
     /// Test-only publisher that runs real declaration/owner registration and map insertion so
-    /// `Live(name)` and VFS index reads observe genuine publication state without sockets.
+    /// `Live(name)` and `mcp_load` observe genuine publication state without sockets.
     #[cfg(test)]
     pub(crate) fn seed_test_publication(
         &self,
@@ -2133,12 +1787,9 @@ impl Discovery {
             let declaration =
                 DeferredToolDeclaration::new(tool.clone(), definition).expect("test declaration");
             tool.set_bound_version(declaration.version());
-            let (ref_id, reference) = match &existing {
-                Some((_, prev)) => (prev.ref_id.clone(), prev.reference.clone()),
-                _ => {
-                    let id = fresh_hex_id();
-                    (id.clone(), format!("mcp://tools/{id}"))
-                }
+            let reference = match &existing {
+                Some((_, prev)) => prev.reference.clone(),
+                _ => readable_tool_reference(server_id, name),
             };
             declarations.push(declaration.clone());
             tools.insert(
@@ -2151,7 +1802,6 @@ impl Discovery {
                     description: (*description).to_owned(),
                     declaration,
                     reference,
-                    ref_id,
                     tool_digest: [0; 32],
                 },
             );
@@ -2183,7 +1833,6 @@ impl Discovery {
             publication_seq,
             counts,
             tools: BTreeMap::new(),
-            by_ref: BTreeMap::new(),
             workspace: None,
         };
         let global_names: HashSet<String> = tools.keys().cloned().collect();
@@ -2194,109 +1843,6 @@ impl Discovery {
         drop(state);
         self.cutover_project_aliases_for_global(&global_names);
         self.catalog_seq.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Test-only scoped project publisher running the same scoped owner and global preflight
-    /// rules without requiring a socket connection.
-    #[cfg(test)]
-    pub(crate) fn seed_test_workspace_publication(
-        &self,
-        canonical_cwd: &Path,
-        server_id: &str,
-        pin: &WorkspaceToolPin,
-        raw_specs: &[(&str, &str)],
-    ) -> Vec<String> {
-        let _fence = self.shared.mutation_fence();
-        let (config_generation, identity_digest) = self
-            .shared
-            .workspace_server_connect_snapshot(canonical_cwd, server_id)
-            .map(|(generation, _, digest, _)| (generation, digest))
-            .unwrap_or_else(|| (1, "test-workspace-digest".to_owned()));
-        let mut tools = BTreeMap::new();
-        let mut declarations = Vec::new();
-        let mut published_names = Vec::new();
-        for (raw_name, description) in raw_specs {
-            let model_name = format!("ws-{raw_name}");
-            if self.deferred.get(&model_name).is_some() {
-                continue;
-            }
-            let definition = ToolDefinition {
-                name: model_name.clone(),
-                description: (*description).to_owned(),
-                parameters: Vec::new(),
-                raw_json_schema: Some(serde_json::json!({"type":"object","properties":{}})),
-            };
-            let tool = Arc::new(McpTool::new(
-                Arc::clone(&self.shared),
-                self.self_weak(),
-                self.deferred.clone(),
-                Arc::clone(&self.tool_registry),
-                server_id.to_owned(),
-                model_name.clone(),
-                definition.clone(),
-                (*raw_name).to_owned(),
-                Some(pin.clone()),
-            ));
-            let declaration =
-                DeferredToolDeclaration::new(tool.clone(), definition).expect("test declaration");
-            tool.set_bound_version(declaration.version());
-            let ref_id = fresh_hex_id();
-            let reference = format!("mcp://tools/{ref_id}");
-            declarations.push(declaration.clone());
-            published_names.push(model_name.clone());
-            tools.insert(
-                model_name.clone(),
-                PublishedTool {
-                    server_id: server_id.to_owned(),
-                    tool_name: model_name,
-                    raw_tool_name: (*raw_name).to_owned(),
-                    workspace: Some(pin.clone()),
-                    description: (*description).to_owned(),
-                    declaration,
-                    reference,
-                    ref_id,
-                    tool_digest: [0; 32],
-                },
-            );
-        }
-        let key = (canonical_cwd.to_path_buf(), server_id.to_owned());
-        let token = {
-            let mut state = lock_sync(&self.state);
-            match state.workspace_tokens.get(&key).cloned() {
-                Some(token) => token,
-                None => {
-                    let token = self.deferred.create_scoped_owner(canonical_cwd);
-                    state.workspace_tokens.insert(key.clone(), token.clone());
-                    token
-                }
-            }
-        };
-        let next_token = self
-            .deferred
-            .replace_owner(&self.tool_registry, &token, declarations)
-            .expect("test scoped replace_owner");
-        let mut state = lock_sync(&self.state);
-        state.workspace_tokens.insert(key.clone(), next_token);
-        let publication_seq = state.next_publication_seq;
-        state.next_publication_seq = state.next_publication_seq.saturating_add(1);
-        let mut map = ServerMap {
-            server_id: server_id.to_owned(),
-            binding_identity_digest: identity_digest,
-            config_generation,
-            attempt_id: 1,
-            publication_seq,
-            counts: OmissionCounts::default(),
-            tools: BTreeMap::new(),
-            by_ref: BTreeMap::new(),
-            workspace: Some(pin.clone()),
-        };
-        for (_, entry) in tools {
-            map.insert(entry);
-        }
-        state.workspace_maps.insert(key, map);
-        drop(state);
-        self.catalog_seq.fetch_add(1, Ordering::Relaxed);
-        published_names
     }
 }
 
@@ -2586,53 +2132,6 @@ mod tests {
         assert_eq!(counts.collision, 1);
         assert_eq!(counts.filter_budget, 3);
         let _ = reservation;
-    }
-
-    #[test]
-    fn evidence_and_cursor_tables_are_bounded_fifo() {
-        let mut evidence = EvidenceTable::default();
-        for index in 0..(MAX_EVIDENCE + 5) {
-            let version = VirtualFileVersion(format!("v{index}"));
-            evidence.record(
-                version,
-                SelectionEvidence {
-                    server_id: "s".into(),
-                    tool_name: "t".into(),
-                    ref_id: "r".into(),
-                    schema_uri: "mcp://schemas/r".into(),
-                    binding_identity_digest: "d".into(),
-                    config_generation: 1,
-                    declaration_version: index as u64,
-                    reference: "mcp://tools/r".into(),
-                    canonical_request_path: "tools/r".into(),
-                    detail_max_chars: Some(1024),
-                    excerpt_nonempty: true,
-                    workspace: None,
-                },
-            );
-        }
-        assert_eq!(evidence.entries.len(), MAX_EVIDENCE);
-        assert!(evidence.get(&VirtualFileVersion("v0".into())).is_none());
-        assert!(evidence.get(&VirtualFileVersion("v4".into())).is_none());
-        assert!(evidence.get(&VirtualFileVersion("v5".into())).is_some());
-        assert_eq!(evidence.order.len(), MAX_EVIDENCE);
-
-        let mut cursors = CursorTable::default();
-        for index in 0..(MAX_INDEX_CURSORS + 3) {
-            cursors.insert(
-                format!("c{index}"),
-                CursorRecord {
-                    publication_seq: vec![("s".into(), index as u64)],
-                    eligible_order_digest: [0; 32],
-                    next_offset: index,
-                },
-            );
-        }
-        assert_eq!(cursors.entries.len(), MAX_INDEX_CURSORS);
-        assert!(cursors.get("c0").is_none());
-        assert!(cursors.get("c2").is_none());
-        assert!(cursors.get("c3").is_some());
-        assert_eq!(cursors.get("c3").unwrap().next_offset, 3);
     }
 
     #[test]

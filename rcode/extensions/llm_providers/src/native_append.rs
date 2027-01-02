@@ -33,7 +33,9 @@ pub(crate) fn validate_ledger(
     if req.native_tool_appends.is_empty() {
         return Ok(canonical_len);
     }
-    if req.extra.contains_key(NATIVE_COMPACTION_KEY) {
+    if req.extra.contains_key(NATIVE_COMPACTION_KEY)
+        && expected_dialect != NativeContinuationDialect::OpenaiResponses
+    {
         return Err(external(format!(
             "{provider_id} cannot combine native tool appends with native compaction"
         )));
@@ -469,6 +471,23 @@ mod tests {
             endpoint,
         )
         .is_err());
+        let openai_cap = NativeToolAppendCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            endpoint: endpoint.to_string(),
+            supports_replace: false,
+            supports_remove: false,
+        };
+        let mut openai_compacted = req.clone();
+        openai_compacted.native_tool_appends = vec![entry(3, &["post_compact_tool"], &[])];
+        openai_compacted.extra.insert(NATIVE_COMPACTION_KEY.to_string(), json!({}));
+        assert!(validate_ledger(
+            "p",
+            &openai_compacted,
+            Some(&openai_cap),
+            NativeContinuationDialect::OpenaiResponses,
+            endpoint,
+        )
+        .is_ok());
         // Plain HTTP on non-default port is accepted without scheme/port allowlists.
         assert!(endpoint.starts_with("http://"));
     }

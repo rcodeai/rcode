@@ -8,7 +8,7 @@ use rcode_core::{ConfigDocument, CoreError, Extension, QuiescePhase, Scope};
 use rcode_mcp::McpExtension;
 use rcode_protocol::{
     CommandContext, CommandKind, CommandOutput, CommandRegistry, OperationContext,
-    OperationIdIssuer, VirtualFileRegistry,
+    OperationIdIssuer, ToolRegistry,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,13 +35,13 @@ async fn lifecycle_quiesce_drain_and_shutdown() {
         tokio::task::yield_now().await;
     }
 
-    // StopIngress fences new /mcp enable writes and unpublishes; VFS stays registered.
+    // StopIngress fences new /mcp enable writes and unpublishes; `mcp_load` stays registered.
     extension.quiesce(&scope, QuiescePhase::StopIngress).await.unwrap();
     let refused = run_command(&scope, "/mcp enable srv").await.expect("receipt");
     assert!(refused.is_error);
     assert!(refused.content.contains("not confirmed"));
-    let vfs = scope.require_service::<VirtualFileRegistry>().unwrap();
-    assert!(vfs.prefixes().iter().any(|prefix| prefix.as_str() == "mcp"));
+    let tools = scope.require_service::<ToolRegistry>().unwrap();
+    assert!(tools.get(rcode_mcp::load_tool::MCP_LOAD_TOOL_NAME).is_some());
 
     // DrainProducers returns promptly with no live servers and completes the run loop.
     extension.quiesce(&scope, QuiescePhase::DrainProducers).await.unwrap();
@@ -56,10 +56,10 @@ async fn lifecycle_quiesce_drain_and_shutdown() {
     let sealed = run_command(&scope, "/mcp disable srv").await;
     assert!(matches!(sealed, Err(CoreError::Cancelled)));
 
-    // Shutdown unregisters the "mcp" VFS provider and is idempotent.
+    // Shutdown unregisters `mcp_load` and is idempotent.
     extension.shutdown(&scope).await.unwrap();
-    let vfs = scope.require_service::<VirtualFileRegistry>().unwrap();
-    assert!(!vfs.prefixes().iter().any(|prefix| prefix.as_str() == "mcp"));
+    let tools = scope.require_service::<ToolRegistry>().unwrap();
+    assert!(tools.get(rcode_mcp::load_tool::MCP_LOAD_TOOL_NAME).is_none());
     extension.shutdown(&scope).await.unwrap();
 }
 

@@ -690,6 +690,11 @@ fn apply_native_compaction(
     let boundary = compaction_boundary(provider_id, req, &native)?;
     let mut prefix = req.clone();
     prefix.messages.truncate(boundary);
+    // Entries strictly before the compaction boundary belong to the compacted prefix;
+    // entries at or after `boundary` remain intact after the compaction output items.
+    prefix
+        .native_tool_appends
+        .retain(|entry| entry.before_message < boundary);
     // Retain the layer while constructing the prefix so covered native entries are skipped.
     let prefix_input = build_input(provider_id, dialect, &prefix, Some(capability))?;
     let input = body.get_mut("input").and_then(Value::as_array_mut)
@@ -5100,6 +5105,73 @@ mod native_tool_append_tests {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             other => panic!("expected zero HTTP connections, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn responses_native_tool_appends_compatible_with_valid_native_compaction() {
+        let opted = provider("http://127.0.0.1:18080/v1", ResponsesDialect::Openai, true);
+        let credential = opted.wire.resolve_dispatch().expect("dispatch credential");
+        let capability = opted.binding.capability(&opted.wire, &credential);
+
+        let mut req = fixture_request();
+        req.messages = vec![
+            DialogMessage::user("first", 1),
+            DialogMessage::assistant("reply", Vec::new(), 2),
+            DialogMessage::user("second", 3),
+        ];
+        req.native_tool_appends.clear();
+        // Compaction covers the first 2 canonical messages.
+        let source_prefix = native_prefix_hash("openai", &req, 2).expect("prefix hash");
+        let native = NativeCompaction {
+            version: 1,
+            provider: "openai".to_string(),
+            model: req.model.clone(),
+            dialect: capability.dialect,
+            scope: capability.scope.clone(),
+            source_prefix,
+            payload: json!([
+                {"type": "compaction", "encrypted_content": "enc_compacted_blob"}
+            ]),
+        };
+        req.extra.insert(
+            NATIVE_COMPACTION_KEY.to_string(),
+            serde_json::to_value(&native).unwrap(),
+        );
+        // Append a new tool at the post-compaction tail (before_message = 3 > boundary 2).
+        req.native_tool_appends = vec![append(3, &["mcp_after_compact"], &[])];
+        assert!(opted.preflight_native_tool_appends(&req));
+
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        scope
+            .register_service(Arc::new(rcode_protocol::NativeCompactionBinding(native)))
+            .unwrap();
+        let append_cap = opted.native_tool_append_capability(&req.model);
+        let (mut body, _) = request_body(
+            "openai",
+            ResponsesDialect::Openai,
+            &req,
+            false,
+            Some(&capability),
+            append_cap.as_ref(),
+            opted.wire.endpoint_str(),
+        )
+        .expect("build body with compaction + append");
+        apply_native_compaction(
+            &scope,
+            "openai",
+            ResponsesDialect::Openai,
+            &req,
+            &capability,
+            &credential,
+            &mut body,
+        )
+        .expect("apply compaction preserving post-compaction additional_tools");
+        let input = body["input"].as_array().expect("input array");
+        assert_eq!(input[0]["type"], "compaction");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"], "second");
+        assert_eq!(input[2]["type"], "additional_tools");
+        assert_eq!(input[2]["tools"][0]["name"], "mcp_after_compact");
     }
 }
 

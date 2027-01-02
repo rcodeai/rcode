@@ -10,23 +10,24 @@ pub mod config;
 pub mod discovery;
 pub mod error;
 pub(crate) mod lifecycle;
+pub mod load_tool;
 pub mod prompt;
 pub mod server;
 pub mod state;
 pub mod tool;
 pub mod transport;
-pub mod vfs;
 
 use crate::config::{clone_context, parse_mcp_config};
 use crate::discovery::Discovery;
+use crate::load_tool::McpLoadTool;
 use crate::server::McpSupervisor;
 use crate::state::{McpPresentationPolicy, McpShared};
 use rcode_core::{
     ConfigResolutionContext, CoreError, CoreResult, Extension, QuiescePhase, Scope,
 };
 use rcode_protocol::{
-    keys, CommandRegistry, DeferredToolPresentationPolicy, DeferredToolSelectionAuthority,
-    DeferredToolSet, ToolRegistry, VirtualFileRegistration, VirtualFileRegistry, VirtualFileProvider,
+    keys, CommandRegistry, DeferredToolPresentationPolicy, DeferredToolSet, ToolRegistration,
+    ToolRegistry,
 };
 use rcode_system_prompt_contract::SystemPromptRegistry;
 use rcode_vault_contract::Vault;
@@ -46,8 +47,8 @@ struct ExtensionShared {
     supervisor: Arc<McpSupervisor>,
     context: Arc<ConfigResolutionContext>,
     data_root: Option<Arc<rcode_protocol::DataRoot>>,
-    virtual_registry: Arc<VirtualFileRegistry>,
-    vfs_registration: Mutex<Option<VirtualFileRegistration>>,
+    tool_registry: Arc<ToolRegistry>,
+    load_tool_registration: Mutex<Option<ToolRegistration>>,
     workspaces: Arc<lifecycle::WorkspaceRuntime>,
 }
 
@@ -143,7 +144,7 @@ impl Extension for McpExtension {
         let discovery = Discovery::new(
             Arc::clone(&shared),
             deferred,
-            tool_registry,
+            Arc::clone(&tool_registry),
             scope.clone(),
         );
         let supervisor = McpSupervisor::new(Arc::clone(&shared), Arc::clone(&discovery));
@@ -151,12 +152,11 @@ impl Extension for McpExtension {
         let policy: Arc<dyn DeferredToolPresentationPolicy> =
             Arc::new(McpPresentationPolicy::new(Arc::clone(&shared), Arc::clone(&discovery)));
         scope.register_service::<dyn DeferredToolPresentationPolicy>(policy)?;
-        scope.register_service::<dyn DeferredToolSelectionAuthority>(discovery.selection_authority())?;
 
-        let virtual_registry: Arc<VirtualFileRegistry> =
-            scope.get_or_init_service(|| Arc::new(VirtualFileRegistry::new()));
-        let vfs_provider: Arc<dyn VirtualFileProvider> = discovery.virtual_file_provider();
-        let vfs_registration = virtual_registry.register("mcp", vfs_provider)?;
+        let load_tool_registration = tool_registry.register_dynamic(Arc::new(McpLoadTool::new(
+            Arc::clone(&discovery),
+            Arc::clone(&shared),
+        )))?;
 
         let prompt_registry =
             scope.get_or_init_service(|| Arc::new(SystemPromptRegistry::default()));
@@ -189,8 +189,8 @@ impl Extension for McpExtension {
             supervisor,
             context,
             data_root,
-            virtual_registry,
-            vfs_registration: Mutex::new(Some(vfs_registration)),
+            tool_registry,
+            load_tool_registration: Mutex::new(Some(load_tool_registration)),
             workspaces: Arc::new(lifecycle::WorkspaceRuntime::new()),
         }));
         Ok(())
@@ -256,8 +256,8 @@ impl Extension for McpExtension {
             inner.workspaces.release_all(&inner.shared);
             inner.shared.release_all_workspace_servers();
             inner.supervisor.shutdown().await;
-            if let Some(registration) = lock(&inner.vfs_registration).take() {
-                let _ = inner.virtual_registry.unregister(&registration);
+            if let Some(registration) = lock(&inner.load_tool_registration).take() {
+                let _ = inner.tool_registry.unregister(&registration);
             }
             inner.shared.seal_observers();
         }

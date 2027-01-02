@@ -324,7 +324,12 @@ fn parse_tool_mode(raw: &Value, field: &'static str) -> Result<DeferredToolMode,
         Some("auto") => Ok(DeferredToolMode::Auto),
         Some("dynamic") => Ok(DeferredToolMode::Dynamic),
         Some("native") => Ok(DeferredToolMode::Native),
-        _ => Err(diagnostic(field, "invalid_tool_mode", "use auto, dynamic, or native")),
+        Some("native_if_support") => Ok(DeferredToolMode::NativeIfSupport),
+        _ => Err(diagnostic(
+            field,
+            "invalid_tool_mode",
+            "use auto, dynamic, native, or native_if_support",
+        )),
     }
 }
 
@@ -927,7 +932,8 @@ static TIMEOUT_SYNTAX: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
     rule: Some("RPC and cancel deadline in milliseconds or duration strings such as 2s, at least 50 ms"),
 });
 
-static TOOL_MODE_SYNTAX: InputSyntax = InputSyntax::Enum(&["auto", "dynamic", "native"]);
+static TOOL_MODE_SYNTAX: InputSyntax =
+    InputSyntax::Enum(&["auto", "dynamic", "native", "native_if_support"]);
 static PROTOCOL_VERSION_SYNTAX: InputSyntax = InputSyntax::Enum(&["2025-11-25", "2026-07-28"]);
 static INSTRUCTIONS_SYNTAX: InputSyntax = InputSyntax::Enum(&["disabled", "server", "custom"]);
 
@@ -1008,9 +1014,9 @@ const MAX_DETAIL_CHARS_GUIDE: &str = r#"`mcp.max_detail_chars` is the clip budge
 
 const INDEX_PAGE_SIZE_GUIDE: &str = r#"`mcp.index_page_size` is the maximum number of source `(server, name)` items per `mcp://index` page before character-budget packing. It defaults to `64` and must be an integer from 1 to 256. Page cursors are random hex tokens backed by a bounded in-memory FIFO table; unknown or stale cursors fail with a fixed value-free error asking to re-read `mcp://index`. It applies live at the next index read."#;
 
-const TOOL_MODE_GUIDE: &str = r#"`mcp.tool_mode` is the global default invocation admission mode for selected deferred MCP tools. Allowed values are `"auto"` (default), `"dynamic"`, and `"native"`, with precedence given to a server entry's optional `mcp.servers.<id>.tool_mode` override: effective mode is `entry.tool_mode` when set, otherwise live `mcp.tool_mode`. Unknown tools report this live global mode.
+const TOOL_MODE_GUIDE: &str = r#"`mcp.tool_mode` is the global default invocation admission mode for loaded MCP tools. Allowed values are `"auto"` (default), `"dynamic"`, `"native"`, and `"native_if_support"`, with precedence given to a server entry's optional `mcp.servers.<id>.tool_mode` override: effective mode is `entry.tool_mode` when set, otherwise live `mcp.tool_mode`. Unknown tools report this live global mode.
 
-In `auto`, a natively projected selected tool is invoked natively and an unprojected but bridge-eligible selected tool is invoked through `dynamic_tool`. In `dynamic`, eligible selected tools use the `dynamic_tool` bridge and native-pending bridge eligibility is still required. In `native`, tools only run when natively projected and wait rather than bridge-falling back. Changing `mcp.tool_mode` applies live at the next presentation or call admission, preserves DataStore enablement, and never changes declaration `version()` or republishes tools."#;
+In `auto`, a natively projected loaded tool is invoked natively and an unprojected but bridge-eligible tool is invoked through `dynamic_tool`. In `dynamic`, loaded tools always use the `dynamic_tool` bridge. In `native`, tools only run when natively projected and wait rather than bridge-falling back. In `native_if_support`, tools avoid `dynamic_tool` (behaving like `native`) only when the active provider supports native dynamic tool injection, and use `dynamic_tool` without mutating top-level tools otherwise. Changing `mcp.tool_mode` applies live at the next presentation or call admission, preserves DataStore enablement, and never changes declaration `version()` or republishes tools."#;
 
 const ALWAYS_SHOW_SCHEMA_GUIDE: &str = r#"`mcp.always_show_schema` is a boolean defaulting to `false`. When `false`, `mcp://tools/<ref>` always returns the mode-neutral compact JSON `{name, truncated:false, schema_ref, hint}`. When `true`, that compact snapshot also inserts the full pinned `schema` field immediately after `name` if the whole serialized JSON fits within `mcp.max_detail_chars`; otherwise `schema` is omitted whole and `truncated` is `true`. JSON is never character-sliced. This flag never makes pending or unselected tools callable, never changes selection or admission rules, and preserves DataStore enablement on change. It applies live at the next read."#;
 
@@ -1018,7 +1024,7 @@ const SERVERS_GUIDE: &str = r#"`mcp.servers` maps `McpServerId` keys (`^[a-z0-9]
 
 - `transport` (required): `"stdio"` (direct child process execution) or `"streamable_http"`. Unknown keys and cross-transport keys are rejected (`command`, `args`, `cwd`, `env` only on stdio; `url`, `headers`, `auth` only on HTTP).
 - `tool_policy` (optional, default `"allow"`): `"allow"` skips the approval broker, `"ask"` asks via `ApprovalBroker` (absent broker denies), `"deny"` denies calls and keeps tools out of `Live`. Keeps enablement and digest unchanged.
-- `tool_mode` (optional, `"auto"` / `"dynamic"` / `"native"`): per-server override of `mcp.tool_mode`. When omitted (`None`), the server inherits the live global `mcp.tool_mode`; effective mode = `entry.tool_mode` else global. Precedence and mode semantics: `dynamic` never uses native route, `native` never falls back to `dynamic_tool` bridge and waits for native projection, `auto` uses native when projected on the candidate and bridge-eligible `dynamic_tool` otherwise. Keeps enablement and digest unchanged.
+- `tool_mode` (optional, `"auto"` / `"dynamic"` / `"native"` / `"native_if_support"`): per-server override of `mcp.tool_mode`. When omitted (`None`), the server inherits the live global `mcp.tool_mode`; effective mode = `entry.tool_mode` else global. Precedence and mode semantics: `dynamic` never uses native route, `native` never falls back to `dynamic_tool` bridge and waits for native projection, `native_if_support` avoids `dynamic_tool` only when the active provider supports native dynamic tool injection and uses `dynamic_tool` otherwise, `auto` uses native when projected on the candidate and bridge-eligible `dynamic_tool` otherwise. Keeps enablement and digest unchanged.
 - `timeout_ms` (optional, default `120000`): DurationResolver integer milliseconds or unit string (`ms`, `s`, `m`, `h`, `d`), minimum `50` ms. Bounds each RPC and cancellation deadline (excluding human approval wait). Keeps enablement and digest unchanged.
 - `protocol_version` (optional, default `"2026-07-28"`): `"2025-11-25"` (initialize handshake, session header, GET SSE/DELETE, server `-32601`/`ping`) or `"2026-07-28"` (no initialize, no session id, HTTP POST-only with `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` headers and `_meta` protocolVersion on HTTP and stdio). Changing `protocol_version` keeps DataStore enablement and reconnects.
 - `instructions` (optional, default `"disabled"`): `"disabled"` omits instruction text from VFS detail/full-schema objects, `"server"` uses that live connection's nonblank handshake `instructions` text when available (absent/malformed handshake text yields none), and `"custom"` uses `custom_instructions`. Values other than these strings (including booleans) are rejected.
@@ -1231,6 +1237,7 @@ fn tool_mode_str(mode: DeferredToolMode) -> &'static str {
         DeferredToolMode::Auto => "auto",
         DeferredToolMode::Dynamic => "dynamic",
         DeferredToolMode::Native => "native",
+        DeferredToolMode::NativeIfSupport => "native_if_support",
     }
 }
 

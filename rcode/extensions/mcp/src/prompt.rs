@@ -6,7 +6,7 @@ use rcode_system_prompt_contract::{
 };
 
 /// Fixed `<=600`-scalar mode-neutral usage hint; zero server/tool/schema/URL strings.
-pub(crate) const MCP_USAGE_HINT: &str = "To use MCP tools, read mcp://index to find an available tool, then read its mcp://tools/<ref> entry to select that one tool. Follow Runtime's current dispatch-time guidance: invoke a native tool name only when Runtime supplies it natively, use dynamic_tool only when Runtime gives explicit bridge instructions, and never invoke waiting-only or otherwise unready selections. To inspect a full input schema without selecting the tool, read its mcp://schemas/<ref> URI.";
+pub(crate) const MCP_USAGE_HINT: &str = "To use MCP tools, call mcp_load (without arguments or with action=\"list\" to inspect available servers and tools, then with servers and/or tools to load them into this session). Follow Runtime's current dispatch-time guidance: invoke a native tool name when Runtime supplies it natively, use dynamic_tool when given bridge instructions, and never invoke unready selections.";
 
 pub(crate) struct McpUsagePrompt;
 
@@ -53,9 +53,7 @@ mod tests {
         for forbidden in ["http://", "https://", "\"schema\":", "bearer"] {
             assert!(!MCP_USAGE_HINT.contains(forbidden));
         }
-        assert!(MCP_USAGE_HINT.contains("mcp://index"));
-        assert!(MCP_USAGE_HINT.contains("mcp://tools/<ref>"));
-        assert!(MCP_USAGE_HINT.contains("mcp://schemas/<ref>"));
+        assert!(MCP_USAGE_HINT.contains("mcp_load"));
         assert!(MCP_USAGE_HINT.contains("dynamic_tool"));
     }
 }

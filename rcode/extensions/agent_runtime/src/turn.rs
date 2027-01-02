@@ -999,6 +999,7 @@ fn build_projected_native_set(
     cold_placed: &[rcode_protocol::NativeToolSelection],
     ledger: &[rcode_protocol::NativeToolAppend],
     ledger_provenance: &[Vec<(String, u64)>],
+    native_append_supported: bool,
 ) -> CoreResult<rcode_protocol::ProjectedNativeToolSet> {
     let active = fold_ledger_active_provenance(ledger, ledger_provenance);
     let mut projected = std::collections::BTreeMap::new();
@@ -1006,7 +1007,8 @@ fn build_projected_native_set(
         let mode = policy
             .map_or(rcode_protocol::DeferredToolMode::Auto, |policy| {
                 policy.tool_mode_for_scope(scope, selection.name())
-            });
+            })
+            .effective(native_append_supported);
         if mode == rcode_protocol::DeferredToolMode::Dynamic {
             continue;
         }
@@ -1023,7 +1025,10 @@ fn build_projected_native_set(
             projected.insert(selection.name().to_string(), selection.clone());
         }
     }
-    rcode_protocol::ProjectedNativeToolSet::new(projected.into_values().collect())
+    rcode_protocol::ProjectedNativeToolSet::with_native_append_supported(
+        projected.into_values().collect(),
+        native_append_supported,
+    )
 }
 
 /// Unified nonempty-ledger capability/dialect guard plus adapter preflight on the exact final
@@ -5594,12 +5599,18 @@ impl RuntimeCore {
             // P/ledger plan after hooks, physical route resolution and history hash verification.
             let policy = dispatch_scope
                 .service::<dyn rcode_protocol::DeferredToolPresentationPolicy>();
+            let append_cap = provider.native_tool_append_capability(&attempt_request.model);
+            let matching_cap = append_cap
+                .as_ref()
+                .filter(|cap| Some(cap.dialect) == final_target.dialect);
+            let native_append_supported = matching_cap.is_some();
             let mode_of = |name: &str| {
                 policy
                     .as_deref()
                     .map_or(rcode_protocol::DeferredToolMode::Auto, |policy| {
                         policy.tool_mode_for_scope(dispatch_scope, name)
                     })
+                    .effective(native_append_supported)
             };
             let overlay_now = ToolOverlay::merge_inherited(dispatch_scope)
                 .map_err(LlmFailure::PreDispatch)?;
@@ -5610,14 +5621,6 @@ impl RuntimeCore {
                 &overlay_now,
             )
             .map_err(LlmFailure::PreDispatch)?;
-
-            let append_cap = provider.native_tool_append_capability(&attempt_request.model);
-            let matching_cap = append_cap.as_ref().filter(|cap| {
-                Some(cap.dialect) == final_target.dialect
-                    && !attempt_request
-                        .extra
-                        .contains_key(rcode_protocol::NATIVE_COMPACTION_KEY)
-            });
             let active_prior =
                 fold_ledger_active_provenance(&prior_ledger, &prior_ledger_provenance);
             let mut prior_added_names = HashSet::new();
@@ -5908,6 +5911,7 @@ impl RuntimeCore {
                 &cold_placed,
                 &candidate_ledger,
                 &candidate_provenance,
+                native_append_supported,
             )
             .map_err(LlmFailure::PreDispatch)?;
             let (mut provider_request, _tail) = build_outgoing(
@@ -5935,6 +5939,7 @@ impl RuntimeCore {
                     &cold_placed,
                     &candidate_ledger,
                     &candidate_provenance,
+                    native_append_supported,
                 )
                 .map_err(LlmFailure::PreDispatch)?;
                 provider_request = build_outgoing(
@@ -7369,6 +7374,7 @@ mod tests {
             &[],
             &prior_ledger,
             &prior_provenance,
+            true,
         )
         .expect("projected set");
         assert!(projected.get("x").is_none());
@@ -7382,6 +7388,7 @@ mod tests {
             &[],
             &with_supported,
             &with_supported_provenance,
+            true,
         )
         .expect("projected set");
         assert!(projected_supported.get("x").is_some());
@@ -7665,6 +7672,7 @@ mod tests {
             &[],
             &candidate_ledger,
             &candidate_provenance,
+            true,
         )
         .unwrap();
         let native_tail = build_tail_messages(
@@ -7726,6 +7734,7 @@ mod tests {
             &[],
             &candidate_ledger,
             &candidate_provenance,
+            true,
         )
         .unwrap();
         let ghost = vec!["ghost".to_string()];
@@ -7770,6 +7779,7 @@ mod tests {
             &[],
             &retained_ledger,
             &retained_provenance,
+            true,
         )
         .unwrap();
         let replan_tail = build_tail_messages(
@@ -7967,6 +7977,7 @@ mod tests {
             std::slice::from_ref(&selection),
             &[],
             &[],
+            false,
         )
         .unwrap();
         assert!(dynamic_p.get("ws-tool").is_none());
@@ -7978,8 +7989,53 @@ mod tests {
             std::slice::from_ref(&selection),
             &[],
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(auto_p.get("ws-tool").map(|entry| entry.version()), Some(selection.version()));
+
+        struct NativeIfSupportPolicy;
+        impl rcode_protocol::DeferredToolPresentationPolicy for NativeIfSupportPolicy {
+            fn tool_mode(&self, _name: &str) -> rcode_protocol::DeferredToolMode {
+                rcode_protocol::DeferredToolMode::NativeIfSupport
+            }
+            fn always_show_schema(&self) -> bool {
+                false
+            }
+        }
+        let nis_policy = NativeIfSupportPolicy;
+        let unsupported_p = build_projected_native_set(
+            std::slice::from_ref(&selection),
+            Some(&nis_policy),
+            &scope_auto,
+            &epoch,
+            std::slice::from_ref(&selection),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(!unsupported_p.native_append_supported());
+        assert!(
+            unsupported_p.get("ws-tool").is_none(),
+            "native_if_support acts like dynamic when native append is unsupported"
+        );
+        let supported_p = build_projected_native_set(
+            std::slice::from_ref(&selection),
+            Some(&nis_policy),
+            &scope_auto,
+            &epoch,
+            std::slice::from_ref(&selection),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(supported_p.native_append_supported());
+        assert_eq!(
+            supported_p.get("ws-tool").map(|entry| entry.version()),
+            Some(selection.version()),
+            "native_if_support projects natively when native append is supported"
+        );
     }
 }

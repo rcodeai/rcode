@@ -769,7 +769,8 @@ fn append_deferred_cards(
             .as_deref()
             .map_or(DeferredToolMode::Auto, |policy| {
                 policy.tool_mode_for_scope(scope, name)
-            });
+            })
+            .effective(input.projected_native.native_append_supported());
         let in_candidate_native = mode != DeferredToolMode::Dynamic
             && input
                 .projected_native

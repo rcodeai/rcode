@@ -352,6 +352,26 @@ pub enum DeferredToolMode {
     Auto,
     Dynamic,
     Native,
+    NativeIfSupport,
+}
+
+impl DeferredToolMode {
+    /// Resolves `NativeIfSupport` against whether the active candidate supports native dynamic
+    /// tool injection (`Auto`, `Dynamic`, and `Native` keep their exact original behavior).
+    ///
+    /// Spec: PROTO-API-04
+    pub const fn effective(self, native_append_supported: bool) -> Self {
+        match self {
+            Self::NativeIfSupport => {
+                if native_append_supported {
+                    Self::Native
+                } else {
+                    Self::Dynamic
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// One pinned native tool selection record (private fields; no public constructor).
@@ -552,10 +572,18 @@ impl NativeToolSelectionSnapshot {
 #[derive(Debug, Clone)]
 pub struct ProjectedNativeToolSet {
     entries: BTreeMap<String, NativeToolSelection>,
+    native_append_supported: bool,
 }
 
 impl ProjectedNativeToolSet {
     pub fn new(projected: Vec<NativeToolSelection>) -> CoreResult<Self> {
+        Self::with_native_append_supported(projected, false)
+    }
+
+    pub fn with_native_append_supported(
+        projected: Vec<NativeToolSelection>,
+        native_append_supported: bool,
+    ) -> CoreResult<Self> {
         let mut entries = BTreeMap::new();
         for selection in projected {
             if !crate::tools::valid_epoch_definition(&selection.definition) {
@@ -565,7 +593,14 @@ impl ProjectedNativeToolSet {
                 return Err(external_error("duplicate projected native tool name"));
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            native_append_supported,
+        })
+    }
+
+    pub fn native_append_supported(&self) -> bool {
+        self.native_append_supported
     }
 
     pub fn get(&self, name: &str) -> Option<&NativeToolSelection> { self.entries.get(name) }
@@ -836,6 +871,20 @@ mod tests {
         assert!(ProjectedNativeToolSet::new(vec![entry.clone(), entry]).is_err());
         assert_eq!(serde_json::to_string(&DeferredToolMode::Dynamic).unwrap(), "\"dynamic\"");
         assert_eq!(serde_json::from_str::<DeferredToolMode>("\"native\"").unwrap(), DeferredToolMode::Native);
+        assert_eq!(
+            serde_json::to_string(&DeferredToolMode::NativeIfSupport).unwrap(),
+            "\"native_if_support\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DeferredToolMode>("\"native_if_support\"").unwrap(),
+            DeferredToolMode::NativeIfSupport
+        );
+        assert_eq!(DeferredToolMode::NativeIfSupport.effective(true), DeferredToolMode::Native);
+        assert_eq!(DeferredToolMode::NativeIfSupport.effective(false), DeferredToolMode::Dynamic);
+        assert_eq!(DeferredToolMode::Auto.effective(true), DeferredToolMode::Auto);
+        assert_eq!(DeferredToolMode::Auto.effective(false), DeferredToolMode::Auto);
+        assert_eq!(DeferredToolMode::Dynamic.effective(true), DeferredToolMode::Dynamic);
+        assert_eq!(DeferredToolMode::Native.effective(false), DeferredToolMode::Native);
         assert_eq!(DeferredToolMode::default(), DeferredToolMode::Auto);
         assert_eq!(crate::keys::TOOL_DEFERRED.name(), "tool.deferred");
         assert_eq!(crate::keys::NATIVE_TOOL_SELECTIONS.name(), "tool.native_selections");

@@ -22,7 +22,7 @@ use rcode_mcp::{create_extension, McpExtension};
 use rcode_protocol::keys;
 use rcode_protocol::{
     CommandKind, CommandRegistry, DeferredToolMode, DeferredToolPresentationPolicy,
-    DeferredToolSelectionAuthority, DeferredToolSet, ToolRegistry, VirtualFileRegistry,
+    DeferredToolSet, ToolRegistry,
 };
 use rcode_workspace_trust_contract::{
     WorkspaceTrustFuture, WorkspaceTrustGate, WorkspaceTrustSnapshot,
@@ -91,17 +91,15 @@ async fn factory_metadata_and_init_registrations() {
     // Missing-only root DeferredToolSet installed at keys::TOOL_DEFERRED.
     assert!(scope.get_local(&keys::TOOL_DEFERRED).unwrap().is_some());
 
-    // Presentation policy + selection authority services registered.
+    // Presentation policy service + explicit `mcp_load` tool registered (no `mcp://` VFS).
     let policy = scope
         .service::<dyn DeferredToolPresentationPolicy>()
         .expect("presentation policy service");
     assert!(!policy.always_show_schema());
     assert_eq!(policy.tool_mode("unknown"), DeferredToolMode::Auto);
-    assert!(scope.service::<dyn DeferredToolSelectionAuthority>().is_some());
 
-    // Virtual provider registered under prefix "mcp".
-    let vfs = scope.require_service::<VirtualFileRegistry>().unwrap();
-    assert!(vfs.prefixes().iter().any(|prefix| prefix.as_str() == "mcp"));
+    let tools = scope.require_service::<ToolRegistry>().unwrap();
+    assert!(tools.get(rcode_mcp::load_tool::MCP_LOAD_TOOL_NAME).is_some());
 
     // /mcp command registered as an action.
     let commands = scope.require_service::<CommandRegistry>().unwrap();
@@ -201,12 +199,22 @@ async fn observer_applies_valid_reloads_and_ignores_invalid_snapshots() {
     assert!(policy.always_show_schema());
     assert_eq!(policy.tool_mode("unknown"), DeferredToolMode::Dynamic);
 
+    let outcome = authority
+        .propose_reload(
+            &scope,
+            document(json!({"mcp": {"tool_mode": "native_if_support", "always_show_schema": true}})),
+        )
+        .await
+        .expect("native_if_support reload applied");
+    assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+    assert_eq!(policy.tool_mode("unknown"), DeferredToolMode::NativeIfSupport);
+
     let rejected = authority
         .propose_reload(&scope, document(json!({"mcp": {"enabled": true}})))
         .await;
     assert!(matches!(rejected, Err(CoreError::ConfigReloadRejected { .. })));
     assert!(policy.always_show_schema());
-    assert_eq!(policy.tool_mode("unknown"), DeferredToolMode::Dynamic);
+    assert_eq!(policy.tool_mode("unknown"), DeferredToolMode::NativeIfSupport);
 
     authority
         .propose_reload(&scope, ConfigDocument::new())
