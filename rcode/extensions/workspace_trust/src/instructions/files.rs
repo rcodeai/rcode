@@ -491,43 +491,111 @@ enum ReadOutcome {
     Unreadable,
 }
 
+fn root_identity_mismatch() -> std::io::Error {
+    std::io::Error::other("workspace root identity mismatch")
+}
+
+/// Open a capability-bound handle to canonical `root` and verify it still names that exact root.
+fn open_bound_root(root: &Path) -> std::io::Result<cap_std::fs::Dir> {
+    if !root.is_absolute() || std::fs::canonicalize(root)? != root {
+        return Err(root_identity_mismatch());
+    }
+    let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let opened_meta = dir.try_clone()?.into_std_file().metadata()?;
+    let path_meta = std::fs::metadata(root)?;
+    if !opened_meta.is_dir() || !path_meta.is_dir() {
+        return Err(root_identity_mismatch());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != path_meta.dev() || opened_meta.ino() != path_meta.ino() {
+            return Err(root_identity_mismatch());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if path_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(root_identity_mismatch());
+        }
+    }
+    Ok(dir)
+}
+
+/// Open the checked canonical relative target through the bound root handle and read from that handle.
+fn read_under_bound_dir(
+    dir: &cap_std::fs::Dir,
+    root: &Path,
+    canonical: &Path,
+    byte_limit: usize,
+) -> ReadOutcome {
+    match std::fs::canonicalize(canonical) {
+        Ok(current) if current == canonical && current.starts_with(root) => {}
+        Ok(_) => return ReadOutcome::Outside,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ReadOutcome::Missing,
+        Err(_) => return ReadOutcome::Unreadable,
+    }
+    let Ok(rel) = canonical.strip_prefix(root) else {
+        return ReadOutcome::Outside;
+    };
+    if rel.as_os_str().is_empty()
+        || !rel.components().all(|part| matches!(part, Component::Normal(_)))
+    {
+        return ReadOutcome::Outside;
+    }
+    // Open the canonical relative path relative to the bound root handle, never by absolute path.
+    // In-root symlinks were already resolved to their relative canonical target above; if a path
+    // component is substituted, `Dir::open` still resolves beneath the bound directory handle.
+    let opened = match dir.open(rel) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ReadOutcome::Missing,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return ReadOutcome::Outside;
+        }
+        Err(_) => return ReadOutcome::Unreadable,
+    };
+    let file: std::fs::File = opened.into_std();
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        _ => return ReadOutcome::Unreadable,
+    }
+    let cap = u64::try_from(byte_limit)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    if file.take(cap).read_to_end(&mut buf).is_err() {
+        return ReadOutcome::Unreadable;
+    }
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > u64::try_from(byte_limit).unwrap_or(u64::MAX) {
+        return ReadOutcome::Oversized;
+    }
+    let bytes = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &buf[3..]
+    } else {
+        &buf[..]
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(text) => ReadOutcome::Text(text.to_string()),
+        Err(_) => ReadOutcome::InvalidUtf8,
+    }
+}
+
 async fn read_file(root: &Path, canonical: &Path, byte_limit: usize) -> ReadOutcome {
     let root = root.to_path_buf();
     let canonical = canonical.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        match std::fs::canonicalize(&canonical) {
-            Ok(current) if current == canonical && current.starts_with(&root) => {}
-            Ok(_) => return ReadOutcome::Outside,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ReadOutcome::Missing,
-            Err(_) => return ReadOutcome::Unreadable,
-        }
-        let file = match std::fs::File::open(&canonical) {
-            Ok(file) => file,
+        let dir = match open_bound_root(&root) {
+            Ok(dir) => dir,
             Err(_) => return ReadOutcome::Unreadable,
         };
-        match file.metadata() {
-            Ok(meta) if meta.is_file() => {}
-            _ => return ReadOutcome::Unreadable,
-        }
-        let cap = u64::try_from(byte_limit)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let mut buf = Vec::new();
-        if file.take(cap).read_to_end(&mut buf).is_err() {
-            return ReadOutcome::Unreadable;
-        }
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > u64::try_from(byte_limit).unwrap_or(u64::MAX) {
-            return ReadOutcome::Oversized;
-        }
-        let bytes = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            &buf[3..]
-        } else {
-            &buf[..]
-        };
-        match std::str::from_utf8(bytes) {
-            Ok(text) => ReadOutcome::Text(text.to_string()),
-            Err(_) => ReadOutcome::InvalidUtf8,
-        }
+        read_under_bound_dir(&dir, &root, &canonical, byte_limit)
     })
     .await
     .unwrap_or(ReadOutcome::Unreadable)

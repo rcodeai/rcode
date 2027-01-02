@@ -60,6 +60,8 @@ toml_edit = { version = "=0.22.27", default-features = false }
 # Approved safe platform-specific configuration-file observation/publication APIs.
 rustix = "=1.1.6"
 winapi-util = "=0.1.11"
+# Capability-based directory-handle containment for workspace-trust instruction opens.
+cap-std = "=4.0.3"
 
 # Approved pinned Bash-compatible shell fork used by the managed shell worker.
 rubash = { path = "vendor/rubash" }

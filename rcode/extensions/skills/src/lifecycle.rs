@@ -268,6 +268,7 @@ pub(crate) async fn run_supervised(
     let mut created_rx = bus.subscribe(&protocol_topics::SESSION_CREATED, ScopeFilter::All)?;
     let mut closed_rx = bus.subscribe(&protocol_topics::SESSION_CLOSED, ScopeFilter::All)?;
     let mut meta_rx = bus.subscribe(&protocol_topics::SESSION_METADATA_UPDATED, ScopeFilter::All)?;
+    let mut status_rx = bus.subscribe(&protocol_topics::STATUS_BAR_UPDATED, ScopeFilter::All)?;
     let mut config_watch = scope.config_store().subscribe();
     let _ = config_watch.borrow_and_update();
     let mut sealed = shared.sealed.subscribe();
@@ -385,6 +386,24 @@ pub(crate) async fn run_supervised(
                         true,
                     )
                     .await?;
+                }
+                event = status_rx.recv() => {
+                    let Some(event) = event else { return Ok(()); };
+                    // Cold attach emits no `session.created`; the root live-count
+                    // invalidation prompts re-reading `list_active_sessions`.
+                    if event.payload.session_id.is_none()
+                        && event.payload.key.as_deref() == Some("live_session_count")
+                    {
+                        sync_membership(
+                            &shared,
+                            &scope,
+                            &runtime,
+                            reader.as_ref(),
+                            &wake_tx,
+                            true,
+                        )
+                        .await?;
+                    }
                 }
                 cwd = wake_rx.recv() => {
                     let Some(cwd) = cwd else { return Ok(()); };
@@ -888,6 +907,172 @@ mod tests {
         .await;
         assert!(catalog_ids(&reg, &scope_a).contains(&"g".to_string()));
         assert_eq!(body_text(&reg, &scope_a).await, None);
+
+        root.cancel();
+        assert!(run_handle.await.expect("run task joined").is_ok());
+    }
+
+    struct LiveSessions {
+        live: Mutex<Vec<SessionMeta>>,
+    }
+
+    fn unsupported() -> CoreError {
+        CoreError::External {
+            extension: "test".to_string(),
+            message: "unsupported".to_string(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::SessionController for LiveSessions {
+        async fn create_session(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _title: Option<String>,
+            _tags: Vec<String>,
+            _metadata: BTreeMap<String, String>,
+            _directory: Option<PathBuf>,
+            _role: Option<String>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCreateResult>> {
+            Err(unsupported())
+        }
+
+        async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+            Ok(lock_recover(&self.live).clone())
+        }
+
+        async fn attach_session(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+            Err(unsupported())
+        }
+
+        async fn close_session(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _reason: String,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCloseOutcome>>
+        {
+            Err(unsupported())
+        }
+
+        async fn delete_session_confirmed(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionDeleteOutcome>>
+        {
+            Err(unsupported())
+        }
+
+        async fn update_session_metadata(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _metadata: BTreeMap<String, Option<String>>,
+        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+            Err(unsupported())
+        }
+
+        async fn patch_session_model(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _patch: rcode_protocol::SessionModelPatch,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::StoreModelPatchOutcome>>
+        {
+            Err(unsupported())
+        }
+
+        async fn cancel_turn(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _turn_id: Option<&rcode_protocol::TurnId>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnCancelOutcome>> {
+            Err(unsupported())
+        }
+
+        async fn submit_turn_and_wait(
+            &self,
+            _operation: rcode_protocol::OperationContext,
+            _session_id: &SessionId,
+            _turn_id: rcode_protocol::TurnId,
+            _input: String,
+            _images: Vec<rcode_protocol::ImageInput>,
+            _source_frontend: String,
+            _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnSubmitResult>> {
+            Err(unsupported())
+        }
+    }
+
+    async fn publish_live_count_invalidated(root: &Scope) {
+        root.event_bus()
+            .publish(
+                &protocol_topics::STATUS_BAR_UPDATED,
+                root,
+                "test",
+                None,
+                rcode_protocol::StatusBarUpdatedEvent {
+                    session_id: None,
+                    key: Some("live_session_count".to_string()),
+                },
+            )
+            .await
+            .expect("publish live_session_count invalidation");
+    }
+
+    #[tokio::test]
+    async fn w10_gate_cold_attach_and_membership_invalidation() {
+        let cwd = PathBuf::from("/w10-skills-cold-attach");
+        let reader = Arc::new(StubReader::default());
+        let proj = Arc::new(StubProjection::new(
+            1,
+            Some(sourced_read(&cwd, layer_snapshot("cold body"), 1, false)),
+        ));
+        reader.insert(&cwd, proj.clone());
+
+        let (root, extension) = setup(reader.clone()).await;
+        let sessions = Arc::new(LiveSessions { live: Mutex::new(Vec::new()) });
+        root.register_service::<dyn rcode_protocol::SessionController>(sessions.clone())
+            .expect("register session controller");
+        let run_handle = {
+            let extension = Arc::clone(&extension);
+            let run_scope = root.clone();
+            tokio::spawn(async move { extension.run(run_scope).await })
+        };
+        yield_ticks(4).await;
+
+        let reg = registry(&root);
+        let scope_a = caller_scope(&root, "s1", &cwd);
+        assert!(!catalog_ids(&reg, &scope_a).contains(&"ws-alpha".to_string()));
+        assert_eq!(reader.acquire_count(&cwd), 0);
+
+        // Cold attach: session joins live set without `session.created`; only the
+        // root live-count invalidation is published after Loader has its projection.
+        lock_recover(&sessions.live).push(session_meta("s1", &cwd));
+        publish_live_count_invalidated(&root).await;
+
+        eventually(|| {
+            reader.acquire_count(&cwd) == 1
+                && catalog_ids(&reg, &scope_a).contains(&"ws-alpha".to_string())
+        })
+        .await;
+        assert_eq!(body_text(&reg, &scope_a).await.as_deref(), Some("cold body"));
+
+        // Last live membership leaves without `session.closed`: invalidation releases lease.
+        lock_recover(&sessions.live).clear();
+        publish_live_count_invalidated(&root).await;
+        eventually(|| {
+            proj.releases() == 1
+                && !catalog_ids(&reg, &scope_a).contains(&"ws-alpha".to_string())
+        })
+        .await;
+        assert!(catalog_ids(&reg, &scope_a).contains(&"g".to_string()));
 
         root.cancel();
         assert!(run_handle.await.expect("run task joined").is_ok());
