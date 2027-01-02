@@ -63,7 +63,9 @@ The extension does not require `rcode-config-loader`; without the Loader, `/conf
 
 `/config reload` is the shared explicit reload action and `/reload` is not an alias or command; a daemon's direct `config.reload` RPC remains unchanged.
 
-Chatbot and daemon include `rcode-session-store`, `rcode-data-store`, and `rcode-context-management`; minimal includes none of them. The session store defaults to JSONL under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default root); DataStore uses fixed `shared` and `local` subtrees under that root. Context management adds `/context`, `/compact`, five independent context status keys, `context://`, image normalization, and default usage-threshold/provider-overflow triggers. See [session store](/configuration/session-store), [data store](/configuration/data-store), and [context management](/configuration/context-management).
+Chatbot and daemon include `rcode-session-store` and `rcode-data-store`; minimal includes neither. The session store defaults to JSONL under `<DataRoot>/workspaces/<uuid-v4>/sessions/<id>/`, while DataStore uses fixed `shared` and `local` subtrees plus UUID workspace roots under that root. Legacy `<DataRoot>/local/sessions/` data is never read, migrated, or deleted. See [session store](/configuration/session-store) and [data store](/configuration/data-store).
+
+Both presets also include `rcode-context-management`, which adds `/context`, `/compact`, five independent context status keys, `context://`, image normalization, and default usage-threshold/provider-overflow triggers. Minimal includes none of these features. See [context management](/configuration/context-management).
 
 Chatbot and daemon also include `rcode-provider-command` for registered account handlers; minimal does not (`PCM-EXC-01`). The command does not itself supply a handler. See [provider accounts](/presets/chatbot#provider-accounts).
 

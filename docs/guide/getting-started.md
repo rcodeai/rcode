@@ -131,11 +131,13 @@ Selecting `Reject & Send what to do instead` immediately focuses an independent 
 
 With multiple pending TUI approvals, the upper right shows the active position and count, and `Ctrl+Left` and `Ctrl+Right` cycle between them, including while editing feedback or viewing details; each request keeps its own draft and scroll state. Plain handles approvals sequentially. Only explicit rejection counts as manual denial; interruption or missing responders refuse automatically as unavailable.
 
+Time spent waiting on an approval prompt does not count against the call's hard execution timeout or the shell worker budget; once you answer, the remaining time resumes. With default Auto settings, a long-unanswered prompt can still cause a background handoff, and its acknowledgement explicitly says it timed out awaiting user approval rather than stalled work.
+
 Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/shell). Add `[[tool_runtime.file_policy]]` rules and choose `tool_runtime.edit_mode` (`replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`) and optional `[[tool_runtime.edit_rules]]`; edit selection applies at `NewSession` without a restart. Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `approval.*` for each live session.
 
 ## Default data locations
 
-The chatbot and daemon presets use JSONL session storage by default. Session data is stored under `<DataRoot>/local/sessions/<session_id>/data/` (`~/.rcode/local/sessions/<session_id>/data/` under the default data root `~/.rcode`).
+The chatbot and daemon presets use JSONL session storage by default. Session data is stored under `<DataRoot>/workspaces/<uuid-v4>/sessions/<session_id>/` (`~/.rcode/workspaces/<uuid-v4>/sessions/<session_id>/` under `~/.rcode`), where `<uuid-v4>` is a fresh workspace UUID bound to the canonical directory by `metadata.json`. Legacy `<DataRoot>/local/sessions/` data is never read, migrated, or deleted.
 
 Both presets also include `rcode-data-store`, which provides the root `DataStore` service over that single data root. Its fixed shared and local subtrees are `<DataRoot>/shared` and `<DataRoot>/local`; there are no `data_store.shared_dir` or `data_store.local_dir` settings. `rcode-minimal` composes no storage or data store and has no global checkpoint or startup restore.
 
@@ -149,7 +151,7 @@ See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos
 
 The default data root is `~/.rcode`. Bootstrap selects it with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`. It is not a TOML field, requires a restart to change, and never moves or copies existing data; removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown.
 
-For default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change session-data paths with `session_store.data_dir`, which also requires a restart and never moves existing data. Omitted Vault paths follow the selected data root; explicit `~/` paths resolve from the process home.
+For default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Setting `session_store.data_dir` requires a restart, uses `<data_dir>/sessions/<id>/` outside workspace storage, and never moves existing data. Omitted Vault paths follow the selected data root; explicit `~/` paths resolve from the process home.
 
 See [session store configuration](/configuration/session-store), [data store configuration](/configuration/data-store), and the [lifecycle guide](/guide/lifecycle) for startup and shutdown behavior.
 

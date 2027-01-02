@@ -170,6 +170,8 @@ These commands are handled locally by `rcode-frontend-cli` and are not registere
 | `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
 | `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
+| `/workspace mv <from> <to>` | Relocate default workspace-backed JSONL binding from `<from>` to an existing canonical directory `<to>`, moving only unloaded, unleased workspace data. |
+| `/session mv <session-id> <to>` | Move a stored session by its exact full `SessionId` to the workspace at an existing canonical directory `<to>`, only while unloaded and unleased. |
 | `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. |
 | `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally with expandable entries and child references. |
 | `/attach <path>` | Stage a local image file for the focused live session in Plain or TUI mode. The next prompt sends staged images in order; at most 32 images can be staged per session and each read accepts up to 32 MiB. |
@@ -178,7 +180,7 @@ These commands are handled locally by `rcode-frontend-cli` and are not registere
 | `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 
-`/session` is CLI-local and is not part of daemon shared command APIs; daemon clients use the separate direct session JSON-RPC methods.
+`/session` and `/workspace` are CLI-local and are not part of daemon shared command APIs; daemon clients use the separate session and workspace JSON-RPC methods (`workspace.list`, `workspace.move`, `session.move`).
 
 ### Read-only subagent inspection
 
@@ -422,6 +424,18 @@ A successful local `/session sw` changes the preference to the selected session'
 
 Both scopes show full session IDs in both Plain output and the TUI popup. Listing is passive and does not attach stored sessions. Only session-completion labels may abbreviate IDs; selecting a completion inserts the full session ID, which remains the exact identity to use.
 
+### Moving workspaces and sessions
+
+Use `/workspace mv <from> <to>` or `/session mv <session-id> <to>` to move default workspace-backed JSONL data, or move a session directory manually between `<DataRoot>/workspaces/<uuid>/sessions/` directories while it is unleased and unloaded. Manual offline moves are picked up on the next session load, list, or cold attach under the containing workspace's directory. Only default workspace JSONL supports moves; explicit `session_store.data_dir` and `Memory` do not.
+
+For both commands, quoted paths resolve against the CLI process working directory. Existing sources are canonicalized, a missing `<from>` is lexically normalized from cwd (the stored binding may outlive the folder), and `<to>` must be an existing canonical directory. `/session mv` needs the full exact session ID. Path completion offers no filesystem suggestions and performs no filesystem I/O.
+
+The owner moves only unloaded, unleased stored sessions: live (even idle), leased, or concurrently attaching/closing/deleting sessions cause rejection without mutation. Commands delegate to root `WorkspaceMoves` and touch neither project files nor session lifecycle; focus, transcripts, cached metadata, and preferred directory stay unchanged. Failure feedback is private, and later listings and switches show the projected destination directory.
+
+Whole-workspace moves update only workspace `metadata.json.directory`, keeping UUID, prompt caches, histories, and stored MCP enable records byte-intact, but trust is never copied: grants are rechecked at the destination canonical path. Cross-UUID single-session moves clear only that session's `prompt-cache.json` and use the target workspace's own MCP opt-in records.
+
+If a committed move reports `durability_warning = true`, Plain and TUI show one local warning that the move is committed, post-commit directory sync failed so power loss may lose it, and you must not retry (`do not retry`). Never retry or roll it back manually because of that warning. Same-path no-ops report no warning and emit no move event.
+
 ### Main roles
 
 `/new --role <name>` (or `-r <name>`) selects a configured `main` or `all` role at creation; omission creates an unroled session. Unknown or ineligible roles are rejected before creation. The frozen name and validated role configuration, including prompt, are stored as Ordinary session metadata and are never re-resolved after reloads. Never put secrets in roles. The registered `{role}` status key reports the frozen name.
@@ -460,6 +474,8 @@ In rcode CLI TUI, the client prepends its own label and displays that row as `[y
 /session rm confirm
 /session rm sess-1 confirm
 /session rm "confirm" confirm
+/workspace mv "/old path" "/new path"
+/session mv sess-1 "./target workspace"
 ```
 
 `/session rm` without an argument only warns. `/session rm confirm` targets the focused session; with an explicit ID, the exact ID must precede the final case-sensitive `confirm`. `/session rm "confirm" confirm` therefore targets a session whose ID is `confirm`.
@@ -484,7 +500,9 @@ See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completi
 
 Without Loader, `/config reload` returns fixed unavailable feedback. Status is value-free, and `/config show` is not a raw configuration dump.
 
-`/config show [path] [options]` selects verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only. Optional `--source`, `--apply`, `--pending`, `--origin`, and `--default` filters combine with the path and each other using AND; see [configuration loader filtering](/configuration/config-loader#filtering-config-show) for accepted values, boolean presence semantics, and pending versus restart.
+`/config show [path] [options]` selects verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only. Optional `--source` (now including `project-shared`/`project-local`), `--apply`, `--pending`, `--origin`, `--default`, and `--effective-origin` filters combine with the path and each other using AND; see [configuration loader filtering](/configuration/config-loader#filtering-config-show) for accepted values, source flags, and pending versus restart. `show` and `status` also accept `--scope global|workspace` to select the read `ConfigScope` bound to the focused Session's canonical persisted directory.
+
+`set`, `unset`, and `save` accept `--target project-shared|project-local` (put it before `set`'s raw TOML value) to stage into or persist that workspace's project `Temp` bucket; omitting it keeps Global `Temp` behavior and `--scope` never redirects writes. Project writes require `FieldScope::Workspace` and flat trust grants managed by user-only `/trust` (`/trust`, `/trust list`, `/trust grant <permission> [directory]`, `/trust revoke <permission> [directory]`, ordinary `SharedCommand` only when WTR is composed, never from model text). Project save confirmations repeat the exact `--target` on the same Session; mismatches keep the original preview and generation armed. Fresh session creation trust summaries appear once in the focused transcript (`[workspace] Trust: ... · Manage with /trust`), never from a broadcast. See [workspace `/config` and `/trust`](/configuration/frontend-cli#workspace-config-trust-and-notices).
 
 Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive.
 
@@ -639,7 +657,9 @@ Durable background task reports are not pending injections and are never listed,
 
 ## Storage, context, and images
 
-Chatbot defaults to JSONL session storage under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root), including `session_data.jsonl` for session-scoped small data. `rcode-data-store` provides the root `DataStore` service over the bootstrap-selected root and its fixed `shared` and `local` subtrees; there is no `[data_store]` TOML section. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
+Chatbot defaults to workspace-backed JSONL session storage under `<DataRoot>/workspaces/<uuid-v4>/sessions/<id>/` (`~/.rcode/workspaces/<uuid-v4>/sessions/<id>/` under the default data root), including `session_data.jsonl` for session-scoped small data. Each UUID root binds a canonical path in `metadata.json`; legacy `<DataRoot>/local/sessions/` trees are never read, migrated, or deleted.
+
+`rcode-data-store` provides the root `DataStore` and fixed `shared`/`local` subtrees with no `[data_store]` TOML section, and there is no global checkpoint, snapshot restore, or migration. Session data is deleted with its session and never copied by history forks.
 
 Context management adds `/context`, `/compact`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. It registers five independent context status keys; the removed `{context}` has no alias, and the default status bar does not include them. Compose them in a custom template, for example `{context_used_tokens}/{context_window_tokens}`. Without this extension, text-only operation continues and image requests fail explicitly.
 

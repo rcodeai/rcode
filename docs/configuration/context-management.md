@@ -37,6 +37,18 @@ To disable all automatic compaction, set an empty trigger list. A committed chan
 triggers = []
 ```
 
+### Workspace `FieldScope` and per-use targets
+
+All eight `context_management` leaf fields individually declare `FieldScope::Workspace`; the `context_management` grouping prefix is not a declared field. Every leaf keeps `ApplyTiming::NextUse` (no restart, no change to defaults, whole-candidate validation, count resolution, or `threshold_tokens` precedence). Only project layers holding the matching flat grant (`config.shared` for Shared sources, `config.local` for Local sources) supply these fields; `FieldScope::Workspace` alone never overrides without a grant.
+
+Stage project overrides with `/config set --target project-local context_management.threshold 0.85` (saved via `/config save --target project-local`) or `config://project/local/values/context_management.threshold`. Project `values` reads return that target's `Temp` cutoff and report `shadowed_by_higher` and `effective_origin` in `feedback.data`; use `/config show context_management.threshold --scope workspace` to view the live workspace effective row.
+
+Consumers resolve one consistent effective `ContextConfig` per use/admission boundary rather than reading a turn-pinned snapshot or caching across `NextUse` boundaries: automatic planning/trigger/overflow paths, manual `/compact`, status/usage budget computation (`/context` and `context://usage`), and every history index/source/continuation read admission for `enable_history` (including previously issued references and cursors). Each use reads `SourcedConfigReader.read(ConfigScope::Workspace { canonical_cwd })` synchronously without creating a projection.
+
+Workspace identity comes only from `SessionMeta.directory` in trusted `SESSION_META` matching the execution's session — never VFS path segments, command arguments, Git roots, or agent IDs; agents of one Session share its directory, while sibling/child sessions never borrow another cwd. When `directory` is `None`, the reader is absent, or `read` returns `None`, resolution falls back to global-only configuration (never project values from another snapshot). A published stale-trust rebuild already exposes only global-only fallback values (`is_global_fallback()`), which are consumed normally.
+
+Per-use values never write into session-captured settings or root global policy and never alter an already completed read. Derived-blob configuration bindings fingerprint the exact per-use `ContextConfig`, following normal compatibility/invalidation rules without rewriting canonical history. `summary_target` uses the per-use workspace string, while `@preset` expansion still uses the session's captured `model_presets` map (captured at `NewSession`). `enable_history = false` in one workspace denies history reads on that workspace's next admission only, not the provider or non-history surfaces.
+
 ## Automatic compaction
 
 Compaction differentiates request-only projections from canonical history. The stored conversation is never rewritten, and projections are validated against the current source before every provider dispatch.

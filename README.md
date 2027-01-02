@@ -85,17 +85,27 @@ Chatbot and daemon include `/provider` for independently registered account hand
 
 The `rcode-config-command` extension registers the shared caller-bound `/config` command. In `rcode-chatbot` it is available in Plain and optional TUI mode; daemon clients use `command.list`, `command.complete`, and `command.execute` rather than a separate editor RPC.
 
-`/config` is shorthand for `/config show`; the command also supports `/config show [path] [options]`, `/config status`, `/config set <path> <raw TOML>`, `/config unset <path>`, `/config save [confirm]`, and `/config reload`.
+`/config` is shorthand for `/config show`. Scoped forms are `/config show [path] [options] [--scope global|workspace]`, `/config status [--scope global|workspace]`, `/config set [--target project-shared|project-local] <path> <raw TOML>`, `/config unset <path> [--target ...]`, and `/config save [confirm] [--target ...]`, plus `/config reload`. Put `--target` before the raw TOML value in `set`.
+
+`--scope` selects only the inspection or status `ConfigScope` lookup (`global` by default); it never redirects writes. `--target` routes `set`/`unset`/`save` to the attached Session's project Shared (`.rcode/config.toml`) or Local (`.rcode/config.local.toml`) temporary overlay, while omitting `--target` uses the process-root Global `Temp` overlay and global save. `--scope` does not imply `--target`.
+
+Workspace lookup and project targets resolve exclusively from the attached Session's trusted `session_id` and its canonical persisted working directory. There is no `--workspace` option or directory argument. Without a resolvable Session directory or active workspace projection, workspace operations fail with private unavailable feedback before editor admission, never falling back to global rows.
 
 `/config reload` is the shared reload action (the daemon's direct `config.reload` JSON-RPC method is unchanged); `/reload` is not an alias or registered command.
 
-`/config show` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator. Its options are `--source <value>`, `--apply <value>`, `--pending <true|false>`, `--origin <true|false>`, and `--default <true|false>`.
+`/config show` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator. Its classification options are `--source`, `--apply`, `--pending`, `--origin`, `--default`, and `--effective-origin`.
 
-Each option is optional, non-repeatable, and takes one separate single-token value in any order alongside the optional path. Missing option values, unknown options, duplicate options, and invalid option values are rejected. The path and every specified option combine with AND over one authorized presentation batch before grouping.
+Classification options are optional, non-repeatable, and take one separate single-token value in any order alongside the optional path. Missing values, unknown or duplicate options, and invalid values are rejected. The path and every specified option combine with AND over one authorized presentation batch before grouping.
 
-`--source` accepts `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, or `temporary-overlay`. `--apply` accepts `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or `owner-defined`; `owner-defined` matches every owner-defined timing.
+`--source` accepts the seven global values `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay` plus `project-shared` and `project-local`. `project-shared` matches `project_shared_file`, `project_shared_extension`, or `project_shared_temporary_overlay`; `project-local` matches their three Local counterparts. Row labels render all six exact `project-*` flag names, and `temporary-overlay` matches only process-root Global `Temp`. Removed `session-override` and `agent-override` choices do not exist.
 
-`--source` matches membership in effective source flags, never auxiliary provenance shown only on pending or origin annotations; a multi-source row matches any flag it carries. `--apply restart` filters restart timing; `--pending true` filters a disclosed pending restart value. `pending` is the accepted desired value for an admitted restart difference, not the timing policy.
+`--effective-origin global|workspace|mixed` filters `row.effective_origin` and is distinct from `--origin true|false` (presence of the next-lower `origin` value). `--apply` accepts `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or `owner-defined`; `owner-defined` matches every owner-defined timing.
+
+`--source` matches membership in effective source flags, never auxiliary provenance shown only on pending or origin annotations. `--apply restart` filters restart timing; `--pending true` filters a disclosed pending restart value. `pending` is the accepted desired value for an admitted restart difference, not the timing policy.
+
+Project `Temp` edits take effect live only in that workspace projection. Project writes require verified `FieldScope::Workspace` opt-in and flat region grants: `config.shared` or `config.local` for ordinary fields, standalone `config.shared.skills`/`config.local.skills` for `skills.items`, and standalone `config.shared.mcp`/`config.local.mcp` for `mcp.servers`. Configuration edits can never grant these permissions.
+
+Project saves cover only the selected workspace target bucket and write only its target file, reporting the target scope and `ProjectSaveOutcome` revision (`Saved`) without claiming a global reload. A global `/config save` persists only Global `Temp`. Repeat the exact `--target` and attached session on `/config save confirm`: a wrong or omitted `--target` or changed/absent Session returns private mismatch feedback and leaves the original confirmation token and armed generation intact.
 
 Boolean filters require `true` or `false`: `true` matches known presence, including a displayed false value, and `false` matches known absence. A withheld or otherwise unknown classification matches neither. For example, `--default true` matches `default: false`, while `--default false` matches `default: none`.
 
@@ -141,7 +151,9 @@ Chatbot and daemon include `rcode-data-store`, which provides the root `DataStor
 
 One physical `DataRoot` supports only one rcode host owner at a time. The composition host must acquire exclusive lifetime root ownership before configuration or storage access and hold it until shutdown and all root I/O finish; concurrent multi-process sharing is unsupported. Custom external paths remain allowed, but sharing an external writable target across roots or processes is not protected by another root's lock.
 
-Precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`. Session data lives exclusively in the session store, with JSONL session namespaces appended to `session_data.jsonl`. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).
+Precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`. Session data lives exclusively in the session store: by default under `<DataRoot>/workspaces/<uuid-v4>/sessions/<id>/` in a UUID workspace bound by `metadata.json`, with small data in `session_data.jsonl`. Legacy `<DataRoot>/local/sessions/` trees are never read, migrated, or deleted. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).
+
+Default workspace JSONL moves run only on unloaded, unleased sessions: chatbot users run CLI-local `/workspace mv <from> <to>` or `/session mv <id> <to>`, and daemon clients call `workspace.move` or `session.move`. Relocating a whole workspace preserves prompt caches and MCP enable records under its unchanged UUID but never copies path-bound trust; moving one session across UUIDs clears only its prompt cache. Cross-device moves recover from transient journals before workspace-mode session operations.
 
 ## Presets
 

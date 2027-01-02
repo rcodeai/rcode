@@ -40,11 +40,13 @@ The selected TOML file cannot set its own `config_loader.path`: rcode has to kno
 
 ## How configuration layers combine
 
-From lowest to highest priority, the layers are:
+From lowest to highest priority, the process-root global layers are:
 
-**Built-in defaults < `PresetDefaults` < TOML file < preset overrides < `RCODE__*` environment variables < extension and user-extension overrides < process-root temporary overlay < per-session runtime overrides.**
+**Built-in defaults < `PresetDefaults` < selected global TOML file < preset initial overrides < `RCODE__*` environment variables < global extension/user-extension overrides < process-root Global `Temp` overlay.**
 
-For the same setting, a higher-priority layer wins. Nested tables merge by key, so overriding one nested value does not discard its sibling values. Arrays and scalar values are replaced as a whole. A per-session runtime override applies only to that session and only to settings that support it.
+For the same global setting, a higher-priority layer wins. Nested tables merge by key, so overriding one nested value does not discard its sibling values. Arrays and scalar values are replaced as a whole. Generic per-session or per-agent configuration override layers do not exist, and neither `session-override` nor `agent-override` is a source flag; typed roles, model choices, and `NewSession` captures use immutable session settings instead.
+
+Workspace project files, workspace extension overlays, and project `Temp` buckets never merge into that root `ConfigStore`. Each active canonical Session working directory has its own isolated Loader projection whose highest-to-lowest eligible order is `Global Temp > Local Temp > Local extension > .rcode/config.local.toml > Shared Temp > Shared extension > .rcode/config.toml > global extension > lower global layers`. Project layers are admitted only for `FieldScope::Workspace` subtrees holding current flat trust grants. See [scoped writes and workspace layers](/configuration/config-loader#scoped-writes-project-saves-and-workspace-layers).
 
 Within the combined extension layer, identical leaves coalesce and arrays are atomic. Disagreeing contributions omit only the conflicting field, allowing lower layers to supply that field while nonconflicting siblings remain eligible; the Loader reports conflicts with one `config.extension.conflict` kind.
 
@@ -122,6 +124,14 @@ A custom preset without those preset values must provide both fields itself; thi
 Data storage has no `[data_store]` configuration section: the data root is bootstrap-only, and removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown. See [data store](/configuration/data-store).
 
 `[skills]` is an optional partial section; see [Agent runtime](/configuration/agent-runtime#prompt-contributions-and-skills) for its global `enabled` switch.
+
+## Workspace settings, targets, and trust grants
+
+Three independent concepts govern workspace settings: `FieldScope` (static declaration eligibility: `FieldScope::Global` default or `FieldScope::Workspace` opt-in), `ConfigScope` (`/config show|status --scope global|workspace` read lookup), and `ApplyTiming` (when a consumer samples a value: `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or owner-defined). Declaring `FieldScope::Workspace` never changes `ApplyTiming`, and `ConfigScope::Workspace` inspection never redirects global writes.
+
+Workspace identity is always the exact canonical persisted `SessionMeta.directory` of the bound Session (`ctx.session_id` from trusted command ingress), never a directory argument to `/config`, Git root, parent search, or ambient process cwd. `/config set|unset|save` use `--target project-shared|project-local` to address the corresponding project `Temp` bucket and TOML file; omitting `--target` targets process-root Global `Temp` and global save. Save confirmations must repeat the same `--target` on the same attached Session.
+
+Project configuration values apply only when a field opts into `FieldScope::Workspace` AND its source region holds the flat `/trust` grant: `config.shared`/`config.local` for ordinary fields, standalone `.skills` or `.mcp` children for `skills.items`/`mcp.servers`, and `.execute` only for pre-existing TOML `!command` inside an already-granted region. Only user `/trust` (CLI interactive slash input or daemon `command.execute`) grants or revokes these permissions — never model text, tools, VFS, or settings. Full grant IDs, wildcard expansion, `workspace_trust` timings (`FieldScope::Global`, `Immediate`), instruction reference syntax, `ws-` skills/MCP identity, and project save receipts are documented in the [configuration loader workspace guide](/configuration/config-loader#scoped-writes-project-saves-and-workspace-layers).
 
 ## NewSession settings
 

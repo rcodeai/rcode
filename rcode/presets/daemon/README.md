@@ -46,7 +46,7 @@ Private diagnostics may identify the affected field or rule, source category, an
 
 Save confirmation uses no client-supplied token. After a confirmable preview's full response has been flushed, the daemon sends the invoking connection a private reliable `command.confirmation_ready` notification with the preview request ID in `params.request_id`.
 
-Wait for that notification, then send the ordinary `/config save confirm` input via `command.execute` on the same stream. No event subscription is needed.
+Wait for that notification, then send the ordinary `/config save confirm` input via `command.execute` on the same stream. No event subscription is needed. For a project save preview (`/config save --target project-shared` or `project-local`), repeat the identical `--target` and the same `session_id` in `command.execute` params: a wrong/omitted `--target` or changed/absent `session_id` returns a private mismatch reply while keeping the connection's original preview generation and token armed (no second `command.confirmation_ready`). Plain `save confirm` (no `--target`) confirms only a global preview, and global `/config save` persists only Global `Temp`.
 
 With the command extension but no Loader, only owner-attested built-in defaults can be shown; status, editing, saving, and reload are unavailable. A custom composition without the command extension has no `/config` command.
 
@@ -91,6 +91,10 @@ The preset explicitly selects the discovered `config_loader` instance as the con
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions also cannot change restart-required configuration.
 
 The preset auto-discovers `rcode-data-store`, which owns the root `DataStore` service over the bootstrap-selected `DataRoot`, plus fixed `<DataRoot>/shared` and `<DataRoot>/local` subtrees for global namespaced small data and owner-managed extension directories. It has no configuration section or restart-required path declarations; the preset adds no storage override and does not reuse, migrate, or search legacy `shared_dir`/`local_dir` directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
+
+Default JSONL sessions live under `<DataRoot>/workspaces/<uuid-v4>/sessions/<id>/`, with the canonical workspace path bound in `metadata.json`; legacy `<DataRoot>/local/sessions/` trees and legacy global `"ws."` hash MCP records are never read, migrated, or deleted. `workspace.list` and `session.stored.list` (with a `directory` field) expose safe projections. `workspace.move` and `session.move` delegate to root `WorkspaceMoves` for unloaded, unleased sessions; committed `durability_warning = true` remains successful without retry, and destination trust is rechecked rather than copied.
+
+Moves emit `workspace.moved` or `session.moved` only to connections that explicitly subscribe with `{"global":true,"events":[...]}`; calling the move RPCs never enrolls a connection. A workspace move emits one `workspace.moved` and no per-session events, and no-op, failed, or cancelled moves emit none. See the [daemon guide](../../../docs/presets/daemon.md#explicit-event-subscriptions) for payloads.
 
 The preset configures a 30,000 ms dedicated graceful-drain deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. No global snapshot/capture/restore exists; extensions perform owner-local persistence in `quiesce`, and interrupted turns or children are never automatically replayed. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
 

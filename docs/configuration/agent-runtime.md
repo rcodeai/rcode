@@ -17,7 +17,19 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 
 Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `streaming_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above; a role's optional `max_iterations` must be at least `1`. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits. With the built-in defaults, the combined default primary target is `openai/gpt-4o-mini:default` (unspecified upstream thinking, not `none`).
 
+`tool_batch_timeout_ms` resumes its remaining budget after an approval pause instead of restarting. The batch clock pauses only while the set of active foreground calls is nonempty and every call in that set is waiting on a pending user approval. Completed calls and calls transferred to background leave this foreground set, and one running sibling keeps the batch clock running.
+
+Cancellation is never paused by approval waits. In a homogeneous batch whose tools opt out of Auto during approval, a call still waiting on approval receives no interim background result; the batch keeps its ordered paired results until each call finishes or transfers. Per-call hard budgets pause individually as described under [Tool runtime](/configuration/tool-runtime#approval-waits-and-execution-budgets).
+
 `default_provider`, `model_presets`, `default_model`, `default_thinking_level`, and `fallback_models` apply at `NewSession`: creation captures them into the session's immutable settings object. A selected main role overlays its own `model` and nonempty `fallback_models` onto those captured defaults for initialization and reset. Resets sample current global defaults for unroled sessions and frozen defaults for roled sessions without changing captured settings (`AGT-API-03`, `CQC-INV-90`).
+
+### Workspace `FieldScope` fields and timings
+
+Eighteen individual `agent_runtime` leaves opt into `FieldScope::Workspace`; the `agent_runtime` grouping prefix, all `enable_*` flags, `stream_responses`, `max_concurrent_sessions`, `auto_create_session`, and `mailbox_capacity` remain `FieldScope::Global`. Opt-in never changes `ApplyTiming`, and project values still require `FieldScope::Workspace` plus the matching flat `config.shared` or `config.local` grant on their source layer.
+
+The five `NewSession` workspace leaves are `default_provider`, `default_model`, `default_thinking_level`, `fallback_models`, and `model_presets`: fresh creation captures them into immutable session settings from the bound workspace projection lease snapshot (global-only snapshot on unavailable lease read, or root global snapshot when `directory` is `None`). A selected main role and explicit `@preset` validation at creation evaluate against that same capture snapshot; explicit role freezes and session-captured `model_presets` keep their existing semantics.
+
+The thirteen `NextTurn` workspace leaves are `roles`, `system_prompt`, `system_prompts`, `time_context`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, `max_tool_iterations`, `max_subagent_depth`, `max_concurrent_subagents`, and `tool_batch_timeout_ms`. Consumers read them through the session's bound workspace projection (`WorkspaceProjectionLease` snapshot, never `scope.config_store()` or root `ConfigStore` alone) and pin them for an in-flight turn per existing turn-pinning rules. The selected main role's frozen prompt/configuration remains captured in session settings at creation.
 
 ## Optional capability controls
 
@@ -46,6 +58,12 @@ When enabled, the `SkillUsage` prompt section is only a fixed, id-free hint inst
 Agents in a trusted session inherit its effective skill permissions unchanged, including permission to activate hidden skills. Child agents and roles have no separate skill policy. Without an explicit session policy, only trusted, visible skills are permitted. Inheriting permissions does not activate or load skills or grant tool permissions.
 
 Activation and revocation are explicit operations on an identified agent; their records are local to that agent and are not inherited by children. Discovery, the `SkillUsage` hint, and `skill://` reads do not activate skills. Activation does not grant tools.
+
+Project `skills.items` come only from inline entries in authorized project layer snapshots (`ProjectShared` and `ProjectLocal`) for live Sessions' exact canonical `SessionMeta.directory` — never from Loader's collapsed effective snapshot and never by scanning workspace directories. They require standalone `config.shared.skills` or `config.local.skills` grants (base `config.shared`/`config.local` is neither required nor sufficient for them).
+
+The Skills owner prefixes each project item key `k` with `ws-` (`ws-<k>`, validated `1..=64` bytes) before domain merge, with per-`(canonical_cwd, layer)` source IDs. Global literal skill IDs (including a global literal `ws-...` ID) take precedence in both publication orders; colliding project items are omitted rather than renamed. `ws-` is identity only, never trust (`skills.enabled = false` still disables everything globally).
+
+Project skill `skill://` metadata/body/file reads and explicit activation (and post-hook rechecks) verify that the caller's `SESSION_META.directory` equals the entry's workspace and that the subscription's current projection is non-fallback, at the pinned revision, pinned `Arc` layer-snapshot identity, and pinned/live trust `generation` with the live `.skills` grant. Cross-workspace, stale, global-fallback, or revoked entries fail closed; losing a grant or master switch unpublishes project entries and invalidates old catalogs and caches. See [project inline skills](/configuration/config-loader#project-inline-skills-and-mcp-servers).
 
 A skill's source, ID, and version identify it; the catalog generation tracks freshness. A newer generation can make an activation stale even when the skill version is unchanged. A changed version also invalidates prior activation.
 

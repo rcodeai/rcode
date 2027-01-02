@@ -10,13 +10,13 @@ rcode has no global checkpoint or startup snapshot restore. Startup initializes 
 ## Default storage locations
 
 - **Data root:** Bootstrap selects one immutable `<DataRoot>` with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`. Its fixed `shared` and `local` subtrees are `<DataRoot>/shared` and `<DataRoot>/local`, defaulting to `~/.rcode/shared` and `~/.rcode/local` under the default root. There is no `[data_store]` TOML section or `shared_dir`/`local_dir` key.
-- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `<DataRoot>/local/sessions/<session_id>/data/` (`~/.rcode/local/sessions/<session_id>/data/` under the default root). The `rcode-minimal` preset includes no session store or data store.
+- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `<DataRoot>/workspaces/<uuid-v4>/sessions/<session_id>/` (`~/.rcode/workspaces/<uuid-v4>/sessions/<session_id>/` under the default root). Each workspace UUID directory binds a canonical directory via `metadata.json`; legacy `<DataRoot>/local/sessions/` trees are never read, migrated, or deleted. The `rcode-minimal` preset includes no session store or data store.
 - **Configuration:** chatbot and daemon use `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root) by default; minimal has no configuration loader.
 - **Home directory:** rcode resolves default `~` paths and `~` bootstrap selections from `HOME` on Unix and `USERPROFILE` on Windows.
 
 The data root is not a TOML field and requires a restart to change. Changing `--data-dir` or `RCODE_DATA_DIR` selects a new root; removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown.
 
-The session-data root can be changed with `session_store.data_dir`, which also requires a restart. Changing a location selects a new directory; nothing is moved, migrated, or copied from an older location.
+The session-data root can be changed with `session_store.data_dir`, which also requires a restart and uses `<data_dir>/sessions/<id>/` independently of workspace storage. Changing `DataRoot` or `data_dir` in configuration only selects a new location and moves nothing. To relocate stored default-workspace data itself, use the CLI or daemon move operations while sessions are unloaded, or manually move unleased session folders between workspace `sessions/` directories. Pending cross-device move journals recover under the workspace gate before workspace-mode session operations, including reads.
 
 ## Startup and initialization
 

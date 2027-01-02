@@ -122,9 +122,11 @@ It is caller-bound, not a separate editor RPC, and the daemon does not authentic
 
 The shared command includes `/config reload`; the daemon's direct `config.reload` JSON-RPC method remains unchanged, and `/reload` is not an alias or command.
 
-A confirmable save preview becomes confirmable only after its full reply is flushed; the invoking connection then receives private `command.confirmation_ready` with the preview request ID. Clients wait for it, then send the ordinary confirmation input on that same connection.
+A confirmable save preview becomes confirmable only after its full reply is flushed; the invoking connection then receives private `command.confirmation_ready` with the preview request ID. Clients wait for it, then send the ordinary confirmation input on that same connection. No client token or event subscription is involved; see the [daemon preset guide](/presets/daemon) for the exchange.
 
-No client token or event subscription is involved; see the [daemon preset guide](/presets/daemon) for the exchange.
+For workspace `show`/`status` or project `--target` operations, pass `session_id` on `command.execute` (and `command.complete` for scoped path completion): the daemon binds that trusted ingress `session_id` into `CommandContext` for the caller-bound invocation. The handler resolves only that Session's canonical persisted working directory and fails with private unavailable feedback before editor admission when it is absent, unresolvable, or lacks an active projection. `session_id` is never a privilege claim and `/config` never takes a directory argument.
+
+Repeat the identical `--target` and the same `session_id` on `/config save confirm`. Daemon ingress verifies a mismatched confirmation non-destructively: a wrong/omitted `--target` or different/absent `session_id` returns a private mismatch reply while keeping the connection's original generation `g`, published `preview.current`, and caller confirmation token armed, and sends NO second `command.confirmation_ready`. Only a consumed token claims the generation. Project save replies report target scope (`project shared`/`project local`) and `ProjectSaveOutcome` revision without a global reload; their `operation.message` notices appear only on matching `{ workspace_session_id, events }` subscriptions, while global saves stay root/global. See the [daemon workspace selector](/presets/daemon#explicit-event-subscriptions).
 
 The Loader's `config.extension.conflict` startup warning is a global `operation.message`. After a successful pass with rejected restart-violating extension contributions, the Loader also publishes one best-effort internal background `config.extension.restart_rejected` warning without an operation ID, paths, values, owner IDs, or raw errors.
 
@@ -166,7 +168,9 @@ It can reach a configured custom endpoint, so expose the daemon only to trusted 
 
 `session.create` accepts an optional main `role`; unknown or subagent-only roles are rejected before creation, and omission creates an unroled session. The selected role name and validated configuration, including prompt, are frozen as Ordinary metadata at `agent_runtime.roles` in `SessionMeta.extra["session_settings_v1"]` (null when unroled). Full `SessionMeta` RPC shapes are unchanged, so this metadata, including the prompt, is stored and visible in responses such as `session.create` and `session.list`; never put secrets in role fields.
 
-`session.stored.list` and `session.attach` retain their narrow safe projections. Typed bar reads support the registered `role` key, reporting the frozen selected main role name or empty when unroled.
+`session.stored.list` and `session.attach` retain their narrow safe projections, with `session.stored.list` rows shaped `{ session_id, title, directory }`. For default workspace-backed JSONL, `directory` is the `SessionMeta.directory` projected from the containing workspace `metadata.json` (or `null` when absent); rows expose no `workspace_id`, physical storage root, or metadata `extra`. Typed bar reads support the registered `role` key, reporting the frozen selected main role name or empty when unroled.
+
+Workspace and session relocation use dedicated RPCs: `workspace.list` returns sorted `{ workspace_id, directory }` rows (never physical `root`), and `workspace.move` / `session.move` delegate verbatim canonical paths to root `WorkspaceMoves` for unloaded, unleased sessions. Results preserve `MoveOutcome` `durability_warning`, where `true` is still committed success with no rollback or retry. Committed moves publish `workspace.moved` or `session.moved` only to explicit `{ "global": true, "events": [...] }` subscribers; see the [daemon guide](/presets/daemon#methods) for exact shapes and subscription rules.
 
 ## Session model updates
 

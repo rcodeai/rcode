@@ -181,7 +181,9 @@ Read methods return their listed result shape directly. Business actions return 
 | `health` | None; use `{}` or omit `params`. | `{ status: "ok", config_version, metrics }`; `metrics` is an `AgentMetrics` object or `null`. |
 | `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionCreateResult>`: `outcome.meta` is the created `SessionMeta` (with its canonical absolute `directory` and no summary field; full `extra[\"session_settings_v1\"]` includes captured `model_presets`, any selected role, and its prompt as Ordinary metadata) and sibling `outcome.workspace_trust_summary` is the fresh session's coarse summary string, delivered only inline in this response and never broadcast. Creation does not change the daemon process working directory; omitted `role` creates an unroled session. |
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories, metadata, and `extra` are included when present, including any selected main role. |
-| `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
+| `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string \| null, directory: string \| null }` safe projections. `directory` comes from enclosing workspace `metadata.json` for default JSONL (or the stored directory for explicit/custom stores) and is `null` when absent; no `workspace_id` or physical root is exposed. |
+| `workspace.list` | Strict `{}`. | Array of `{ workspace_id: string, directory: string }` from root `WorkspaceStorage::list()` in ascending `(directory, workspace_id)` order. Never exposes physical `root`, creates or writes nothing, and returns a fixed failure (not `[]`) when the service is absent or listing fails. |
+| `workspace.move` | Strict `{ source_directory: string, destination_directory: string }`; canonical absolute path strings passed verbatim. | `OperationResult<MoveOutcome<{ workspace_id: string, directory: string }>>`, so `outcome` is `{ value: { workspace_id, directory }, durability_warning }`. Delegates only to root `WorkspaceMoves`. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
 | `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages, live tool activities, and terminal background reports may carry optional typed `presentation` snapshots with `preview`, `result_segments` (an array of `{ format, text, max_lines? }` objects with `format` `"plain"` or `"markdown"`, omitted when empty), `result_header_suffix`, `hook_rewritten`, and ordered `consumed_report_execution_ids`; absent fields are omitted. |
 | `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` `{ items, next_cursor }` of ordered root tool-invocation summaries for the current live session, including in-flight work, settled history, background acknowledgements, and independent terminal reports; summaries omit `content`, `preview`, and callback display fields (`result_segments`, `result_header_suffix`), retain `hook_rewritten` when true, and `next_cursor` is `null` when no more rows exist. |
@@ -189,6 +191,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
+| `session.move` | Strict `{ session_id: string, destination_directory: string }`; exact full session ID and canonical absolute destination path passed verbatim. | `OperationResult<MoveOutcome<SessionMeta>>` with `outcome: { value: SessionMeta, durability_warning }` and `outcome.value.directory` projected to the destination workspace. Delegates only to root `WorkspaceMoves`. |
 | `session.update_model` | Required `session_id`; optional `model` (complete `provider/model:level` target, `@preset` alias string, or `null`) and `fallbacks` (array of selection strings using the same syntax, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the session reset default: frozen role-adjusted defaults for a roled session, or the current global `agent_runtime` value for an unroled session. `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. `@name` aliases resolve against the session's captured `agent_runtime.model_presets` map, and stored selections contain only resolved complete targets with physical or virtual provider IDs, never aliases. Every non-alias non-null target requires its final `:level` and complete `provider/model:level` syntax. |
 | `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
 | `provider.usage` | Optional `provider` (physical provider ID) and `refresh` (boolean, default `false`); omission selects all physical providers. | Quota reports with status, observation time, available limits and safe diagnostics; virtual groups are not quota sources. |
@@ -339,6 +342,18 @@ Only successful store deletion authorizes `session.deleted`; command output, a d
 To observe deletion, install a session selector containing `session.deleted` while that session is live, before closing/deleting it. On close, only this explicitly selected deletion entitlement can remain for that exact session ID, and it can receive only a later actual deletion event.
 
 A stored-only target cannot acquire a new live-session subscription; use the direct `session.delete` outcome and `session.stored.list` to resynchronize. `session.deleted` is never globally subscribable.
+
+#### Workspace and session moves
+
+`workspace.move` and `session.move` are direct Action RPCs routed solely to root `WorkspaceMoves` with one fresh daemon `OperationId`; a missing service rejects before admission with no operation ID and never falls back to `WorkspaceStorage` or `SessionStore`. The daemon passes path strings verbatim with no cwd resolution, canonicalization, existence, or liveness probing of its own. `/workspace` and `/session` (including `mv`) remain CLI-local and are absent from `command.list`, `command.complete`, and `command.execute`.
+
+Moves apply only to default workspace-backed JSONL and only while affected sessions are unloaded and unleased: live (even idle), leased, or in-flight lifecycle sessions reject without mutation, as do conflicting targets, missing bindings, and invalid destinations. `source_directory` may already be absent on disk when its stored binding remains, while `destination_directory` must be an existing canonical directory. Project files are never moved, live sessions are never closed, and a target is never overwritten.
+
+Whole-workspace moves change only `metadata.json.directory`, preserving UUID files, `prompt-cache.json`, and stored workspace MCP enable records, while trust is rechecked at the new canonical path and never copied. Cross-UUID `session.move` clears only that session's prompt cache and uses the target workspace's own MCP namespace. Explicit `data_dir` and `Memory` stores reject moves as unsupported.
+
+Same-filesystem moves commit by atomic rename; cross-device session moves copy and byte-verify private staging, persist ID-only phase journals outside `sessions/`, and publish before source retirement. Journal recovery runs under the workspace gate before every workspace-mode session operation, including reads; corrupt committed journals fail closed and preserve all artifacts until externally resolved. Manually moving an unleased session folder between workspace `sessions/` directories offline is likewise recognized on the next passive discovery or attach.
+
+A result with `durability_warning: true` is still a committed success: the post-commit directory sync failed, so power loss may lose the persisted move. Never roll back or retry it; pre-retirement durability failure instead fails and preserves source. Once publication wins the commit handoff, dropping or cancelling the RPC caller does not undo commit or cleanup.
 
 #### Read-only subagent inspection
 
@@ -806,6 +821,22 @@ Client display shows each committed root user or system injection once with its 
 
 `/config` is registered by the optional, shared `rcode-config-command` extension, included in the standard daemon and chatbot presets. It is a caller-bound command, not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`.
 
+Scoped and targeted forms use optional `session_id` in `command.execute` and `command.complete` params: `show` and `status` accept `--scope global|workspace`, and `set`, `unset`, and `save` accept `--target project-shared|project-local`. Pass `session_id` of the Session whose workspace you want; daemon ingress places it into the trusted `CommandContext`. It is a target selector only and never proves authority.
+
+When `session_id` is absent, unresolvable, or lacks a canonical persisted directory or active workspace projection, `--scope workspace` and `--target` return fixed private unavailable feedback before editor admission with `operation_id` absent and no fallback to global rows. `--scope` selects only the read `ConfigScope` lookup and never changes write targets. Omitting `--target` keeps `set`/`unset`/`save` on process-root `GlobalTemp` and global save.
+
+Put `--target` before `set`'s raw TOML value, for example `/config set --target project-local context_management.threshold 0.85`. Repeat the identical `--target` and same `session_id` on `/config save confirm` on the originating connection after `command.confirmation_ready`. A mismatch returns a private reply without consuming the token or disarming generation `g` (no second ready notification).
+
+Project save replies name `project shared` or `project local` and present `ProjectSaveOutcome` with its `revision` on `Saved` (or report the durable-saved-but-unpublished outcome without a revision), never a `ConfigReloadOutcome` or fabricated global reload. `command.complete` path completion for workspace inputs uses the supplied `session_id` to select the workspace projection and still offers only static path/syntax hints and option choices, never configured values or unproven dynamic keys.
+
+When WTR is composed, `/trust`, `/trust list`, `/trust grant <permission> [directory]`, and `/trust revoke <permission> [directory]` run through ordinary `command.execute` (listed and completed via `command.list`/`command.complete`) on every accepted stream type — no `trust.*` RPC exists and no daemon fallback exists when WTR is absent. `command.complete` supplies permission candidates in `contextual_candidates["workspace_trust.permissions"]`, and quoted directory tokens decode through Protocol grammar. Queries return raw `CommandOutput` with no `OperationId`; grants/revokes follow ordinary command `Action` admission. Model text, `turn.submit` strings, and `approval.respond` never invoke `/trust`.
+
+When MCP is composed, `/mcp enable <id>` and `/mcp disable <id>` also use `command.execute`. For a project server ID `ws-<key>`, the daemon's optional `session_id` param (`ctx.session_id`) selects a currently live Session's canonical directory workspace; without a live `session_id`, `ws-` enable/disable fails with `is_error: true` and zero DataStore writes. Enablement is per workspace and off by default even after a `.mcp` trust grant.
+
+Global editor mutations publish `operation.message` and paired `activity.completed` on root `Scope` (received only by `{"global": true}` subscribers). Project `set_project`/`unset_project`/`save_project` mutations publish them only on the exact bound Workspace Scope (received only by matching `{workspace_session_id}` routes, never global or plain-session selectors). Direct command replies and previews always return privately to the invoking connection only.
+
+Fresh session creation returns `outcome.workspace_trust_summary` inline exactly once to the requesting caller in `session.create` (and `turn.submit` only when it implicitly auto-created the session), never on `session.attach` or `session.list` and never via `SessionMeta` or `session.turn.completed`. Installing a `{workspace_session_id}` selector (or any event subscription) concurrently during creation neither suppresses nor duplicates this inline summary: no extra `frontend.presentation` notification or trust `operation.message` is sent. Clients can re-check live permissions at any time with `/trust` or `/trust list` over `command.execute`.
+
 These methods use the same shared registry view for every accepted connection, including configured and injected streams. ID-less caller-bound command requests are ignored without editor effects.
 
 A custom composition without this extension has no `/config` command or daemon fallback. The shared command includes `/config reload`; `/reload` is not an alias or command, while the separate direct `config.reload` JSON-RPC method described above remains unchanged. Without the Loader, `/config reload` returns fixed private unavailable feedback.
@@ -1125,11 +1156,30 @@ The rendering client displays that raw `0.125` as `12.50%`.
 
 There is no creator exception, implicit global enrollment, wildcard, alias, replay, or retained history. Status-bar watch hints are a separate control plane.
 
-Each selector is strict and has exactly one scope and a nonempty `events` array: either `{ "session_id": "<live-id>", "events": [...] }` or `{ "global": true, "events": [...] }`. Names are canonical and case-sensitive.
+Each selector is strict and has exactly one scope and a nonempty `events` array: `{ "session_id": "<live-id>", "events": [...] }`, `{ "global": true, "events": [...] }`, or `{ "workspace_session_id": "<live-id>", "events": [...] }`. Names are canonical and case-sensitive.
 
-Duplicate or unknown names, unknown fields, malformed arrays, both/neither scope selectors, or `global` other than literal `true` fail with invalid parameters and leave subscriptions unchanged.
+Duplicate or unknown names, unknown fields (including `cwd` on a workspace selector), malformed or empty `events` arrays, more than one or no scope selector, or `global` other than literal `true` fail with `-32602` (invalid parameters) and leave subscriptions unchanged.
 
-For `events.subscribe`, a session selector requires the target to be live in this daemon; the daemon captures that exact session incarnation and never attaches it. Only observed events newer than the selector's private cutoff and belonging to that same live scope are eligible.
+For `events.subscribe`, a session selector requires the target to be live in this daemon; the workspace selector also requires a live anchor session (verified without attaching) and an active `Workspace` Scope resolved by root `WorkspaceScopes::workspace_for_session(session_id, session_scope)`. The daemon captures that exact live Session `ScopeId` and Workspace `Scope` `W` and records a private bus event-ID cutoff `F`.
+
+If the workspace anchor session is not live, `WorkspaceScopes` is absent, or `workspace_for_session` returns `None` (unbound session), subscribe fails with `-32000` / `"Operation failed"` and installs nothing, leaving existing subscriptions unchanged with no global fallback. Before installing the route, the daemon re-checks liveness, the same `ScopeId`, and the same `W` after recording the cutoff on the event forwarder.
+
+Only workspace-scoped envelopes with `EventEnvelope.id > F` and exact `envelope.scope_id == W` are eligible — Session lineage is neither required nor sufficient. Before enqueueing each notification, the daemon rechecks that the anchor session is still live with the same `ScopeId` and that `workspace_for_session` still resolves to the same `W`. If liveness, identity, or association fails (including Workspace Scope retirement on last release or re-binding), the candidate is dropped and routes for that old association retire without retargeting to a new `ScopeId`, another session, or global scope; regaining delivery requires a new explicit subscribe.
+
+A `{ "workspace_session_id": ... }` selector's `events` allowlist is exactly `operation.message` and `activity.completed`. Other names (including `config.*`, `status.updated`, `session.created`, or tool topics) fail with `-32602` and leave subscriptions unchanged. Conversely, `operation.message` is valid on global selectors only for root/global messages and is not a `SessionEventName`; a plain `{ "session_id": ... }` selector never receives `operation.message` or workspace notices.
+
+The global selector receives only root-scoped global `operation.message` and root `activity.completed` (`envelope.scope_id == root` with internal `session_id` absent), never workspace-scoped messages. Unbound or unassociated workspace work never downgrades to a root/global event. Overlapping workspace routes on one connection matching the same envelope enqueue at most one notification per `EventEnvelope.id`, and workspace wire payloads are unchanged (no `session_id`, `workspace_session_id`, `scope_id`, or `cwd` added).
+
+`events.unsubscribe` accepts the same strict `{workspace_session_id, events}` selector and removes only those routes for that anchor ID without requiring liveness after close/unbind. Acknowledgements use `scope: { "workspace_session_id": "<id>" }` (and include connection `source_id` when `operation.message` is selected).
+
+Example workspace subscription:
+
+```json
+{"jsonrpc":"2.0","id":16,"method":"events.subscribe","params":{"workspace_session_id":"sess-a1","events":["operation.message","activity.completed"]}}
+{"jsonrpc":"2.0","id":16,"result":{"scope":{"workspace_session_id":"sess-a1"},"events":["operation.message","activity.completed"]}}
+```
+
+Selectors are per `(scope, event name)`. Repeating an identical active selector is idempotent and preserves its original cutoff. Workspace associations do not auto-enroll when a session is created or attached, and closing/replacing the anchor session retires its workspace routes with no deletion-only entitlement. `workspace_session_id` is a non-authoritative routing anchor, never proof of workspace trust, and `/trust` or configuration permissions are still required for project effects.
 
 When it closes, ordinary session routes retire; only an explicitly installed `session.deleted` entitlement may remain, and only for that ID. A replacement incarnation requires a new live-scope subscription.
 
@@ -1145,7 +1195,9 @@ Global event selectors do not accept `frontend.presentation` or the tool present
 
 The exact names accepted by a global selector are:
 
-`activity.completed`, `config.reloaded`, `config.reload.failed`, `config.restart_required`, `models.updated`, `operation.message`, `status.updated`.
+`activity.completed`, `config.reloaded`, `config.reload.failed`, `config.restart_required`, `models.updated`, `operation.message`, `status.updated`, `workspace.moved`, `session.moved`.
+
+`workspace.moved` and `session.moved` are root-scoped committed move facts valid only on global selectors. Selecting either under `{ "session_id": ... }` or `{ "workspace_session_id": ... }` fails with `-32602` and leaves subscriptions unchanged. Calling `workspace.move` or `session.move`, or receiving its `OperationResult` or operation ID, never enrolls a connection for either event.
 
 For example, a client explicitly subscribes to presentations for one live session:
 
@@ -1161,7 +1213,7 @@ Global event routes receive only actual root-scoped, sessionless events. Session
 
 Each connection can hold at most 64 distinct session IDs across active event selectors and retained deletion entitlements. This is separate from the limit of 64 `(bar, session_id)` status-watch pairs.
 
-A global selector can contain at most the seven listed names. Repeating a selector is idempotent; adding new event names establishes fresh cutoffs.
+A global selector can contain at most the nine listed names. Repeating a selector is idempotent; adding new event names establishes fresh cutoffs.
 
 A newly installed selector's acknowledgement is enqueued before matching post-cutoff notifications.
 
@@ -1196,7 +1248,13 @@ A direct result, command output, error, receipt, or another event never fabricat
 | `config.reload.failed` | The unchanged Core `ConfigReloadFailedEvent` payload; `reason` is the safe `Display` string of the actionable `ConfigDiagnostic`, never raw values; global selector only. |
 | `config.restart_required` | The unchanged value-free Core `ConfigRestartRequiredEvent` payload; global selector only. |
 | `models.updated` | Exactly `{ provider_id, generation, count }` from a committed catalog snapshot; global selector only. It is a wake-up hint and contains no model rows. |
+| `workspace.moved` | `{ operation_id, source_directory, destination_directory, workspace_id }`; global selector only, forwarded unchanged after a committed path-changing workspace move even when `durability_warning` is true. |
+| `session.moved` | `{ operation_id, source_directory, destination_directory, session_id }`; global selector only, forwarded unchanged after a committed path-changing cross-workspace session move even when `durability_warning` is true. |
 | `operation.message` | Exactly `{ operation_id?, source_id, kind, status, content }`; global selector only. `kind` is required; see [operation-message kinds](/configuration/frontend#operation-message-notifications). |
+
+Move notifications come only from the root move owner, whether the move originated from a daemon RPC, CLI-local move, or another trusted caller. A workspace move emits one `workspace.moved` and no per-session `session.moved` events; a cross-workspace session move emits one `session.moved`, while same-workspace no-ops emit none.
+
+No move event fires for no-op, failure, or cancellation, and payloads carry no durability-warning field. Move notifications are best-effort hints without replay; resynchronize through `workspace.list` and `session.stored.list`.
 
 `session.turn.completed` is the real runtime event, not a daemon completion substitute. `turn.call.completed` may arrive for a real accepted non-streaming LLM completion without a preceding `turn.chunk`; no notification is fabricated for a missing call ID or failed call.
 
@@ -1235,7 +1293,9 @@ See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) fo
 
 ## Storage, context, and images
 
-Daemon defaults to JSONL session storage under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root), including `session_data.jsonl` for session-scoped small data. `rcode-data-store` provides the root `DataStore` service over the bootstrap-selected root and its fixed `shared` and `local` subtrees; there is no `[data_store]` TOML section. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
+Daemon defaults to workspace-backed JSONL session storage under `<DataRoot>/workspaces/<uuid-v4>/sessions/<id>/` (`~/.rcode/workspaces/<uuid-v4>/sessions/<id>/` under the default data root), including `session_data.jsonl` for session-scoped small data. Each UUID workspace root binds a canonical directory in `metadata.json`; legacy `<DataRoot>/local/sessions/` trees and legacy global `"ws."` hash MCP records are never read, migrated, or deleted.
+
+`rcode-data-store` provides the root `DataStore` service over that data root and its fixed `shared` and `local` subtrees; there is no `[data_store]` TOML section, global checkpoint, snapshot restore, or migration. Session data is deleted with its session and never copied by history forks.
 
 Context management adds `/context` and `/compact` through `command.execute`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. It registers five independent context status keys for bar reads; the removed `{context}` has no alias, and the default shared status bar does not include them. Each key is unavailable when its measurement is unknown, never zero.
 

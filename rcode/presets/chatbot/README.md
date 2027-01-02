@@ -79,6 +79,10 @@ All public whole-document `ConfigStore` write entry points are removed, even for
 
 `rcode-data-store` is auto-discovered and owns the root `DataStore` service over the bootstrap-selected `DataRoot`, plus fixed `<DataRoot>/shared` and `<DataRoot>/local` subtrees for global namespaced small data and owner-managed extension directories. It has no configuration section or restart-required path declarations; the preset adds no storage override and does not reuse, migrate, or search legacy `shared_dir`/`local_dir` directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
 
+Default JSONL sessions live under `<DataRoot>/workspaces/<uuid-v4>/sessions/<id>/`, with the canonical workspace path bound in `metadata.json`; legacy `<DataRoot>/local/sessions/` trees are never read, migrated, or deleted. The CLI-local `/workspace mv <from> <to>` and `/session mv <session-id> <to>` commands delegate to root `WorkspaceMoves` for unloaded, unleased sessions only.
+
+Workspace relocation preserves UUID data, prompt caches, and MCP enable records while destination trust is rechecked; cross-UUID session moves clear only that session's prompt cache. A committed `durability_warning = true` result shows one `do not retry` warning and never rolls back.
+
 The preset configures a 30,000 ms dedicated graceful-drain timeout, separate from the 5,000 ms ordinary run-task shutdown timeout. Graceful `/exit`, EOF, `SIGTERM`, or an unhandled `SIGINT` requests graceful shutdown intent; extensions perform owner-local persistence in `quiesce`, and no global snapshot/capture/restore exists. Interrupted turns and children are never automatically replayed. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work.
 
 Model defaults, edit mode/rules, and any selected main role use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields from one effective snapshot into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected and reloads affect future captures only.
@@ -115,13 +119,17 @@ The chatbot's interactive CLI accepts these commands in both Plain and optional 
 
 ```text
 /config
-/config show [path] [options]
-/config status
-/config set <path> <raw TOML>
-/config unset <path>
-/config save [confirm]
+/config show [path] [options] [--scope global|workspace]
+/config status [--scope global|workspace]
+/config set [--target project-shared|project-local] <path> <raw TOML>
+/config unset <path> [--target project-shared|project-local]
+/config save [confirm] [--target project-shared|project-local]
 /config reload
 ```
+
+`--scope` selects only the inspection `ConfigScope` lookup (default `global`); without `--target`, `set`/`unset`/`save` always edit or save process-root Global `Temp`. With `--target`, writes stage in the attached Session's Shared or Local project `Temp` bucket under `FieldScope::Workspace` plus flat trust grants, and `/config save --target ...` writes only that target's `.rcode/config.toml` or `.rcode/config.local.toml`. Put `--target` before the raw TOML value. Workspace identity comes solely from the Session's canonical persisted directory — never a directory argument, `--workspace` flag, Git root, or cwd fallback. Repeat the exact `--target` on `save confirm`: a mismatched target or changed Session leaves the original confirmation and armed generation intact. See [configuration loader scoped writes](../../../docs/configuration/config-loader.md#scoped-writes-project-saves-and-workspace-layers).
+
+When `rcode-workspace-trust` is composed, `/trust`, `/trust list`, `/trust grant <permission> [directory]`, and `/trust revoke <permission> [directory]` are available as an ordinary user slash `SharedCommand` (quoted directories supported; only interactive user input invokes it). See [workspace trust grants](../../../docs/configuration/config-loader.md#workspace-trust-grants-and-rules).
 
 `/config` is shorthand for `/config show`. `/config reload` is the shared explicit reload action (the daemon's direct `config.reload` RPC remains separate and unchanged); `/reload` is not an alias or command. For example, where the selected composition accepts the setting:
 

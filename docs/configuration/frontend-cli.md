@@ -485,6 +485,50 @@ For the complete built-in footer placeholder list, value formats, availability r
 
 
 
+## Workspace `/config`, `/trust`, and notices
+
+In Plain and TUI, `/config show [path] [options] [--scope global|workspace]` and `/config status [--scope global|workspace]` select the `ConfigScope` read view; `--scope` defaults to `global` and never changes write destinations. `set`, `unset`, and `save [confirm]` take optional `--target project-shared` or `--target project-local`. Without `--target`, they edit or save process-root Global `Temp` even after a workspace-scoped `show`. `/config` never accepts `--workspace` or a directory argument.
+
+Workspace identity comes only from the CLI's focused/attached Session at trusted ingress (`CommandContext.session_id`) and that Session's canonical persisted `SessionMeta.directory` — never command arguments, `extra`, Git roots, or process cwd. If workspace scope or a `--target` is requested without a resolvable Session cwd or active workspace projection, the command returns fixed private unavailable feedback before editor admission (`operation_id` absent) with no fallback to global rows. Put `--target` before the raw TOML value in `set`.
+
+Project writes require verified `FieldScope::Workspace` plus the flat `config.shared`/`config.local` region grant (standalone `config.<S>.skills` or `config.<S>.mcp` grants for `skills.items` and `mcp.servers`). See [the loader's scope and save reference](/configuration/config-loader#scoped-writes-project-saves-and-workspace-layers) for exact precedence, grants, and `FieldScope` versus `ConfigScope` versus `ApplyTiming`.
+
+Completion for `show` and `status` uses `ConfigEditor::complete_path_scoped` when `--scope workspace` is active and still offers only static syntax plus safe path metadata, never configured values. `--source` completes `project-shared` and `project-local` (never removed `session-override`/`agent-override` values) and `--effective-origin` completes `global`, `workspace`, or `mixed` on `show`. `--target` completes only `project-shared` and `project-local`, with static option syntax kept separate from live values.
+
+For a CLI `/config` save preview, the private armed confirmation is bound to this caller, the preview's `SessionId`, `ProjectFile`, and token. Confirming a project save requires repeating the identical `--target` on the same Session (plain `save confirm` confirms only a global preview). For an ingress-matched `Confirm`, CLI ingress does not pre-clear the confirmation slot or armed generation before handler execution.
+
+A mismatch (for example, focusing Session B or changing/omitting `--target` before `save confirm`) returns a private mismatch result without calling `save_project`, keeps `command_caller.has_confirmation() == true` and the original armed generation `g`, and does not re-preview or emit a second ready signal. The original preview remains confirmable later with the matching Session and target. A project `Saved` receipt shows `project shared`/`project local` and its revision (an unpublished durable save shows no new revision) and never claims a global reload.
+
+Global editor/reload `operation.message` notices stay root/global. Project editor `operation.message` notices publish only on the exact bound Workspace `Scope`, and CLI renders user-facing workspace notices only for the focused/selected bound workspace (never downgrading unbound workspace events to root/global). Workspace or session `activity.completed` events only retire matching operation correlation and never create a chat row, popup, or Plain line. Direct command replies and previews stay local and private.
+
+`/trust` is available in Plain and TUI only when `rcode-workspace-trust` registers its root `SharedCommand` handler — the CLI installs no fallback and never routes `/trust` through `execute_caller` (`/trust` is an ordinary unknown command without WTR). Only direct interactive user terminal slash input invokes it: model prompts or text, tool calls, hooks, completions, notifications, tool results, and `CommandOutput` never grant or revoke trust.
+
+```text
+/trust
+/trust list
+/trust grant config.local.*
+/trust grant instructions.reference "my workspace"
+/trust revoke config.local "/absolute/project/path"
+```
+
+Protocol's normal `Token` decoding handles quoted directories. Omitting `[directory]` uses only the CLI's live session `ctx.session_id` `SessionMeta.directory` (never ambient cwd; a missing/non-live session gives a private error with zero writes). Bare `/trust` and `/trust list` are `Query` operations with no operation ID; `grant` and `revoke` are `Action`s dispatched via the ordinary `RegisteredCommand` `Shared` route (`SharedCommand::kind`/`execute`) with an ordinary root `OperationContext` — there is no extra WTR admission token or custom permit.
+
+Plain and TUI completion supply `contextual_candidates["workspace_trust.permissions"]` for `/trust grant` and `/trust revoke` permission positions (wildcards expand only inside WTR at execution time; stored grants are concrete IDs). Returned `/trust` popups and receipts render inertly as private local results without extra local notices or config changes.
+
+On a fresh session created by this CLI (explicit create, `/new`, or implicit auto-create), the CLI takes the trust summary solely from its own direct creation result and delivers `[workspace] Trust: {summary} · Manage with /trust` once as an inert local info line in that focused session's transcript. Delivery waits until both the correlated summary and the matching live session focus exist (in either arrival order), then marks it delivered atomically. It is never a popup, `operation.message`, `frontend.presentation`, or persisted field, and `session.attach`, later refocus, or session close never re-announces it.
+
+## Local workspace and session moves
+
+`/workspace mv <from> <to>` and `/session mv <session-id> <to>` move default workspace-backed JSONL storage and are available on Plain and TUI only from direct interactive terminal slash input. Both are CLI-local descriptors, never added to the shared `CommandRegistry`, and absent from daemon `command.list`, `command.complete`, and `command.execute`. They require root `WorkspaceMoves` and never fall back to calling `WorkspaceStorage` or `SessionStore` move primitives directly.
+
+Quoted tokens decode with Protocol shell-like rules. Each path resolves against the process current directory: an existing path is canonicalized, a missing `<from>` is lexically normalized from cwd (the stored source binding may already be gone from disk), and `<to>` must be an existing canonical directory. `/session mv` requires the exact full `SessionId`. Path slots offer no filesystem completion candidates and perform zero I/O; the session-ID slot suggests only known session IDs.
+
+Moves run only through the owner on unloaded, unleased sessions. Live sessions (even idle), leased sessions, conflicting targets, missing bindings, unsupported explicit `data_dir` or `Memory` stores, and non-canonical or missing destinations fail privately without mutation. The CLI never moves project files, closes or deletes sessions, or changes focus, transcripts, cached metadata, or the preferred directory; later `/session ls`, `/session sw`, and attach observe the projected destination directory.
+
+A whole-workspace move changes only `metadata.json.directory` and preserves UUID data, `prompt-cache.json`, and stored workspace MCP enable records, while destination trust is rechecked fresh. Moving one session to another workspace UUID clears only that session's prompt cache and joins the target workspace's MCP namespace without carrying source opt-in.
+
+When a committed move returns `durability_warning = true`, the CLI prints exactly one local Plain or TUI warning stating that the move is already committed, a post-commit directory sync failed so power loss may lose it, and instructing `do not retry`. It never rolls back or retries, and emits no warning when the flag is `false` (including no-ops). The move owner publishes at most one unchanged `workspace.moved` or `session.moved` event after commit even with a warning, and none for no-op, failure, or cancellation.
+
 ## TUI prompt completion and history
 
 Command recognition and completion require an unquoted, unescaped literal `/` after any leading Unicode whitespace (`PROTO-API-08`). Typing `/` opens floating command completions and hints above the prompt, with compact labels generated from the active command grammar; a prefix such as `/session sw ` shows matching completions.

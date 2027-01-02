@@ -47,6 +47,8 @@ The shell call's required `description` expresses intent only; approval pairs th
 
 The responder grants or denies that one operation only. An approval never covers a whole script or later operations, and the original command does not grant other operations in the same input. Missing responders, delivery failure, cancellation, timeout, disconnect, session close, unsubscribe, shutdown, and missing approval context all fail closed without claiming the user rejected anything.
 
+While an enqueued shell approval is pending, both the outer tool hard budget and the shell worker's execution budget pause. Once the call's final outstanding approval clears, each budget resumes with its remaining time rather than restarting; overlapping requests for the same call are counted once. Approval waiting never disables explicit cancellation, and a handoff to background keeps the remaining budget and tracker.
+
 Every refusal reports its provenance through a distinct canonical shell error:
 
 | Cause | Canonical shell error |

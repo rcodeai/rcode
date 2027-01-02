@@ -46,6 +46,16 @@ Legacy sessions without a recorded directory, and calls without a session, retai
 
 This is per-call path resolution only: rcode never changes the process working directory. Configuration files, session-store data, log destinations, daemon sockets, and other global paths keep their owner-defined bases and are not rebased to the session directory.
 
+### Workspace `FieldScope` fields
+
+Exactly five `tool_runtime` leaves opt into `FieldScope::Workspace`: `edit_mode` and `edit_rules` (`NewSession` timing), plus `default_timeout_ms`, `max_output_chars`, and `default_read_chars` (`NextUse` timing). The `tool_runtime` prefix, the other thirteen `tool_runtime` leaves (`workspace_root`, policy arrays, feature toggles, background settings, and concurrency), and all `shell.*` fields remain `FieldScope::Global`. Their `ApplyTiming` values do not change.
+
+Project values for these five leaves apply only when the field has `FieldScope::Workspace` and the project file/overlay holds the matching flat region grant (`config.shared` or `config.local`). `FieldScope` (declaration eligibility) is separate from `ConfigScope` (read lookup scope) and from `ApplyTiming` (when an owner samples a value). Project layers never mutate root `ConfigStore` or change global defaults for other sessions.
+
+`edit_mode` and `edit_rules` are captured once at fresh session creation from the Session's bound workspace projection lease snapshot (falling back per session-capture rules to the global-only snapshot, and using the root global snapshot when `directory` is `None`). They are stored in `SessionMeta` session settings and stay immutable across reload and attach, affecting only that session's edits.
+
+The three `NextUse` limits resolve through one per-use helper using only trusted `SESSION_META.directory` (never tool arguments, `workspace_root`, or Git root) via `SourcedConfigReader.read(ConfigScope::Workspace)`. `default_timeout_ms` and `max_output_chars` narrow the captured per-call policy by monotonic `min` (never widening inherited child/narrowed ceilings); `default_read_chars` uses the workspace value when the helper returns a valid read, otherwise the global sampled value, captured once before the first await of each read.
+
 ## Built-in tools and their parameters
 
 **Renamed built-ins:** the file tools are now `read` and `write` instead of `read_file` and `write_file`, with no compatibility aliases. Update every `allowed_tools` entry from `read_file` and `write_file` to `read` and `write`, and rename any custom tool name or reservation that used `read` or `write`, which are now reserved built-in names. All built-in names stay reserved even when `enable_builtin_fs = false`, so conflicting custom tools fail registration.
@@ -162,6 +172,16 @@ When a before or after tool hook actually changes arguments or the outcome, clie
 
 Removing or disabling a tool does not rewrite stored calls or results; later requests advertise only current definitions, and settled native continuation falls back to ordinary history as described in [LLM providers](/configuration/llm-providers#native-provider-continuation-and-stored-data). When a removed tool is unavailable for display, replay synthesizes no Markdown or frame: tool headers, confirmed failure summaries, and explicit canonical detail remain available.
 
+## Approval waits and execution budgets
+
+Only user approvals successfully enqueued through the invocation's scoped approval broker pause execution budgets. The pause covers pending intervals from enqueue until decision, cancellation, unavailability, or drop, counting overlapping intervals once per invocation. Approvals that fail before enqueue do not pause any clock, and cancellation or session close still interrupts immediately.
+
+While a shell, file, virtual-file, or MCP approval is pending, that call's hard execution budget (`default_timeout_ms`) pauses. After the final outstanding approval for the call clears, the remaining budget resumes rather than resetting to a fresh timeout. Shell calls apply the same paused accounting to the shell worker's execution budget. Sibling calls keep independent trackers.
+
+MCP approvals use this same per-invocation tracking even though each MCP request keeps an independent public approval ID, and only the invoking tool's budget is affected. An MCP server's own RPC deadline is unchanged. Pending approvals never pause hard budgets for unrelated work that is already executing.
+
+Budget tracking stays attached to one invocation across background transfer. Moving to background neither resets nor cancels the remaining hard budget, and transferred work leaves the foreground batch's timeout accounting while keeping its own approval tracker.
+
 ## Background tool calls
 
 Every exposed tool accepts the optional reserved `bgtask` object, and every provider schema reserves a top-level `description` framework field. Built-ins, background management tools, subagent bridges, and user extensions share the same control surface.
@@ -185,6 +205,16 @@ Omitting `bgtask` uses `auto` with policy `always`. The background task descript
 | `auto` | Starts in the foreground; if it finishes before `bgtask_auto_after_ms`, it returns the real result; otherwise it transfers the same running invocation when the threshold elapses. |
 
 `bgtask_auto_after_ms` is a transfer threshold, not a hard execution deadline. A zero threshold transfers immediately. A caller cancellation observed before handoff wins. After handoff the task is session-owned, so ordinary turn completion or cancellation no longer stops it.
+
+By default, Auto keeps counting `bgtask_auto_after_ms` during pending approval. If the threshold elapses while approval is still pending, the same running invocation transfers to background. If the last outstanding approval clears first, Auto restarts with a fresh full interval, including after repeated approvals.
+
+A tool's fixed policy can opt out of running Auto during approvals; users cannot toggle this per call. Opted-out calls suspend Auto while approval is pending and wait for the decision without an interim result, then receive a fresh full Auto interval after the final outstanding approval clears.
+
+The model-visible `backgrounded` acknowledgement states why handoff happened: explicit `background` mode, an immediate zero-threshold `auto` transfer, an ordinary `auto` threshold, or Auto timing out while user approval was still pending. Only the last reason says the call timed out awaiting user approval rather than stalled execution; it never suggests retrying or includes approval contents, including on interrupted settlement. Each handoff transfers the same running future at most once.
+
+Before any execution, hook effect, approval, or handoff, rcode checks this policy across the whole batch. A batch mixing tools that run Auto during approval with tools that opt out is rejected with one ordered error per call instructing the agent to split the batch. Homogeneous batches still run in parallel and return ordered paired results.
+
+The model-facing `bgtask` control still accepts only `mode`, `policy`, and `id`; these handoff reasons and tool policies add no model parameter, configuration field, or persisted task field.
 
 Transferred work keeps its original authorization, workspace policy, limits, and output bounds, including private-result capture of oversized deliverable text. After handoff the session task service owns execution lifecycle; the artifact's agent and optional trusted supervised execution identities remain provenance, not a read restriction, so any agent or task in the same trusted session may recall the result under current VFS policy and owner checks. Observing a background report does not transfer execution control, consume another agent's messages, or grant write access. Without a session task service, a call with `bgtask` omitted or set to `foreground` runs in the foreground, and explicit non-foreground modes fail.
 
@@ -273,7 +303,7 @@ For virtual routes, `VirtualFileProvider::read_approval_preview` defaults to `No
 
 For the final local virtual hop only, runtime compares the approved preview's `version` with the ordinary post-approval read's snapshot version before selection, output, feedback, or read credit. A mismatch from an advanced configuration epoch denies the stale read with a fixed value-free error, dropping changed text and feedback. Intermediate or forwarded hop tokens are never compared against a downstream snapshot, and the ordinary authorized read still enforces current sensitivity and projection checks.
 
-For the built-in `config://` provider, when no rule matches, a metadata `read` of valid `groups` or `definitions` routes returns `allow`; every other unmatched request returns `ask` (`CFG-API-11`). See [configuration loader](/configuration/config-loader#configuration-virtual-files).
+For the built-in `config://` provider, when no rule matches, a metadata `read` of valid `groups`, `definitions`, or `guides` routes returns `allow`; every other unmatched request returns `ask` (`CFG-API-11`), including all `config://global/values/...`, `config://project/{shared,local}/values/...` (even `Read`), and global/project `batch` writes. `config://global/batch` and `project/{shared,local}/batch` each authorize independently as one cross-field `Write`, never by individual `values` rules. Policy `allow` or approval never bypasses write-only sensitivity, Session-bound workspace targets, `FieldScope::Workspace`, or flat trust grants. Project `Temp` writes apply live only in that workspace's projection and persist only via matching `/config save --target ...`. See [configuration loader](/configuration/config-loader#configuration-virtual-files).
 
 `rcode-context-management` registers the built-in `context://` provider for scoped history with stable message-ID references, usage, trace diagnostics, and notes. Unqualified readable paths are `context://history`, `context://history/<ref>`, `context://usage`, `context://trace`, and `context://trace/<cursor>`; `context://notes` supports reads and version-checked writes.
 
@@ -286,6 +316,10 @@ Trace exposes only bounded 2048-character decision pages with nullable count, si
 `rcode-tool-runtime` registers the built-in `artifact://ID` read-only provider for private tool results (`PROTO-API-16`). Unmatched reads default to `allow`; explicit rules still override it, and every recall observes current VFS policy and mandatory owner checks. When `tool_runtime.enable_result_read = false`, `artifact://` reads are denied before lookup, including through forwarding. See [Private tool results](#private-tool-results).
 
 When `rcode-mcp` is composed, `mcp://index` pages against `index_max_chars` with 256-FIFO cursors bound to publication and caller eligibility order. Items overflowing remaining space but fitting alone carry forward whole without a `page_budget` charge, with one allowed page-one envelope transition. Only items too large for a fresh continuation page are omitted whole and charged once on that page. Later pages report only local `omitted.page_budget`; stale or mismatched cursors fail with `FixedError` and require re-reading `mcp://index` (`MCP-API-04`).
+
+Project MCP entries (`mcp.servers` under standalone `config.shared.mcp`/`config.local.mcp`) are scoped to their exact canonical workspace `canonical_cwd`: `Live(name)`, `mcp://index` visibility, `tools/<ref>`/`schemas/<ref>` detail reads, `confirm_detail_read`, and every `CallGuard` require the caller's `SESSION_META.directory` to equal that workspace plus the live matching `.mcp` grant at the pinned trust `generation` and a live non-fallback projection. Looking up workspace A's `ws-` tool from workspace B fails closed with no route match, even if both names are identical. Global `mcp` policy scalars govern policy globally, and `ws-` is identity, never trust.
+
+Model-facing project tool names are exact `ws-<raw_tool_name>` (global tool names win collisions; colliding project candidates are omitted, never renamed). Discovery, policy (`tool_policy`, `allowed_tools`), and `ApprovalOperation::McpTool` (`server_id` = `ws-` server ID, `tool_name` = `ws-<raw_tool_name>`) all use that name, while `tools/call` and HTTP `Mcp-Name` send the pinned raw remote name. Manual enablement uses `/mcp enable ws-<id>` or `/mcp disable ws-<id>` via daemon `command.execute` with `session_id` of a live Session in that workspace (see [MCP workspace servers](/configuration/config-loader#project-inline-skills-and-mcp-servers)).
 
 For MCP stdio servers, `notifications/cancelled` is offered at most once per request and only after its complete NDJSON frame was written—never for unsent, partial, or uncertain writes. Explicit cancel, timeout, caller-future drop, and teardown share one non-blocking once-guard and retire the pending ID immediately, ignoring late replies. Drop performs no `.await` or blocking wait, makes one bounded best-effort queue offer, and never replays a request (`MCP-INV-06`).
 

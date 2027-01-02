@@ -127,29 +127,141 @@ See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-comp
 
 ### Filtering `/config show`
 
-`/config show` accepts five independent, non-repeatable options with single-token values, in any order alongside the optional path: `--source <value>`, `--apply <value>`, `--pending <value>`, `--origin <value>`, and `--default <value>`. Missing option values, unknown options, duplicate options, and invalid option values are rejected.
+`/config show` accepts six independent, non-repeatable classification options with single-token values, in any order alongside the optional path: `--source`, `--apply`, `--pending`, `--origin`, `--default`, and `--effective-origin`. Separately, `show` and `status` accept non-repeatable `--scope global|workspace` (default `global`). Missing values, unknown or duplicate options, and invalid values are rejected.
 
 | Option | Accepted values |
 | --- | --- |
-| `--source` | `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay` |
+| `--source` | `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay`, `project-shared`, `project-local` |
 | `--apply` | `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, `owner-defined` |
 | `--pending`, `--origin`, `--default` | `true`, `false` |
+| `--effective-origin` | `global`, `workspace`, `mixed` |
+| `--scope` (`show`/`status` only) | `global`, `workspace` |
 
-The optional path keeps its usual complete segment-prefix selection. The path and every specified option combine with AND over one authorized presentation batch before grouping. `--source` matches membership in effective source flags, never an auxiliary source flag such as one shown only on a pending or origin annotation; a multi-source row matches any flag it carries. `--apply` matches the timing variant; `owner-defined` matches every owner-defined timing.
+The optional path filters verified registered keys by complete decoded segment prefix, including the exact key and registered descendants, with one optional trailing separator outside quotes. The path and every specified option combine with AND over one authorized presentation batch before grouping. `--apply` matches the timing variant, with `owner-defined` matching every owner-defined timing.
 
-For `--pending`, `--origin`, and `--default`, `true` matches known disclosed presence, including a displayed `false` value; `false` matches known absence (no `pending:` or `origin:` annotation, or `default: none`). A withheld or otherwise unknown classification matches neither `true` nor `false`. For example, `--default true` matches `default: false`, while `--default false` matches `default: none`. Apply the same rules to authorized default-only results without Loader.
+`--source` matches only effective `row.source` flags, never auxiliary pending/origin source flags. The seven global values test their matching global boolean: `file`, `extension-override`, and `temporary-overlay` are global-only, and `temporary-overlay` tests only process-root Global `Temp`. `project-shared` matches any of `project_shared_file`, `project_shared_extension`, or `project_shared_temporary_overlay`; `project-local` matches the three `project_local_*` booleans.
 
-`--apply restart` filters the restart timing policy; `--pending true` filters only rows with an admitted, disclosed pending restart value. A restart-timed field with no pending difference matches `--apply restart` and `--pending false`, not `--pending true`. `pending` is an accepted desired value for a restart difference, not the timing itself.
+Row source labels include the six exact project labels `project-shared-file`, `project-shared-extension`, `project-shared-temporary-overlay`, `project-local-file`, `project-local-extension`, and `project-local-temporary-overlay` alongside the existing global labels. Removed `session-override` and `agent-override` values are invalid.
 
-Only released presentation rows are matched; filters never inspect raw values, displayed text, or ancestors. Filtered output excludes protected entries and unclassified nested-member results, omits empty sections, and returns one value-free no-match message without hidden counts or reasons. Unfiltered output keeps its `<hidden>` and `<withheld>` markers; malformed, unknown, or unsafe paths still return fixed value-free feedback.
+`--effective-origin global|workspace|mixed` matches only rows whose `row.effective_origin` is disclosed and equal to that value; withheld origins match neither. It intersects independently with `--source` and all other filters. Per-row annotations show the fixed `effective_origin` label `global`, `workspace`, or `mixed` when disclosed (omitted when withheld, never defaulted). Boolean `--origin true|false` still tests presence of the next-lower `origin` value.
+
+For `--pending`, `--origin`, and `--default`, `true` matches known disclosed presence, including a displayed `false` value; `false` matches known absence. A withheld classification matches neither. `--apply restart` filters restart timing, whereas `--pending true` filters only rows with an admitted, disclosed pending restart value. `pending` is an accepted desired value, not the timing policy.
+
+`--scope workspace` selects `ConfigScope::Workspace` for `show`/`status` inspection or completion, bound exclusively to the attached Session's canonical persisted working directory from trusted ingress `ctx.session_id`. It never changes global write targets. Without a resolvable Session directory or active workspace projection, it returns fixed private unavailable feedback before editor admission with no global fallback.
+
+Only released presentation rows are matched; filters never inspect raw values, displayed text, or ancestors. Filtered output excludes protected entries and unclassified nested-member results, omits empty sections, and returns one value-free no-match message without hidden counts or reasons. Unfiltered output keeps `<hidden>` and `<withheld>` markers.
 
 Examples of combined filters:
 
 ```text
 /config show llm_providers.providers --source file --apply next-use
 /config show --source environment-override --origin true --default true agent_runtime
-/config show frontend.daemon --apply restart --pending true
+/config show --scope workspace --source project-local --effective-origin workspace context_management
+/config show agent_runtime.temperature --source project-shared
 ```
+
+## Scoped writes, project saves, and workspace layers
+
+`/config set`, `unset`, and `save` accept non-repeatable `--target project-shared` or `--target project-local`. Without `--target`, they call the global editor on process-root Global `Temp` and save the active global TOML, even when `--scope workspace` was used earlier. `--scope` never redirects writes, and `/config` never accepts `--workspace` or a directory argument. Put `--target` before the raw TOML value in `set` so the raw remainder starts cleanly.
+
+With `--target`, writes stage in the bound workspace's separate Shared or Local project `Temp` bucket and take effect live only in that exact workspace projection. Target directory resolution uses only `ctx.session_id` from trusted ingress and the Session's canonical persisted working directory — never command paths, Git roots, parent directories, or process cwd. Missing/unresolvable Session directories or inactive projections fail before editor admission with private unavailable feedback (`operation_id` absent).
+
+```text
+/config set --target project-local context_management.threshold 0.85
+/config unset context_management.threshold --target project-local
+/config save --target project-local
+/config save confirm --target project-local
+```
+
+Project writes require both verified `FieldScope::Workspace` declaration opt-in (on the exact or nearest enclosing declared field) and the matching flat region grant. Ordinary fields need `config.shared` or `config.local`; `skills.items` needs standalone `config.shared.skills` or `config.local.skills`; `mcp.servers` needs standalone `config.shared.mcp` or `config.local.mcp`. `config.<S>.execute` governs only pre-existing TOML `!command` resolution inside an already-granted region; new editor and VFS inputs never admit executable `!` values.
+
+`FieldScope` (static declaration opt-in: `global` default or `workspace`), `ConfigScope` (`--scope` read lookup), and `ApplyTiming` (`immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or owner-defined) are orthogonal. Declaring `FieldScope::Workspace` never changes an owner's `ApplyTiming`: `NewSession` fields still capture once into `SessionMeta` session settings at creation from the workspace lease snapshot, `NextTurn` fields pin per turn, and `NextUse` fields read per use. Process-global fields such as `config_loader.path` and `workspace_trust.*` stay `FieldScope::Global`.
+
+Project `Temp` entries survive external project TOML create/modify/delete events and sit above project file and workspace extension layers. Revoking a region's grant promptly excludes and drops that region's project `Temp` entries from the live projection, so re-granting never silently revives them. Accepted project writes report `"status":"accepted"`, the target, and the workspace publication `revision`, never a root `propose_reload` or a fake global restart-pending claim.
+
+For a workspace with canonical cwd `W`, the exact highest-to-lowest eligible precedence is:
+
+`Global Temp > Local Temp > Local extension > .rcode/config.local.toml > Shared Temp > Shared extension > .rcode/config.toml > global extension > environment > preset initial > global TOML > PresetDefaults > built-in defaults`
+
+Every project file, workspace extension, and project `Temp` layer is filtered by `FieldScope::Workspace` and current flat grants. The process-root global merge keeps `Global Temp > global extension > environment > preset initial > global TOML > PresetDefaults > built-in defaults`. Root `ConfigStore` never absorbs workspace layers, and workspace projections never emit root `config.reloaded` or advance root version/pending state.
+
+A project `save --target ...` plans over the entire selected project `Temp` bucket and writes only `<canonical_cwd>/.rcode/config.toml` (`project-shared`) or `.rcode/config.local.toml` (`project-local`), creating the file and `.rcode` directory if needed. It never touches Global `Temp`, the other project file, or sibling workspaces. Global `/config save` writes only Global `Temp` to the active global TOML (never creating a missing global file).
+
+Project save previews and receipts label the target `project shared` or `project local`. A `Saved` outcome reports its workspace publication `revision`; `SavedUnpublished` reports a durable file commit whose post-save rebuild did not publish a new revision, carries no revision, and never claims a global reload. External byte-conflict checks reject overwrites of concurrently changed files.
+
+A project confirmation binds `(caller identity, attached SessionId, ProjectFile, confirmation token)`. `save confirm` succeeds only when it repeats the identical `--target` and the attached Session is unchanged; plain `save confirm` confirms only a global preview. Omitted/different `--target` or changed/absent Session returns private mismatch feedback without consuming the token or disarming the original generation, and emits no confirmation-ready re-arm. In the daemon, only the original connection after `command.confirmation_ready` can confirm its own preview.
+
+Global editor mutations publish `operation.message` and paired `activity.completed` on the root `Scope`. Project `set_project`/`unset_project`/`save_project` notices publish only on the exact bound Workspace `Scope`: CLI renders them focus-scoped, and daemon forwards them only via the explicit `{ workspace_session_id, events }` selector. Private command replies and previews always stay with the invoking caller or connection.
+
+## Workspace trust grants and rules
+
+Standard chatbot and daemon presets include the optional `rcode-workspace-trust` extension (`WTR`), which solely owns the root `WorkspaceTrustGate` service, `/trust`, project instruction rules, and six `[workspace_trust]` settings. Omitting WTR (as in `minimal` or custom compositions) leaves project trust disabled with zero project file, extension, `Temp`, skill, or MCP effects. WTR stores one `DataStore` `Local` record per exact canonical workspace directory; `permission_version` is the permission catalog version, not the DataStore record `revision`.
+
+`/trust` is an ordinary registered `SharedCommand` (like `/mcp`), never a built-in fallback: without WTR it is an unknown command. CLI reaches it only through direct interactive user slash input in Plain or TUI; daemon clients use `command.execute` (and `command.list`/`command.complete`). Model prompts or text, tool calls, hooks, VFS writes, approvals, and configuration values can never invoke `/trust` or grant trust. `session_id`, `source_id`, and `extra` provide targeting or provenance, never authority.
+
+Trust grants remain stored in root DataStore `Local` by exact canonical path, never inside movable `<DataRoot>/workspaces/<uuid>/` storage, and are never copied, moved, or inherited by workspace or session moves. After a move to `to`, checks consult only `to`'s own grants and recheck destination trust and layer grants before any project effect; `from`'s grants stay attached to `from`. Trust revocation, `workspace_trust.enabled = false`, or losing an `.mcp` grant disables project MCP servers without deleting their stored enable records.
+
+```text
+/trust
+/trust list
+/trust grant <permission> [directory]
+/trust revoke <permission> [directory]
+```
+
+Bare `/trust` and `/trust list` are read-only `Query` actions with no operation ID; `list` returns an in-memory pure-migrated view and performs no CAS write. Grant and revoke are `Action`s using ordinary command ingress (at most one standard ingress permit, no custom WTR permit or admission hook). Private replies and popups go only to the invoking user or connection; WTR emits no trust-result broadcast or extra `operation.message`.
+
+`[directory]` is a Protocol `Token` parsed with normal shell-like quote decoding, so `/trust grant config.local "my workspace"` works. When omitted, it selects only the live `ctx.session_id` Session's persisted `SessionMeta.directory` — never ambient cwd, and an absent/non-live Session fails with a private error and zero writes. An explicit relative path resolves against that live Session cwd and must canonicalize to an existing UTF-8 directory; there is no parent-directory or Git-root inheritance. `m = workspace_trust.enabled = false` blocks `grant` but still allows `list` and `revoke`.
+
+The ten flat permission IDs are `instructions`, `instructions.reference`, and `config.shared` / `config.local` each with independent `.skills`, `.mcp`, and `.execute` children. Dots never imply inheritance: bare `config.shared`/`config.local` cover ordinary project fields only, `.skills` covers `skills.items`, `.mcp` covers `mcp.servers`, and `.execute` admits `!command` only inside a region admitted by its corresponding grant. Both project TOML files and matching workspace extension overlays obey these grants.
+
+Wildcards are accepted only on `/trust grant` and `/trust revoke` and expand at command time to concrete current IDs: standalone `*` (all ten), trailing `<prefix>.*` (prefix itself when a current ID, plus descendants, such as `config.local.*` = four IDs), and interior whole-segment `*` (such as `config.*.skills` = two IDs). Persisted records hold only sorted concrete current IDs, never wildcards, and `migrate_permissions` never re-grants IDs revoked at a prior catalog version.
+
+`/trust` argument completion offers static permission patterns and current grant/revoke suggestions through `contextual_candidates["workspace_trust.permissions"]` in both frontends and daemon `command.complete`. Storage records that are corrupt or newer than the supported catalog version fail closed (empty effective permissions) and are never overwritten; last revoke persists `[]` rather than deleting the key. Revoke latches hide revoked IDs synchronously before storage I/O, and consumers re-check live trust `generation` so stale projections or caches cannot serve revoked values.
+
+All six `[workspace_trust]` leaves are `FieldScope::Global` and `ApplyTiming::Immediate` (hot-reloadable from the root global configuration only; project layers can never override them):
+
+| Path under `workspace_trust.` | Default | Rule and effect |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch; `false` empties effective gate/prompt permissions and stamps revocations for all ten IDs while keeping stored records, blocks `grant`, and allows `list`/`revoke`; re-enable never replays revoked grants |
+| `instructions.enabled` | `true` | `false` stops project rule loads and prompt rendering |
+| `instructions.filenames` | `["AGENTS.md"]` | Unique plain filenames (no slashes, backslashes, controls, edge spaces, `.` or `..`); probe order |
+| `instructions.max_depth` | `8` | Non-negative integer; Session root is depth 0, deeper directories prune beyond this |
+| `instructions.max_reference_depth` | `4` | Non-negative integer; base file is depth 0, first reference hop depth 1, `0` disables references |
+| `instructions.max_chars` | `32768` | Positive integer character budget for the whole rendered project-rules block including framing |
+
+Project base instruction files load only with `workspace_trust.enabled`, `instructions.enabled`, and the `instructions` grant for the exact canonical `SessionMeta.directory` root. Loading is lazy: before-turn checks and post-success Session-scoped `tool.file_visited` events probe `filenames` from root depth 0 down to the visited file's directory (bounded by `max_depth`, never above root and never by a whole-project scan). Only canonical regular UTF-8 files inside root are read; losing `instructions` or disabling the switch purges caches and visited sets.
+
+Reference syntax expands only when `instructions.reference` is also granted (`instructions.reference` alone renders nothing). A reference must stand alone on its line with at most three leading spaces and optional trailing spaces, written as `@relative/path` or `@"relative path"` (backslash-quote is the sole escape inside quotes). Four-space indented code, fenced code blocks, inline code, links, and ordinary prose mentions are ignored.
+
+References resolve only against the Session workspace root, never the referencing file's directory, to canonical regular files inside root. Empty targets, `..` segments, absolute/drive/UNC paths, leading or embedded backslashes, colons (URIs/drives), leading `~`, controls/NUL, glob characters (`*?[]{}`), `$`, backticks, or a leading `!` are rejected — never expanded by shell, environment, glob, or VFS rules. Relative-path symlink escapes outside root are rejected or redacted.
+
+Eligible references hop at most `max_reference_depth` (`0` disables them) and are read lazily with zero reference probes or opens when unauthorized. Resolution is depth-first (bases root-to-deep in `filenames` order, then each file's references in line order) with canonical deduplication and ancestor cycle checks. Output is `--- <relative> ---\n<text>` segments joined by blank lines and greedily packed whole within `max_chars`; oversized segments are skipped while later ones still fit.
+
+Project rules render into the per-turn volatile prompt tail only — never canonical history, base `system_prompt`, or native continuation prefixes. Closed, coalesced diagnostics (`invalid_reference`, `reference_outside_workspace`, `reference_missing`, `reference_not_regular`, `invalid_utf8`, `reference_depth_exceeded`, `reference_cycle`, `budget_exceeded`, `limit_exceeded`) appear with safe labels only when space allows. Revocation or master disable removes future injection and invalidates stale caches; already-sent model history is not rewritten.
+
+## Project inline skills and MCP servers
+
+Project `skills.items` and `mcp.servers` are not collapsed into the workspace effective `snapshot()` and Loader never adds `ws-` prefixes. Their owners read authorized `ProjectShared` and `ProjectLocal` layer snapshots via `SourcedConfigReader` (never root or sibling layers) and apply namespacing and domain merges themselves. Ordinary workspace `FieldScope::Workspace` fields still merge into that workspace's isolated effective snapshot only when their region grant holds.
+
+Project inline skills come only from inline `skills.items` under standalone `config.shared.skills` or `config.local.skills` — there is no workspace skill-directory scanning and no global `trusted_roots` override. Each project item key `k` becomes skill ID `ws-<k>` before domain merge; global literal skill IDs (including a literal global `ws-...` ID) always win over project IDs in either registration order, and conflicting project IDs are omitted explicitly.
+
+The `ws-` prefix is identity only, never proof of trust (`ws-` on any ID never authorizes access). Project skill catalog entries, lazy `skill://` metadata/body/forwarded-file reads, and explicit activation re-check the caller Session's exact canonical directory, non-fallback current projection revision, pinned `Arc` layer-snapshot identity, live trust `generation`, and live layer `.skills` grant. Cross-workspace, stale-revision, fallback, or revoked entries fail closed; revocation unpublishes catalog entries and blocks stale cached bodies.
+
+Project MCP servers from authorized `mcp.servers` become server IDs `ws-<key>` (total `McpServerId` length `1..=64` bytes; invalid or overlong derived IDs are omitted, never truncated). A global server with literal ID `ws-<key>` wins in both registration orders, so project servers never shadow global servers. Local project servers override Shared project servers on the same non-global-colliding `ws-` ID.
+
+Loading authorization (`.mcp` grant) never enables a project MCP server. Every project server starts off and persists manual enablement in its owning workspace UUID namespace: `WorkspaceNamespaces` `mcp.servers` at `<DataRoot>/workspaces/<uuid>/data_store/namespaces/mcp.servers.json`, keyed by plain `<local_id>` and shared by the Shared and Local layers for the effective server. Global MCP enable records stay in global DataStore `Local` under `mcp.servers`. Legacy global `"ws."` plus `<64hex>` keys are inert and never read, matched, migrated, or deleted.
+
+A project `identity_digest` covers `<local_id>` and configured service fields only: transport plus stdio command, args, raw configured `cwd` option (verbatim relative string or omission tag, never resolved canonical cwd), and sorted env, or HTTP URL, lower headers, and auth identity without Vault bytes. Workspace UUID, canonical path, and `ws-` prefix are excluded, so workspace relocation changes no digest. Changing configured transport, command, args, configured `cwd`, env, URL, headers, or auth source changes the digest; policy or timeout-only changes do not.
+
+Only explicit `/mcp enable ws-<id>` writes or replaces `<local_id>` (lazily creating workspace storage via `ensure`), and only explicit `/mcp disable ws-<id>` deletes it. A passive digest mismatch disables the server in memory (`Live` false, fenced, unpublished, without an explicit-disable latch) with zero record `set`/`remove`/CAS writes, and a later matching observation re-verifies normally. Passive observation uses read-only `lookup` and creates no workspace directories or files.
+
+Enable or disable a project server only with user `/mcp enable ws-<id>` or `/mcp disable ws-<id>` (an ordinary `SharedCommand` in CLI interactive input or daemon `command.execute`). `ctx.session_id` selects the target workspace among currently live Sessions and never proves trust; a `ws-` target without a live Session fails with `is_error: true` and zero writes. `/mcp disable` synchronously fences connections and unpublishes tools before storage I/O, and grant revocation or identity mismatch fences live instances separately without deleting project records.
+
+Revoking trust or `.mcp` grant disconnects and unpublishes the project server while retaining its enable record; restoring trust at that exact canonical path with a matching digest resumes connection without a new `/mcp enable`, whereas explicit `/mcp disable` survives trust restoration.
+
+Whole-workspace relocation preserves the UUID, stored `<local_id>` record, and digest byte-for-byte: reconnect requires destination `.mcp` trust and a live projection at the new path, never source trust. Moving one session to another workspace UUID does not carry MCP enablement; the session uses only the target workspace's own namespace and opt-ins.
+
+A project MCP remote tool's exact model-facing name is `ws-<raw_tool_name>` — no hash, server name, or 64-byte server-ID cap, and never renamed to avoid collisions (colliding project candidates are omitted, with global tool names winning). Discovery (`mcp://index`), `mcp://tools/<ref>`, approvals (`ApprovalOperation::McpTool` carrying `ws-` server ID and `ws-<raw>` tool name), `tool_policy`, and `allowed_tools` all use that same model-facing name. The pinned handle sends the original `raw_tool_name` in `tools/call` `params.name` and HTTP `Mcp-Name` metadata. A tool approval permits only that single bound call, never `/mcp enable` or a trust grant.
 
 ## NewSession capture
 
@@ -189,21 +301,31 @@ On a `global/values/<key>` `Read` `Ask` approval only, the provider's reviewer-o
 
 The preview sets no `readable_authorized` proof and grants no read credit or write authority. Its epoch token stays runtime-internal and never enters preview JSON. If the accepted configuration epoch advances after approval, the post-approval `read` token mismatch denies the stale read without exposing changed content; an unchanged epoch proceeds through the normal authorized read.
 
-`write` accepts any valid canonical key path, including ordinary, write-only, unknown, or unregistered keys. Its blind metadata-only preimage returns empty text and an opaque token without revealing existence or value. Ordinary `edit` requires a safely readable declared key and its current literal.
+For `config://global/values/<key>`, `write` accepts any valid canonical key path, including ordinary, write-only, unknown, or unregistered keys. Its blind metadata-only preimage returns empty text and an opaque token without revealing existence or value. Ordinary `edit` requires a safely readable declared key and its current literal.
 
-`values` `write` and `edit` accept one nonexecutable TOML value expression, apply replacement `set` semantics to the shared temporary overlay, and reject `Delete`, `Move`, executable `!command` values, and overrides of `config_loader.path`, `config_loader.env_prefix`, or their ancestors. Escaped `\\!` remains literal. Replacement is not a deep merge: writing an aggregate, table, or array replaces its whole value and subtree, so target exact leaves when changing one setting.
+All `values` `write` and `edit` inputs are one nonexecutable TOML value expression using replacement `set` semantics — never deep merge, `key = value`, or a table header. They reject `Delete`, `Move`, executable `!command` values (escaped `\\!` stays literal), and overrides of `config_loader.path`, `config_loader.env_prefix`, or their ancestors. Target exact leaves when changing one setting inside an aggregate.
+
+Global `values` writes stage into process-root `GlobalTemp` through the root reload proposal path. Project `values` writes (`config://project/shared/values/<key>` and `config://project/local/values/<key>`) stage into only the matching workspace's Shared or Local project `Temp` bucket and rebuild/publish that detached workspace projection, never root `propose_reload`. Every project `values` commit (including a blind `write`) requires verified `FieldScope::Workspace` and the flat region grant for that target's subtree; unregistered or `FieldScope::Global` project targets fail with `config field is global only`.
+
+The four project value routes are `config://project/{shared,local}/values/<key>`. They bind exclusively to the requesting invocation's live bound Session canonical persisted directory (`SESSION_META.directory`, checked against current live-session state), never a URI directory, tool argument, process cwd, or Git root. A closed/detached Session scope, missing canonical cwd, or inactive projection fails closed. Never pass a directory in the URI or tool arguments.
+
+Project `values` `Read` and `Edit` preimage return the merged value through that target's project `Temp` cutoff, excluding higher layers — not the full workspace winner and never root global state. The `local` cutoff includes Local `Temp` and lower layers (Local extension/file, Shared `Temp`/extension/file, global extension, and lower global layers), excluding only Global `Temp`. The `shared` cutoff also excludes Local `Temp`/extension/file.
+
+On project `values` `Read` feedback (`feedback.data`), `target` is always `"project_shared"` or `"project_local"`. `shadowed_by_higher` (`true`/`false`, omitted only when unproven) warns that excluded higher layers (Global `Temp`, plus Local layers for a `shared` target) override the cutoff value in the live workspace; warn the user when it is `true`. `effective_origin` (`"global"`, `"workspace"`, or `"mixed"`) is included when the released cutoff row's origin is proven and omitted when withheld. Origin is observational only and grants no access.
 
 `config://global/batch` is write-only and accepts one nonempty TOML document of exact registered public settings discoverable via `config://groups/`. Tables group keys; each registered key is stopped at and its whole value, including arrays or tables, is replaced as one entry. Unknown branches, unregistered leaves, empty grouping tables, selector targets, and recursively executable strings are rejected.
 
-Batch accepts `Put` only; `Read`, `Edit`, `Delete`, and `Move` are rejected. It uses the same path, selector, literal, CAS, and validation rules as `values`. It stages all entries on one overlay copy, preserving unrelated entries, and proposes the final candidate once. Rejection accepts nothing; success is blind, with no submitted content or per-key feedback, and returns only the post-acceptance batch token.
+Project `config://project/shared/batch` and `config://project/local/batch` use the same document grammar and blind `Put` semantics, staging onto a copy of that project's matching `Temp` bucket. Every batch key must be registered, `FieldScope::Workspace`, and covered by the union of flat row grants for the subtrees actually written. Project `batch` commits rebuild and publish only that workspace projection with strict validation (no last-good substitution), never root `propose_reload`.
 
-Use `config://global/values/<key>` for one setting and `config://global/batch` to apply several registered settings atomically in one write. Batch cannot read or edit.
+Batch accepts `Put` only; `Read`, `Edit`, `Delete`, and `Move` are rejected. Global `batch` uses root `values` path, selector, literal, CAS, and validation rules; project `batch` adds `FieldScope` and flat-grant checks. It stages all entries on one overlay copy, preserving unrelated entries, and validates once. Rejection accepts nothing; success is blind (`content_withheld: true`), with no submitted content or per-key feedback.
 
-`config://global/batch` is authorized independently as a cross-field Write, defaulting to Ask; individual `values` rules are not evaluated for it, explicit user rules still take precedence, and approval never bypasses provider restrictions.
+Use `config://global/values/<key>` for one setting and `config://global/batch` to apply several registered settings atomically in one write. Batch cannot read or edit. Global and project `batch` are each authorized independently as one cross-field `Write` (default `Ask`); individual `values` policy rules are never evaluated for a `batch` write, explicit rules still take precedence, and approval never bypasses provider restrictions.
 
-The `groups`, `definitions`, and `guides` routes are read-only public metadata. `groups/` returns a sorted JSON array of public `key`, `path`, and `description` objects; `groups/<prefix>` limits it to keys whose decoded path segments start with that prefix.
+Project `Temp` writes commit through a detached Loader settlement task once admitted so caller cancellation cannot drop bookkeeping mid-commit. They never write TOML files, create files, call save, mutate preset/environment/extension sources, or publish an editor `operation.message`/`activity.completed` (VFS mutations have no command operation ID).
 
-`definitions/<key>` returns `key`, `path`, `description`, `syntax` (or `null`), and `guide_uri` when verified owner metadata has a static guide or nonempty `guide_sources`, or no entry for a well-formed unregistered key. `guide_uri` points to `config://guides/<canonical dotted path>` for that exact key. Definitions never resolve guide sources.
+The `groups`, `definitions`, and `guides` routes are read-only public metadata. `groups/` returns a sorted JSON array of public `key`, `path`, and `description` objects; `groups/<prefix>` limits it to keys whose decoded path segments start with that prefix. `groups` items never carry `scope`.
+
+`definitions/<key>` returns `key`, `path`, `description`, `scope` (`"global"` or `"workspace"`), `syntax` (or `null`), and `guide_uri` when verified owner metadata has a static guide or nonempty `guide_sources`, or no entry for a well-formed unregistered key. `scope` is the exact static `FieldScope` declaration on the verified `BindingGraph` — never a trust grant or `ConfigScope` lookup target. `guide_uri` points to `config://guides/<canonical dotted path>` for that exact key; definitions never resolve guide sources.
 
 `guides/<key>` returns the static owner-authored Markdown usage guide (at most 8,000 Unicode scalar values, only LF and tab controls) followed by deterministic escaped appendices for declared closed `GuideSource` variants. `StatusVariables` appends every current `StatusBarRegistry` declaration with key, kind, demand, and description; `ToolNames` appends visible `ToolRegistry::public_names()`; `VirtualPrefixes` appends registered `VirtualFileRegistry::prefixes()`. Appendices also apply when static guide text is absent.
 
@@ -215,13 +337,13 @@ The `groups` and `definitions` routes never return values, defaults, examples, s
 
 A blind `Write` preimage returns empty text and a metadata-only opaque token without leaking existence or value. Successful protected, unknown, or unproven writes set `content_withheld = true` and return only value-free feedback such as `accepted` and any authorized `pending` flag. Runtime then suppresses diffs, snapshots, and read credit.
 
-Blind writes still receive submitted text through the tool call, so secrets may remain in tool-call history. Use `/config set` when confidentiality matters. Provider feedback and errors remain value-free and never include submitted text, values, tokens, or owner diagnostics.
+Blind writes still carry submitted text in the tool call, so secrets may remain in tool-call history. Prefer `/config set` (or `/config set --target ...` for project settings) when confidentiality matters; for project VFS edits, prefer trusted targeted editor entry points. Provider feedback and errors remain value-free and never include submitted text, values, tokens, or owner diagnostics.
 
-A virtual `Write`, `batch`, or ordinary `Edit` changes only the shared temporary overlay and never writes TOML, creates files, or calls save. Accepted entries join ordinary overlay state with no special save exclusion and are saved only by explicit `/config save`, using its all-entry plan, plaintext warnings, and one-shot confirmation.
+A virtual `Write`, `batch`, or ordinary `Edit` changes only its addressed `Temp` bucket — process-root `GlobalTemp` for `global/*`, or the one workspace's `Shared`/`Local` project `Temp` for project routes — and never writes TOML, creates files, or calls save. Global `Temp` persists only through explicit `/config save` (no `--target`). Project `Temp` persists only through explicit matching `/config save --target project-shared` or `project-local`.
 
-Save covers every accepted overlay entry, not only the latest write, and writes nothing when masking or another safety check requires confirmation. For proven ordinary `values` settings, commit success returns the released canonical TOML literal and applied or pending status.
+Each save covers every accepted entry in its target bucket, not only the latest write, and writes nothing without required confirmation. For proven ordinary global `values` settings, commit success returns the released canonical TOML literal and applied or pending status. Project commit feedback uses `"status":"accepted"`, `"target"`, workspace `"revision"`, plus cutoff value/origin/shadowing fields only for proven ordinary readable values — never root restart `"pending"` or a fake global reload.
 
-When no `tool_runtime.virtual_files` rule matches, the provider's `default_action` returns `allow` only for metadata `Read` of valid `groups`, `definitions`, and `guides` routes. It returns `ask` for every other request, including all `values` and `batch` access, malformed or unknown routes, and every write or edit. Explicit user rules always take precedence over this default.
+When no `tool_runtime.virtual_files` rule matches, the provider's `default_action` returns `allow` only for metadata `Read` of valid `groups`, `definitions`, and `guides` routes. It returns `ask` for every other request, including all global and project `values` reads and writes and every `batch` or malformed route. Explicit user rules always take precedence over defaults, and approvals never bypass write-only sensitivity, `FieldScope::Workspace`, flat-grant, or Session target checks.
 
 ## Extension-provided configuration
 
