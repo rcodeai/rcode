@@ -12,6 +12,7 @@
 
 mod child_display;
 mod artifact;
+mod diagnostic;
 mod bgtask;
 mod catalog;
 mod commands;
@@ -46,6 +47,7 @@ pub mod keys;
 
 pub use child_display::*;
 pub use artifact::*;
+pub use diagnostic::redact_upstream_diagnostic;
 pub use bgtask::*;
 pub use commands::*;
 pub use catalog::*;
